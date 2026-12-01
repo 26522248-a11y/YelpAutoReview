@@ -132,7 +132,7 @@ async function doctor(c) {
   add('node', +process.versions.node.split('.')[0] >= 22, process.versions.node);
   add('chrome', fs.existsSync(process.env.CHROME || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'), 'chrome');
   try { const s = fs.statfsSync(os.tmpdir()); add('disk_gb', s.bavail * s.bsize / 1e9 >= 2, (s.bavail * s.bsize / 1e9).toFixed(1)); } catch (e) {}
-  add('config', fs.existsSync(path.join(ROOT, 'config.json')), 'config.json');
+  add('config', fs.existsSync(path.join(ROOT, 'config.json')) || fs.existsSync(path.join(ROOT, 'config.example.json')), fs.existsSync(path.join(ROOT, 'config.json')) ? 'config.json' : 'config.example.json');
   add('credentials', fs.existsSync(c.credentialsPath), c.credentialsPath);
   add('proxies', fs.existsSync(path.join(ROOT, 'proxies.txt')), 'proxies.txt');
   add('accounts_valid', C.read('accounts').filter(a => a.state === 'valid').length > 0, String(C.read('accounts').filter(a => a.state === 'valid').length));
