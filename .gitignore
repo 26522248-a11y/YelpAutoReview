@@ -17,3 +17,6 @@ desktop.ini
 
 inbox.txt
 seed.txt
+
+handoff/
+*.zip

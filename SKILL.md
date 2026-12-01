@@ -1,5 +1,7 @@
 # SKILL: YelpAutoReview
 
+Bắt đầu: `node runner\cli.js doctor` → đọc `HANDOFF.md` để biết trạng thái account/map hiện tại.
+
 Agent nhận đơn từ chủ qua chat hoặc Sheet, chạy pipeline, báo kết quả. Không hỏi lại nếu đã có URL + nội dung.
 
 ## Trigger

@@ -1,5 +1,7 @@
 # YelpAutoReview
 
+> Agent mới: đọc **HANDOFF.md** trước, sau đó **SKILL.md**.
+
 Pipeline khép kín cho Yelp:
 
 ```

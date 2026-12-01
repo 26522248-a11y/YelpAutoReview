@@ -139,6 +139,8 @@ async function doctor(c) {
   add('credentials', fs.existsSync(c.credentialsPath), c.credentialsPath);
   add('proxies', fs.existsSync(path.join(ROOT, 'proxies.txt')), 'proxies.txt');
   add('accounts_valid', C.read('accounts').filter(a => a.state === 'valid').length > 0, String(C.read('accounts').filter(a => a.state === 'valid').length));
+  add('llm', !!(c.llm && c.llm.apiKey && c.llm.model), c.llm ? c.llm.model : 'thiếu llm');
+  try { add('geo_cache', true, Object.keys(JSON.parse(fs.readFileSync(path.join(C.DIR, 'geo.json'), 'utf8'))).length + ' map'); } catch (e) { add('geo_cache', true, '0 map'); }
   if (c.spreadsheetId) { try { const names = (await C.tabs(c)).map(x => x.title); const miss = Object.values(c.sheetTabs).filter(t => !names.includes(t)); add('sheet', !miss.length, miss.length ? 'thiếu tab: ' + miss.join(',') : c.spreadsheetId); } catch (e) { add('sheet', false, e.message); } }
   out.forEach(r => say((r[1] ? 'OK' : 'FAIL').padEnd(5), r[0].padEnd(15), r[2]));
   if (out.some(r => !r[1] && ['node', 'chrome', 'credentials', 'sheet'].includes(r[0]))) process.exitCode = 1;
@@ -430,6 +432,23 @@ async function report() {
       case 'sheet-init': return await sheetInit(c);
       case 'sheet-push': await sheetPush(c); return say('pushed');
       case 'sheet-pull': return say('pulled', await sheetPull(c));
+      case 'export': {
+        const out = path.resolve(a.out || 'handoff');
+        fs.mkdirSync(out, { recursive: true });
+        for (const f of ['config.json', 'proxies.txt', 'inbox.txt', 'hits.txt', 'targets.json']) { const src = path.join(ROOT, f); if (fs.existsSync(src)) fs.copyFileSync(src, path.join(out, f)); }
+        fs.cpSync(C.DIR, path.join(out, 'data'), { recursive: true });
+        say('exported', out);
+        say('CẢNH BÁO: thư mục này chứa config.json, proxies.txt và data/accounts.jsonl (mật khẩu). Không đưa lên git.');
+        return;
+      }
+      case 'import': {
+        const from = path.resolve(a.from || 'handoff');
+        if (!fs.existsSync(from)) throw new Error('không thấy ' + from);
+        for (const f of ['config.json', 'proxies.txt', 'inbox.txt', 'hits.txt', 'targets.json']) { const src = path.join(from, f); if (fs.existsSync(src)) fs.copyFileSync(src, path.join(ROOT, f)); }
+        const dsrc = path.join(from, 'data'); if (fs.existsSync(dsrc)) fs.cpSync(dsrc, C.DIR, { recursive: true });
+        say('imported', from);
+        return;
+      }
       case 'resolve': { const al = a.alias || (a.url || a._[1] || '').match(/\/biz\/([A-Za-z0-9_-]+)/)?.[1]; if (!al) throw new Error('cần --alias'); return say(JSON.stringify(await resolve(proxies()[0], al))); }
       case 'account-import': { const f = a.file || a._[1]; if (!f || !fs.existsSync(f)) throw new Error('không thấy file account'); say('imported', importAccounts(f)); return await sheetPush(c).catch(() => {}); }
       case 'account-valid': { lock(); const e = a.email || a._[1]; const x = C.find('accounts', z => z.email === e); if (!x) throw new Error('không thấy account'); C.upsert('accounts', z => z.email, { ...x, state: 'valid', hitAt: x.hitAt || new Date().toISOString() }); say('ok', e); return await sheetPush(c).catch(() => {}); }
@@ -450,7 +469,7 @@ async function report() {
       case 'monitor': return await monitor(c, a);
       case 'delete': return await del(c, a);
       case 'report': return await report();
-      default: say('doctor | sheet-init | sheet-pull | sheet-push | account-import | account-valid --email | check | queue-add | cycle [--dry|--mock] | monitor | delete --force | report');
+      default: say('doctor | sheet-init | sheet-pull | sheet-push | account-import | account-valid --email | check [--recheck] | queue-add | cycle [--dry|--mock|--no-gen] | monitor | delete --force | export/import | report');
     }
   } catch (e) { console.error('FATAL', e.stack || e.message); process.exit(1); }
 })();
