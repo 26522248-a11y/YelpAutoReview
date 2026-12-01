@@ -185,7 +185,7 @@ function addMap(url, alias, texts, rating, need) {
 }
 function freeAccounts(alias) {
   const used = new Set([
-    ...C.read('reviews').filter(r => r.alias === alias).map(r => r.email),
+    ...C.read('reviews').filter(r => r.alias === alias && r.state !== 'deleted').map(r => r.email),
     ...C.read('jobs').filter(j => j.alias === alias && j.status !== 'failed').map(j => j.email),
   ]);
   return C.read('accounts').filter(a => a.state === 'valid' && a.pass && !used.has(a.email) && !(a.lastMap === alias && a.lastReviewAt));
