@@ -274,6 +274,12 @@ async function verifyReviews(c, list) {
 async function cycle(c, a) {
   lock();
   const dry = !!a.dry;
+  const planned = S.read('queue').filter(q => q.status === 'planned');
+  if (planned.length) {
+    const ids = new Set(planned.map(q => q.id));
+    S.write('jobs', S.read('jobs').filter(j => !(ids.has(j.queueId) && j.status === 'queued')));
+    for (const q of planned) S.upsert('queue', x => x.id, { ...q, status: 'pending' });
+  }
   const pend = await pullOrCreate(c, a);
   let jobs = await planQueue(c);
   if (!dry && !jobs.length && a.check) {
@@ -287,9 +293,10 @@ async function cycle(c, a) {
     await verifyReviews(c, done);
     for (const q of S.read('queue').filter(q => q.status === 'planned')) {
       const js = S.read('jobs').filter(j => j.queueId === q.id);
-      const open = js.filter(j => !['done', 'already', 'failed', 'needs_email'].includes(j.status));
-      const st = open.length ? 'posting' : js.some(j => j.status === 'done') ? 'done' : 'failed';
-      S.upsert('queue', x => x.id, { ...q, status: st, updatedAt: new Date().toISOString() });
+      const finished = js.filter(j => ['done', 'already', 'needs_email', 'failed'].includes(j.status));
+      const open = js.filter(j => !finished.includes(j));
+      const st = !finished.length ? 'pending' : open.length ? 'posting' : js.some(j => j.status === 'done') ? 'done' : 'failed';
+      S.upsert('queue', x => x.id, { ...q, status: st, note: st === 'pending' ? 'chưa chạy được, thử lại' : q.note, updatedAt: new Date().toISOString() });
     }
   }
   await sheetPush(c).catch(e => say('sheet push lỗi:', e.message));
