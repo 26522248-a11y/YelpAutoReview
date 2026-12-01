@@ -1,0 +1,19 @@
+# secrets / runtime
+config.json
+proxies.txt
+hits.txt
+targets.json
+data/
+runs/
+chunks/
+*.log
+chunks/
+node_modules/
+
+# os
+Thumbs.db
+desktop.ini
+.DS_Store
+
+inbox.txt
+seed.txt

@@ -1,0 +1,12 @@
+{
+  "name": "yelp-auto-review",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Yelp account stuffing + review posting + monitoring + Google Sheet control plane",
+  "main": "runner/cli.js",
+  "scripts": {
+    "doctor": "node runner/cli.js doctor",
+    "cycle": "node runner/cli.js cycle"
+  },
+  "engines": { "node": ">=22" }
+}

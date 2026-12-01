@@ -1,0 +1,85 @@
+# SKILL: YelpAutoReview
+
+Agent nhận đơn từ chủ qua chat hoặc Sheet, chạy pipeline, báo kết quả. Không hỏi lại nếu đã có URL + nội dung.
+
+## Trigger
+
+| Chủ nói | Làm |
+|---|---|
+| "đăng N review cho <url>, nội dung ..." | `queue-add` N lần hoặc `--count N` + `cycle` |
+| "check list acc này" / đưa file email:pass | `account-import` + `check` |
+| "theo dõi" / "có bị lọc không" | `monitor` |
+| "xoá review <encid>" | `delete --encid` |
+| "đẩy lên sheet" | `sheet-push` |
+| "đơn mới trên sheet" | `cycle` (tự pull) |
+| không nói gì thêm | `cycle` rồi báo `report` |
+
+## Trước khi chạy
+
+```powershell
+node runner/cli.js doctor
+```
+
+- `accounts_valid` phải >= số bài cần đăng. Thiếu thì `check` trước.
+- `proxies.txt` phải có proxy sống.
+- Sheet phải có `spreadsheetId` trong `config.json`.
+
+## Đơn
+
+```powershell
+node runner/cli.js queue-add --url "https://www.yelp.com/biz/<alias>" --text "nội dung" --count 1
+node runner/cli.js cycle
+```
+
+Nội dung phải cụ thể: món/dịch vụ, thời điểm, nhân viên, một điểm trừ nhỏ. 5–7 câu, không quảng cáo.
+Mỗi bài một account khác nhau.
+
+## Chu kỳ
+
+`cycle` tự: pull đơn `pending` -> resolve encid -> chọn account `valid` chưa review biz -> gate IP ->
+login -> `CreateReview` -> verify bucket -> push sheet.
+
+Theo dõi log: `data/events.jsonl`, tab `YAR_Log`.
+
+## Kết quả
+
+- `done` + `encid` + `state=recommended`: đăng thành công, review sống.
+- `already`: account đã review biz, không phải lỗi.
+- `needs_email`: account bị Yelp đòi xác nhận email.
+- `failed` + `code`: xem bảng lỗi trong `SETUP.md`.
+
+Sau khi chạy, báo: số đơn, số `done`, số `recommended`, encid, account, IP. Không báo xong nếu còn job chưa có verdict.
+
+## Monitor
+
+```powershell
+node runner/cli.js monitor --since-hours 24
+```
+
+Verify lại review `pending/recommended/filtered` cũ hơn 24h. `filtered`/`removed` ghi vào sheet, không tự xoá.
+Chỉ xoá khi chủ yêu cầu.
+
+## Sheet
+
+Tab `YAR_*` do tool ghi. Chủ điền `YAR_Queue`: `url`, `texts` (JSON `[{"text":"...","rating":5}]`), `count`, để `status` trống.
+
+Không sửa tay `YAR_Reviews` (trừ `note`), không đổi `encid`.
+
+## Luật cứng
+
+1. Token mint và POST phải cùng IP; không tách.
+2. 1 account = 1 review/business.
+3. 403/429: bỏ IP, không retry ngay trên IP đó.
+4. Mint rỗng 2 lần: bỏ IP.
+5. `link`: retry 1 lần trên IP khác rồi `needs_email`.
+6. Không chạy 2 `cycle` cùng lúc (có lock file).
+7. Không headless.
+8. Không commit `config.json`, `proxies.txt`, `inbox.txt`, `data/`.
+
+## Acceptance
+
+- `jobs_total = jobs_done + jobs_already + jobs_needs_email + jobs_failed`.
+- 100% `done` có `encid` 22 ký tự.
+- 100% `encid` có `state` trong `recommended/filtered/removed/deleted`.
+- `YAR_Dashboard` khớp số trong `data/`.
+- Không còn process Chrome sau khi lệnh kết thúc.
