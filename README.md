@@ -41,6 +41,9 @@ The encoded endpoint and `PACE=0` only affect speed; they do not change the link
 Set `GATE=0` to disable the gate. If the rate stays above ~11%, the exit is burned - rotate
 `sessid`/account rather than raising rows per IP.
 
+Full diagnosis, every tested-and-wrong hypothesis, and the measurement protocol:
+[reference/MAGIC-LINK.md](reference/MAGIC-LINK.md).
+
 ## Bandwidth
 
 All page traffic is paid for by the metered proxy, so the runner drops what the login/captcha flow does not need:
@@ -112,6 +115,7 @@ runner/measure-bytes.js     page-byte measurement, direct connection
 runner/check-mint.js        confirms the bandwidth filters do not break token minting
 runner/bw-blocklist.js      analytics/ad hosts failed locally before any proxy byte
 reference/MEASUREMENTS.md   measured rates and limits
+reference/MAGIC-LINK.md     magic-link taxonomy, root cause, tested-and-wrong hypotheses
 reference/PITFALLS.md       failure catalogue, 28 modes, symptom -> fix
 testpace/                   encoded-path probes and the full measurement write-up
 examples/                   sample list, proxy file, redacted evidence record
