@@ -48,7 +48,24 @@ Số liệu cũ: 16 `post/chunk_fail` cho 12 `created` — gần như mọi job 
 | `perIp = 6`: 6 login + 6 review POST trên một IP | Review nặng hơn login rất nhiều; 1 IP nhiều account làm tăng filtered/burn | `perIp = 2`, `workers = 2` (4 GB RAM, 3 worker = 0 verdict) |
 | Không kiểm proxy trước khi chạy | Proxy sống/chết lẫn lộn, chunk chết ngẫu nhiên | Gate 6 proxy mobile mới: cả 6 trả 200, ~232 KB, IP US (3 IPv4 + 3 IPv6) |
 
-## 6. Acceptance mới (kiểm bằng `node runner\cli.js report`)
+## 7. Đợt sửa 3 — root cause của "login OK rồi bị văng" trên Paradise
+
+Triệu chứng: 3 account login sạch bằng `check` (cùng proxy pool), vài phút sau vào job Paradise đều trả `link`.
+Nghi phạm ban đầu (pool nóng, account bị gắn cờ) đều sai.
+
+Đo được: session có `-city-portland` (geo của Paradise) **hydrate fail** — trang không đạt 200 kB + `#ajax-login`.
+`chunk` chỉ set `cityFail` khi **gate** fail, không set khi **hydrate** fail, nên mỗi lượt vẫn thử lại city,
+mở browser trên trạng thái dở rồi mới login → Yelp chuyển sang magic link.
+
+Sửa:
+- `hydrate` fail cũng set `cityFail` cho alias.
+- `runJobs` nhớ `lastWhy`; lượt sau bỏ city ngay thay vì thử lại.
+- Account `new` được dùng trực tiếp: login → chấm profile → phân loại → review trong cùng session/IP (`PIPELINE.md`).
+
+Kết quả: Paradise đăng được ngay lượt kế tiếp bằng account thứ 4, encid `3j_-6qSPydBidm8aI8B4TQ`, recommended.
+Bài học: khi **mọi account đều fail ở cùng một map**, lỗi nằm ở đường đi (proxy/geo/hydrate), không phải account.
+
+## 8. Acceptance mới (kiểm bằng `node runner\cli.js report`)
 
 ```json
 "verdict": { "jobs_total": N, "with_verdict": N, "hung": 0, "ok": true }

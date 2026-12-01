@@ -247,7 +247,11 @@ function freeAccounts(alias) {
     ...C.read('reviews').filter(r => r.alias === alias && r.state !== 'deleted').map(r => r.email),
     ...C.read('jobs').filter(j => j.alias === alias && j.status !== 'failed').map(j => j.email),
   ]);
-  return C.read('accounts').filter(a => a.state === 'valid' && a.pass && !used.has(a.email));
+  const pool = C.read('accounts').filter(a => a.pass && !used.has(a.email));
+  // valid trước; hết thì lấy 'new' (chưa từng login) — login + chấm profile + review trong cùng 1 session.
+  const valid = pool.filter(a => a.state === 'valid');
+  const fresh = pool.filter(a => a.state === 'new');
+  return [...valid, ...fresh];
 }
 async function prefetchTexts(c) {
   const px = proxies()[0];
@@ -282,8 +286,9 @@ async function plan(c) {
     if (!GEO.get(q.alias)) await GEO.ensure(q.alias, px).catch(() => null);
     const pr = String(q.priority || '').trim();
     let pool = freeAccounts(q.alias);
-    if (/^vip$/i.test(pr)) pool = pool.filter(a => a.class === 'vip');
-    else if (/^th/i.test(pr)) pool = pool.filter(a => a.class !== 'vip');
+    // Ưu tiên theo nhóm khi đã biết hạng; chưa có account đúng hạng thì vẫn dùng (login xong chấm lại hạng).
+    if (/^vip$/i.test(pr)) { const v = pool.filter(a => a.class === 'vip'); if (v.length) pool = v; }
+    else if (/^th/i.test(pr)) { const n2 = pool.filter(a => a.class !== 'vip'); if (n2.length) pool = n2; }
     pool.sort((a, b) => jobs.filter(j => j.email === a.email).length - jobs.filter(j => j.email === b.email).length || (b.class === 'vip') - (a.class === 'vip'));
     if (!pool.length) { C.upsert('queue', q => q.id, { ...q, status: 'no_account', note: 'cần ' + left + ' account chưa review map này' }); continue; }
     const usedTexts = new Set(C.read('jobs').filter(j => j.alias === q.alias && j.status !== 'failed').map(j => j.text));
@@ -330,11 +335,18 @@ function apply(r) {
   if (r.ev === 'login_fail' && r.state === 'badpass') status = 'failed';
   const note = (attempts > 1 ? '#' + attempts + ' ' : '') + (r.note || '');
   C.upsert('jobs', x => x.jobId, { ...j, status, attempts, encid: r.encid || null, code: r.code || null, note: note.slice(0, 260), finishedAt: new Date().toISOString() });
+  say('job', (r.alias || '').slice(0, 30), r.email, '->', status, r.encid || r.code || (r.note || '').slice(0, 20));
   const a = C.find('accounts', x => x.email === r.email);
-  if (a && ['created', 'already', 'needs_email', 'login_fail'].includes(r.ev)) {
-    const st = r.ev === 'needs_email' ? 'unconfirmed' : r.state === 'badpass' ? 'dead' : a.state;
-    const st2 = (st === 'unconfirmed' && (r.ev === 'created' || r.ev === 'already')) ? 'valid' : st;
-    C.upsert('accounts', x => x.email, { ...a, state: st2, loginCount: (a.loginCount || 0) + 1, lastLoginAt: new Date().toISOString(), lastIp: r.ip || a.lastIp, lastMap: r.alias, lastMapName: C.find('queue', q => q.alias === r.alias)?.name || a.lastMapName, lastReviewAt: r.ev === 'created' ? new Date().toISOString() : a.lastReviewAt, reviewCount: (a.reviewCount || 0) + (r.ev === 'created' ? 1 : 0) });
+  if (a) {
+    const st0 = r.ev === 'needs_email' ? 'unconfirmed' : r.ev === 'login_fail' && r.state === 'badpass' ? 'dead' : null;
+    const st = st0 || (r.prof && r.prof.s === 200 ? 'valid' : a.state);
+    const patch = { ...a, state: st, loginCount: (a.loginCount || 0) + 1, lastLoginAt: new Date().toISOString(), lastIp: r.ip || a.lastIp, lastMap: r.alias || a.lastMap, lastMapName: C.find('queue', q => q.alias === r.alias)?.name || a.lastMapName, lastReviewAt: r.ev === 'created' ? new Date().toISOString() : a.lastReviewAt, reviewCount: (a.reviewCount || 0) + (r.ev === 'created' ? 1 : 0) };
+    if (r.prof && r.prof.s === 200) {
+      const stats = { reviews: r.prof.reviews || 0, photos: r.prof.photos || 0, friends: r.prof.friends || 0, avatar: !!r.prof.avatar, name: r.prof.name || '', elite: !!r.prof.elite };
+      const cls = stats.elite || (stats.reviews >= 10 && stats.photos >= 3 && stats.avatar) || stats.reviews >= 25 || (stats.reviews >= 5 && stats.photos >= 5) ? 'vip' : 'normal';
+      Object.assign(patch, { stats, class: cls, profileName: stats.name || a.profileName || '', hits: (a.hits || 0) + 1, hitAt: new Date().toISOString() });
+    }
+    C.upsert('accounts', x => x.email, patch);
   }
   if (r.encid) C.upsert('reviews', x => x.encid, { encid: r.encid, alias: r.alias, email: r.email, rating: r.rating, text: r.text, state: 'pending', postedAt: new Date().toISOString() });
   const q = C.find('queue', x => x.alias === r.alias);
@@ -363,6 +375,7 @@ async function runJobs(c, jobs, mock) {
   const one = async () => {
     while (chunks.length && fails < 9) {
       let pend = chunks.shift(), got = [];
+      let lastWhy = '';
       for (let at = 0; at < 3 && pend.length; at++) {
         const slot = pick(); if (!slot) { log('post', 'pool_dead', {}); break; }
         const g = await C.gate(C.session(slot.p), 25000);
@@ -375,10 +388,10 @@ async function runJobs(c, jobs, mock) {
         const sess = await B.open(null, ++bid, { cacheDir: path.join(C.DIR, 'cache', 'w' + (bid % 2)) });
         if (!sess) { log('post', 'chrome_fail', bid); fails++; continue; }
         try {
-          const r = await B.chunk({ ...ctx, sess }, pend, slot.p, Date.now() % 100000, { useCity: at < 2 }).catch(e => ({ ok: false, out: [], why: e.message }));
+          const r = await B.chunk({ ...ctx, sess }, pend, slot.p, Date.now() % 100000, { useCity: at === 0 && lastWhy !== 'hydrate' }).catch(e => ({ ok: false, out: [], why: e.message }));
           got.push(...r.out);
           pend = pend.filter(j => !got.some(x => x.jobId === j.jobId));
-          if (!r.ok) { fails++; log('post', 'chunk_fail', r.why); if (r.why === 'block') dead.add(slot.i); } else fails = 0;
+          if (!r.ok) { fails++; lastWhy = r.why; log('post', 'chunk_fail', r.why); if (r.why === 'block') dead.add(slot.i); } else { fails = 0; lastWhy = ''; }
         } finally { sess.close(); }
         await C.sleep(1200);
       }
