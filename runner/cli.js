@@ -163,12 +163,14 @@ async function runCheck(c, f, take, workers, recheck) {
   const lines = fs.readFileSync(src, 'utf8').split(/\r?\n/).filter(Boolean);
   const chunks = []; for (let i = 0; i < lines.length; i += 250) chunks.push(lines.slice(i, i + 250));
   let pi = 0, valid = 0, bad = 0;
+  const seenEmails = new Set();
   const handle = out => {
     const links = [];
     if (!fs.existsSync(out)) return links;
     for (const l of fs.readFileSync(out, 'utf8').split(/\r?\n/).filter(Boolean)) {
       let o; try { o = JSON.parse(l); } catch (e) { continue; }
       if (!o.email) continue;
+      seenEmails.add(o.email);
       const a = C.find('accounts', x => x.email === o.email); if (!a) continue;
       if (o.success && (o.zssLen >= 20 || o.profileStatus === 200)) {
         valid++;
@@ -206,6 +208,24 @@ async function runCheck(c, f, take, workers, recheck) {
       const ch = retry.slice(i, i + 250);
       for (let at = 0; at < 2; at++) { const r = await batch(ch, 3 + at); if (r) break; }
     }
+  }
+  // Vòng bù: row không có record nào (route noise / chunk chết / gate fail) không được bỏ.
+  // Chạy lại tối đa 2 lượt trên IP mới; còn lại ghi nhận là unresolved, không giả vờ có verdict.
+  const inputEmails = lines.map(x => x.split(':')[0]);
+  let missing = inputEmails.filter(e => !seenEmails.has(e));
+  for (let pass = 1; pass <= 2 && missing.length; pass++) {
+    log('check', 'missed_retry', { n: missing.length, pass });
+    const ch = missing.map(e => { const a = C.find('accounts', z => z.email === e); return a ? e + ':' + a.pass : ''; }).filter(Boolean);
+    if (!ch.length) break;
+    for (let i = 0; i < ch.length; i += 250) {
+      const part = ch.slice(i, i + 250);
+      for (let at = 0; at < 2; at++) { const r = await batch(part, 5 + at); if (r) break; }
+    }
+    missing = missing.filter(e => !seenEmails.has(e));
+  }
+  if (missing.length) {
+    log('check', 'unresolved', { n: missing.length, emails: missing.slice(0, 20) });
+    for (const e of missing) { const a = C.find('accounts', x => x.email === e); if (a) C.upsert('accounts', x => x.email, { ...a, note: 'chưa có verdict (route noise/chunk chết) — chạy check lại' }); }
   }
   C.append('checkruns', { dir, valid, bad });
   try { fs.writeFileSync(path.join(ROOT, 'hits.txt'), C.read('accounts').filter(a => a.state === 'valid').map(a => a.email + ':' + a.pass).join('\n') + '\n'); } catch (e) {}
@@ -400,9 +420,22 @@ async function cycle(c, a) {
         for (const j of retry) C.upsert('jobs', x => x.jobId, { ...j, status: 'queued', attempts: (j.attempts || 0) + 1 });
         await runJobs(c, retry.map(j => ({ jobId: j.jobId, alias: j.alias, biz: j.biz, email: j.email, pass: j.pass, rating: j.rating, text: j.text })), !!a.mock);
       }
+      // mint rỗng / route noise: job còn 'queued' phải có thêm lượt trên IP mới, không để treo
+      for (let round = 1; round <= 2; round++) {
+        const left = C.read('jobs').filter(j => jobs.some(x => x.jobId === j.jobId) && j.status === 'queued' && (j.attempts || 0) < 3);
+        if (!left.length) break;
+        say('retry queued', left.length, 'round', round);
+        await runJobs(c, left.map(j => ({ jobId: j.jobId, alias: j.alias, biz: j.biz, email: j.email, pass: j.pass, rating: j.rating, text: j.text })), !!a.mock);
+      }
       const done = C.read('jobs').filter(j => jobs.some(x => x.jobId === j.jobId) && j.status === 'done');
       await verifyList(done, !!a.mock);
     } catch (e) { say('post lỗi:', e.message); }
+  }
+  // Chốt verdict cho mọi job của lần chạy này: không job nào được để 'queued' (treo).
+  if (jobs.length && !dry) {
+    for (const j of C.read('jobs').filter(j => jobs.some(x => x.jobId === j.jobId) && j.status === 'queued')) {
+      C.upsert('jobs', x => x.jobId, { ...j, status: 'failed', code: j.code || 'RETRY_EXHAUSTED', note: (j.note || '') + ' | hết lượt thử', finishedAt: new Date().toISOString() });
+    }
   }
   await sheetPush(c).catch(e => say('sheet push lỗi:', e.message));
   const js = C.read('jobs');
@@ -435,7 +468,19 @@ async function del(c, a) {
 async function report() {
   const by = (arr, k) => arr.reduce((m, x) => (m[x[k]] = (m[x[k]] || 0) + 1, m), {});
   const acc = C.read('accounts'), qs = C.read('queue'), js = C.read('jobs'), rv = C.read('reviews');
-  say(JSON.stringify({ accounts: by(acc, 'state'), maps: by(qs, 'status'), jobs: by(js, 'status'), reviews: by(rv, 'state'), slots_left: qs.reduce((s, q) => s + Math.max(0, needOf(q) - (q.done || 0)), 0) }, null, 2));
+  const st = by(js, 'status');
+  const verdicts = (st.done || 0) + (st.already || 0) + (st.needs_email || 0) + (st.failed || 0) + (st.cancelled || 0);
+  const hung = js.filter(j => j.status === 'queued').length;
+  say(JSON.stringify({
+    accounts: by(acc, 'state'),
+    maps: by(qs, 'status'),
+    jobs: st,
+    reviews: by(rv, 'state'),
+    slots_left: qs.reduce((s, q) => s + Math.max(0, needOf(q) - (q.done || 0)), 0),
+    verdict: { jobs_total: js.length, with_verdict: verdicts, hung, ok: verdicts === js.length },
+    reviews_missing_encid: js.filter(j => j.status === 'done' && !/^[A-Za-z0-9_-]{22}$/.test(j.encid || '')).length,
+    reviews_missing_state: rv.filter(r => !['recommended', 'filtered', 'removed', 'deleted'].includes(r.state)).length,
+  }, null, 2));
 }
 
 (async () => {
