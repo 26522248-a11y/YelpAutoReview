@@ -6,6 +6,7 @@ const fs = require('fs'), path = require('path'), os = require('os'), { spawn } 
 const C = require('../lib/core');
 const B = require('../lib/browser');
 const G = require('../lib/gen');
+const GEO = require('../lib/geo');
 
 const ROOT = path.join(__dirname, '..');
 const CACHE = path.join(ROOT, 'targets.json');
@@ -206,6 +207,26 @@ function freeAccounts(alias) {
   ]);
   return C.read('accounts').filter(a => a.state === 'valid' && a.pass && !used.has(a.email));
 }
+async function prefetchTexts(c) {
+  const px = proxies()[0];
+  const pend = C.read('queue').filter(q => ['pending', 'running', 'no_account', 'need_texts'].includes(q.status));
+  await Promise.allSettled(pend.map(async q => {
+    const left = Math.max(0, needOf(q) - (q.done || 0));
+    if (!left) return;
+    if (!freeAccounts(q.alias).length) return;
+    const used = new Set(C.read('jobs').filter(j => j.alias === q.alias && j.status !== 'failed').map(j => j.text));
+    const avail = (q.texts || []).map(x => typeof x === 'string' ? { text: x, rating: q.rating || 5 } : x).filter(x => x && String(x.text || '').trim().length >= 20 && !used.has(x.text));
+    if (avail.length >= left) return;
+    let name = q.name;
+    if (!name) { try { name = (await resolve(px, q.alias)).name; } catch (e) {} }
+    try {
+      const got = await G.generate(c, { name, alias: q.alias, rating: q.rating || 5, need: Math.min(5, left - avail.length), avoid: [...used, ...avail.map(x => x.text)] });
+      const add = got.map(x => ({ text: x, rating: q.rating || 5 }));
+      C.upsert('queue', x => x.id, { ...q, texts: [...(q.texts || []), ...add], updatedAt: new Date().toISOString() });
+    } catch (e) { log('gen', 'error', { alias: q.alias, err: e.message.slice(0, 120) }); }
+  }));
+}
+
 async function plan(c) {
   const jobs = [], px = proxies()[0];
   const pend = C.read('queue').filter(q => ['pending', 'running', 'no_account'].includes(q.status));
@@ -216,6 +237,7 @@ async function plan(c) {
     const left = Math.max(0, needOf(q) - (q.done || 0) - queued);
     if (!left) { C.upsert('queue', q => q.id, { ...q, status: (q.done || 0) >= needOf(q) ? 'done' : 'running' }); continue; }
     let t; try { t = await resolve(px, q.alias); } catch (e) { C.upsert('queue', q => q.id, { ...q, status: 'failed', note: e.message.slice(0, 180) }); continue; }
+    if (!GEO.get(q.alias)) await GEO.ensure(q.alias, px).catch(() => null);
     const pr = String(q.priority || '').trim();
     let pool = freeAccounts(q.alias);
     if (/^vip$/i.test(pr)) pool = pool.filter(a => a.class === 'vip');
@@ -283,7 +305,12 @@ function apply(r) {
 async function runJobs(c, jobs, mock) {
   if (mock) { for (const j of jobs) { await C.sleep(80); apply({ ...j, ev: 'created', encid: Buffer.from(j.jobId + Date.now()).toString('base64url').slice(0, 22), ip: 'mock' }); } return; }
   const px = proxies(); if (!px.length) throw new Error('proxies.txt rỗng');
-  const chunks = []; for (let i = 0; i < jobs.length; i += c.perIp) chunks.push(jobs.slice(i, i + c.perIp));
+  const chunks = [], last = new Map();
+  for (const j of jobs) {
+    let cur = last.get(j.alias);
+    if (!cur || cur.length >= c.perIp) { cur = []; chunks.push(cur); last.set(j.alias, cur); }
+    cur.push(j);
+  }
   const n = Math.max(1, Math.min(autoWorkers(c), chunks.length));
   const sessions = [];
   for (let k = 0; k < n; k++) {
@@ -297,7 +324,7 @@ async function runJobs(c, jobs, mock) {
     while (chunks.length && fails < 9) {
       let pend = chunks.shift(); let got = [];
       for (let at = 0; at < 3 && pend.length; at++) {
-        const r = await B.chunk({ ...ctx, sess }, pend, px[pi++ % px.length], Date.now() % 100000).catch(e => ({ ok: false, out: [], why: e.message }));
+        const r = await B.chunk({ ...ctx, sess }, pend, px[pi++ % px.length], Date.now() % 100000, { useCity: at < 2 }).catch(e => ({ ok: false, out: [], why: e.message }));
         got.push(...r.out);
         pend = pend.filter(j => !got.some(g => g.jobId === j.jobId));
         if (!r.ok) { fails++; log('post', 'chunk_fail', r.why); } else fails = 0;
@@ -331,6 +358,7 @@ async function cycle(c, a) {
   try { for (const d of fs.readdirSync(os.tmpdir())) { if (/^(yar\\d|cdp-|cy\\d)/.test(d)) { const p = path.join(os.tmpdir(), d); if (Date.now() - fs.statSync(p).mtimeMs > 1800000) fs.rmSync(p, { recursive: true, force: true }); } } } catch (e) {}
   for (const q of C.read('queue').filter(q => q.status === 'planned')) C.upsert('queue', x => x.id, { ...q, status: 'pending' });
   if (c.spreadsheetId) { try { const n = await sheetPull(c); if (n) say('pull', n); } catch (e) { say('sheet pull lỗi:', e.message); } }
+  if (!c.noGen) await prefetchTexts(c).catch(e => say('gen lỗi:', e.message));
   const qmap = new Map(C.read('queue').map(q => [q.alias, q])), seen = new Map(), seenKey = new Set();
   C.write('jobs', C.read('jobs').filter(j => {
     if (j.status !== 'queued') return true;
@@ -394,6 +422,7 @@ async function report() {
 (async () => {
   const a = args(process.argv.slice(2)), cmd = a._[0] || 'help', c = cfg();
   process.on('uncaughtException', e => { console.error('FATAL', e.message); process.exit(1); });
+  process.on('unhandledRejection', e => { console.error('WARN unhandled:', e && e.message || e); });
   try {
     switch (cmd) {
       case 'doctor': return await doctor(c);
@@ -422,5 +451,5 @@ async function report() {
       case 'report': return await report();
       default: say('doctor | sheet-init | sheet-pull | sheet-push | account-import | account-valid --email | check | queue-add | cycle [--dry|--mock] | monitor | delete --force | report');
     }
-  } catch (e) { console.error('FATAL', e.message); process.exit(1); }
+  } catch (e) { console.error('FATAL', e.stack || e.message); process.exit(1); }
 })();

@@ -21,7 +21,7 @@ Sửa `config.json`:
 
 - `spreadsheetId`: ID file Google Sheet (lấy giữa `/d/` và `/edit`).
 - `credentialsPath`: đường dẫn `credentials.json`.
-- `llm.apiKey`: Venice API key cho DeepSeek V4.1 Flash (hoặc đặt `VENICE_API_KEY`). `llm.model` giữ `deepseek-v4-1-flash`.
+- `llm.apiKey`: OpenCode Go key (`oc_sk_...`). API tự gửi header `x-opencode-session`. `llm.baseUrl` giữ `https://opencode.ai/inference/go/openai/v1/chat/completions`, `llm.model` = `deepseek-v4.1-flash`.
 - `durability`: `timeVisited` (true), `dwellMin`/`dwellMax` giây.
 - `shareEmail`: email chủ (tuỳ chọn).
 - Tab: giữ mặc định (`Tổng quan`, `Map`, `Tài khoản`, `Phân phối`, `Review`, `Nhật ký`).

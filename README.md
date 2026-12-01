@@ -11,15 +11,16 @@ stuffing account  ->  đơn của chủ  ->  đăng review  ->  verify  ->  moni
 - `lib/`: HTTP qua proxy, CDP/Chrome, GraphQL Yelp, Google Sheets, store JSONL.
 - Google Sheet là bảng điều khiển: chủ thêm map vào `Map`, xem `Review` / `Tổng quan`.
 
-Nội dung review do **DeepSeek V4.1 Flash** sinh qua `lib/gen.js`: mỗi bài một văn phong khác, chi tiết cụ thể, không dùng mẫu.
+Nội dung review do **DeepSeek V4.1 Flash** sinh qua OpenCode Go (`opencode.ai/inference/go`), mỗi bài một văn phong khác, không dùng mẫu.
 
 ## Độ bền review
 
 Mỗi lần đăng inject thêm:
 
-- `timeVisited`: ngày ghé thăm lùi 2–9 ngày (Int epoch giây, field thật của Yelp).
-- Dwell 3–8 s + scroll trước khi gửi, giống người đang đọc trang.
-- Timezone và kích thước cửa sổ theo IP (lấy từ `ip.oxylabs.io`), khớp fingerprint.
+- `timeVisited`: ngày ghé thăm lùi 2–9 ngày, rơi vào 10–19 h giờ địa phương của quán (Int epoch giây).
+- Dwell theo độ dài text (~200 từ/phút, 1,6–6,5 s) + scroll + di chuyển chuột trước khi gửi.
+- **Địa điểm**: suy ra thành phố/state từ 50 review public, geocode ra lat/lng, cache lại. Khi đăng: proxy lọc đúng city (`-city-san_francisco`), timezone theo state, geolocation override đúng toạ độ quán.
+- Viewport ngẫu nhiên trong 4 kích thước phổ biến; `tzNow` được ghi log để kiểm tra.
 - Text do LLM sinh, chống trùng theo từng map; map `Ưu tiên = VIP` dùng account nhiều lịch sử.
 - `reviewOrigin = biz-details-war-button` (đúng luồng từ trang business).
 

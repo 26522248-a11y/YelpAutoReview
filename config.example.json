@@ -9,11 +9,11 @@
   "defaultProxies": "./proxies.txt",
   "defaultAccounts": "./hits.txt",
   "llm": {
-    "baseUrl": "https://api.venice.ai/api/v1/chat/completions",
-    "apiKey": "VENICE_INFERENCE_KEY_...",
-    "model": "deepseek-v4-1-flash",
+    "baseUrl": "https://opencode.ai/inference/go/openai/v1/chat/completions",
+    "apiKey": "oc_sk_...",
+    "model": "deepseek-v4.1-flash",
     "temperature": 1.0,
-    "maxTokens": 1400
+    "maxTokens": 2400
   },
   "durability": {
     "timeVisited": true,
