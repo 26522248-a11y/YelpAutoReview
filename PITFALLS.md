@@ -198,6 +198,19 @@ Fix (all three layers are in `batch-fast.js`):
 - A brand-new tab still has the hCaptcha bundle loading, so `armWidget()` polls up to ~8 s, and an
   empty token on a fresh tab re-arms the widget up to 3 times (`rearm`) before the lane is dead.
 
+## 31. Magic link dây chuyền (tỉ lệ link 70%)
+
+Symptom: một chunk 25–50 dòng trả về gần như toàn bộ `We need to confirm it's really you` (link), trong khi vài dòng đầu vẫn có verdict thật.
+
+Cause: sau một response link, Yelp đã đẩy tab sang flow "gửi mail" — page/csrf cũ không còn dùng được. Runner cũ chỉ re-hydrate khi **login thành công**, nên các row sau POST bằng csrf/page cũ và rơi tiếp vào magic link (dây chuyền). Cùng cơ chế với mục 28 nhưng xảy ra sớm hơn nhiều vì mỗi row đổi account trên cùng một tab.
+
+Fix:
+- `isLink` → `link_refresh`: hydrate lại `/login/`, lấy csrf mới, re-arm widget trước khi sang row kế tiếp.
+- 3 link liên tiếp → nghỉ 1.5–3 s trước khi làm row mới.
+- Summary có `noise` (route noise, retry được) tách khỏi `linkChallenge` + `linkRate`/`noiseRate` để đo đúng KPI.
+
+Giới hạn thực tế: "link" ở đây là Yelp **đòi xác nhận email cho mật khẩu đúng**, không phải lỗi runner. Đo trên 518 dòng sạch: 9 valid + 13 needs-email → trong số account đúng mật khẩu, ~59% bị đòi confirm. Vì vậy `linkRate` toàn list ≈ 60–80% × tỉ lệ đúng mật khẩu của list; muốn <10% thì list phải có <15% mật khẩu đúng, hoặc account phải được xác nhận email trước.
+
 ## 30. Two overlapping waves died with EADDRINUSE
 
 Symptom: a second `batch-fast.js` (or a leftover runner from an interrupted wave) exits
