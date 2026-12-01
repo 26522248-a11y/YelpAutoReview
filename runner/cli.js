@@ -147,6 +147,11 @@ async function doctor(c) {
 }
 
 // ---------- accounts ----------
+function cleanTemp() {
+  // Chrome để lại profile 30-80 MB mỗi chunk; đầy đĩa làm hydrate stall, trông y như bị block.
+  try { for (const d of fs.readdirSync(os.tmpdir())) if (/^(yar\d|cdp-|cy\d)/.test(d)) fs.rmSync(path.join(os.tmpdir(), d), { recursive: true, force: true }); } catch (e) {}
+  try { const free = require('child_process').execSync('powershell -nop -c "(Get-PSDrive C).Free/1GB"', { encoding: 'utf8' }).trim(); say('disk', Number(free).toFixed(2), 'GB'); } catch (e) {}
+}
 function importAccounts(f) {
   let n = 0;
   for (const a of C.accounts(f)) { const cur = C.find('accounts', x => x.email === a.email); if (cur) { if (cur.pass !== a.pass) C.upsert('accounts', x => x.email, { ...cur, pass: a.pass, state: 'new' }); continue; } C.upsert('accounts', x => x.email, { email: a.email, pass: a.pass, state: 'new', hits: 0, loginCount: 0, reviewCount: 0 }); n++; }
@@ -245,7 +250,7 @@ function addMap(url, alias, texts, rating, need) {
 function freeAccounts(alias) {
   const used = new Set([
     ...C.read('reviews').filter(r => r.alias === alias && r.state !== 'deleted').map(r => r.email),
-    ...C.read('jobs').filter(j => j.alias === alias && j.status !== 'failed').map(j => j.email),
+    ...C.read('jobs').filter(j => j.alias === alias && ['done', 'already', 'queued'].includes(j.status)).map(j => j.email),
   ]);
   const pool = C.read('accounts').filter(a => a.pass && !used.has(a.email));
   // valid trước; hết thì lấy 'new' (chưa từng login) — login + chấm profile + review trong cùng 1 session.
@@ -418,6 +423,7 @@ function autoWorkers(c) {
 // ---------- cycle ----------
 async function cycle(c, a) {
   lock();
+  cleanTemp();
   const dry = !!a.dry;
   c.noGen = !!a['no-gen'];
   try { for (const d of fs.readdirSync(os.tmpdir())) { if (/^(yar\\d|cdp-|cy\\d)/.test(d)) { const p = path.join(os.tmpdir(), d); if (Date.now() - fs.statSync(p).mtimeMs > 1800000) fs.rmSync(p, { recursive: true, force: true }); } } } catch (e) {}
@@ -539,7 +545,7 @@ async function report() {
       case 'resolve': { const al = a.alias || (a.url || a._[1] || '').match(/\/biz\/([A-Za-z0-9_-]+)/)?.[1]; if (!al) throw new Error('cần --alias'); return say(JSON.stringify(await resolve(proxies()[0], al))); }
       case 'account-import': { const f = a.file || a._[1]; if (!f || !fs.existsSync(f)) throw new Error('không thấy file account'); say('imported', importAccounts(f)); return await sheetPush(c).catch(() => {}); }
       case 'account-valid': { lock(); const e = a.email || a._[1]; const x = C.find('accounts', z => z.email === e); if (!x) throw new Error('không thấy account'); C.upsert('accounts', z => z.email, { ...x, state: 'valid', hitAt: x.hitAt || new Date().toISOString() }); say('ok', e); return await sheetPush(c).catch(() => {}); }
-      case 'check': { const f = a.file ? path.resolve(a.file) : path.join(ROOT, 'inbox.txt'); if (!fs.existsSync(f)) throw new Error('không thấy ' + f); lock(); importAccounts(f); return say(JSON.stringify(await runCheck(c, f, Number(a.take || 250), Number(a.workers || 2), !!a.recheck))); }
+      case 'check': { const f = a.file ? path.resolve(a.file) : path.join(ROOT, 'inbox.txt'); if (!fs.existsSync(f)) throw new Error('không thấy ' + f); lock(); cleanTemp(); importAccounts(f); return say(JSON.stringify(await runCheck(c, f, Number(a.take || 250), Number(a.workers || 2), !!a.recheck))); }
       case 'queue-add': {
         lock();
         const url = a.url || a._[1];
