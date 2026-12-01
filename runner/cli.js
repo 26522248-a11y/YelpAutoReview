@@ -111,14 +111,15 @@ async function sheetPull(c) {
     const a = alias || (String(url || '').match(/\/biz\/([A-Za-z0-9_-]+)/) || [])[1];
     if (!url || !a) continue;
     let t = []; try { t = texts ? JSON.parse(texts) : []; } catch (e) { t = []; }
-    by.set(a, { url, alias: a, name: name || '', need: Number(need) || 1, done: Number(done) || 0, priority: priority || '', rating: Number(rating) || 5, texts: t, status: String(status || '').toLowerCase(), note: note || '' });
+    t = (Array.isArray(t) ? t : []).map(x => typeof x === 'string' ? { text: x, rating: Number(rating) || 5 } : x).filter(Boolean);
+    by.set(a, { url, alias: a, name: name || '', need: Number(need) || 1, done: Number(done) || 0, priority: String(priority || '').trim(), rating: Number(rating) || 5, texts: t, status: String(status || '').toLowerCase(), note: note || '' });
   }
   const keep = new Set(by.keys()), seen = new Set();
   C.write('queue', C.read('queue').filter(q => keep.has(q.alias) && !seen.has(q.alias) && seen.add(q.alias)));
   for (const [a, r] of by) {
     const cur = C.find('queue', q => q.alias === a);
     C.upsert('queue', q => q.id, {
-      id: cur ? cur.id : 'm_' + a, url: r.url, alias: a, name: cur?.name || r.name, need: r.need, priority: r.priority,
+      id: cur ? cur.id : 'm_' + a, url: r.url, alias: a, name: r.name || cur?.name || '', need: r.need, priority: r.priority,
       done: Math.max(r.done, cur?.done || 0), rating: r.rating, texts: r.texts.length ? r.texts : cur?.texts || [], note: r.note,
       status: r.status === 'paused' ? 'paused' : cur?.status === 'done' && r.done >= r.need ? 'done' : 'pending',
     });
@@ -136,7 +137,7 @@ async function doctor(c) {
   add('credentials', fs.existsSync(c.credentialsPath), c.credentialsPath);
   add('proxies', fs.existsSync(path.join(ROOT, 'proxies.txt')), 'proxies.txt');
   add('accounts_valid', C.read('accounts').filter(a => a.state === 'valid').length > 0, String(C.read('accounts').filter(a => a.state === 'valid').length));
-  if (c.spreadsheetId) { try { await C.tabs(c); add('sheet', true, c.spreadsheetId); } catch (e) { add('sheet', false, e.message); } }
+  if (c.spreadsheetId) { try { const names = (await C.tabs(c)).map(x => x.title); const miss = Object.values(c.sheetTabs).filter(t => !names.includes(t)); add('sheet', !miss.length, miss.length ? 'thiếu tab: ' + miss.join(',') : c.spreadsheetId); } catch (e) { add('sheet', false, e.message); } }
   out.forEach(r => say((r[1] ? 'OK' : 'FAIL').padEnd(5), r[0].padEnd(15), r[2]));
   if (out.some(r => !r[1] && ['node', 'chrome', 'credentials', 'sheet'].includes(r[0]))) process.exitCode = 1;
 }
@@ -147,11 +148,11 @@ function importAccounts(f) {
   for (const a of C.accounts(f)) { const cur = C.find('accounts', x => x.email === a.email); if (cur) { if (cur.pass !== a.pass) C.upsert('accounts', x => x.email, { ...cur, pass: a.pass, state: 'new' }); continue; } C.upsert('accounts', x => x.email, { email: a.email, pass: a.pass, state: 'new', hits: 0, loginCount: 0, reviewCount: 0 }); n++; }
   return n;
 }
-async function runCheck(c, f, take, workers) {
+async function runCheck(c, f, take, workers, recheck) {
   const dir = path.join(ROOT, 'runs', 'check-' + Date.now()), src = path.join(dir, 'in.txt');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(src, C.accounts(f).slice(0, take).map(a => a.email + ':' + a.pass).join('\n') + '\n');
-  log('check', 'start', { n: take });
+  log('check', 'start', { n: rows.length, take });
   const px = proxies();
   if (!px.length) throw new Error('proxies.txt rỗng hoặc không đọc được');
   const lines = fs.readFileSync(src, 'utf8').split(/\r?\n/).filter(Boolean);
@@ -165,6 +166,7 @@ async function runCheck(c, f, take, workers) {
       const g = await C.gate(sess); if (!g.ok) { log('check', 'gate_fail', g.code); continue; }
       const env = { ...process.env, LIST: list, OUT: out, PU_BASE: p.u, PW: p.p, BID: String(at), BUDGET: '250' };
       await new Promise(r => spawn(process.execPath, [path.join(__dirname, 'batch-fast.js')], { env, stdio: 'inherit' }).on('exit', r));
+      if (!fs.existsSync(out)) { log('check', 'no_out', { list }); continue; }
       for (const l of fs.readFileSync(out, 'utf8').split(/\r?\n/).filter(Boolean)) {
         let o; try { o = JSON.parse(l); } catch (e) { continue; }
         if (!o.email) continue;
@@ -201,7 +203,7 @@ function freeAccounts(alias) {
     ...C.read('reviews').filter(r => r.alias === alias && r.state !== 'deleted').map(r => r.email),
     ...C.read('jobs').filter(j => j.alias === alias && j.status !== 'failed').map(j => j.email),
   ]);
-  return C.read('accounts').filter(a => a.state === 'valid' && a.pass && !used.has(a.email) && !(a.lastMap === alias && a.lastReviewAt));
+  return C.read('accounts').filter(a => a.state === 'valid' && a.pass && !used.has(a.email));
 }
 async function plan() {
   const jobs = [], px = proxies()[0];
@@ -213,33 +215,45 @@ async function plan() {
     const left = Math.max(0, needOf(q) - (q.done || 0) - queued);
     if (!left) { C.upsert('queue', q => q.id, { ...q, status: (q.done || 0) >= needOf(q) ? 'done' : 'running' }); continue; }
     let t; try { t = await resolve(px, q.alias); } catch (e) { C.upsert('queue', q => q.id, { ...q, status: 'failed', note: e.message.slice(0, 180) }); continue; }
-    let texts = (q.texts || []).slice(0, left);
-    while (texts.length && texts.length < left) texts.push({ ...texts[texts.length % texts.length] });
+    const pr = String(q.priority || '').trim();
+    const usedTexts = new Set(C.read('jobs').filter(j => j.alias === q.alias && j.status !== 'failed').map(j => j.text));
+    const rawTexts = (q.texts || []).map(x => typeof x === 'string' ? { text: x, rating: q.rating || 5 } : x);
+    const texts = rawTexts.filter(x => x && String(x.text || '').trim().length >= 20 && !usedTexts.has(x.text)).slice(0, left);
     if (!texts.length) { C.upsert('queue', q => q.id, { ...q, status: 'failed', note: 'thiếu nội dung' }); continue; }
-    if (texts.some(t => !t.text || String(t.text).trim().length < 20)) { C.upsert('queue', q => q.id, { ...q, status: 'failed', note: 'nội dung < 20 ký tự' }); continue; }
     let pool = freeAccounts(q.alias);
-    if (/^vip$/i.test(q.priority)) pool = pool.filter(a => a.class === 'vip');
-    else if (/^th/i.test(q.priority)) pool = pool.filter(a => a.class !== 'vip');
+    if (/^vip$/i.test(pr)) pool = pool.filter(a => a.class === 'vip');
+    else if (/^th/i.test(pr)) pool = pool.filter(a => a.class !== 'vip');
     pool.sort((a, b) => jobs.filter(j => j.email === a.email).length - jobs.filter(j => j.email === b.email).length || (b.class === 'vip') - (a.class === 'vip'));
     if (!pool.length) { C.upsert('queue', q => q.id, { ...q, status: 'no_account', note: 'cần ' + left + ' account chưa review map này' }); continue; }
     const n = Math.min(left, pool.length, texts.length);
+    const short = texts.length < left ? 'thiếu ' + (left - texts.length) + ' nội dung' : '';
     for (let i = 0; i < n; i++) {
       const a = pool[i], tx = texts[i], jobId = C.uid('j');
       C.upsert('jobs', x => x.jobId, { jobId, queueId: q.id, alias: q.alias, biz: t.encid, email: a.email, pass: a.pass, rating: tx.rating || q.rating || 5, text: tx.text, status: 'queued', attempts: 0, createdAt: new Date().toISOString() });
       jobs.push({ jobId, alias: q.alias, biz: t.encid, email: a.email, pass: a.pass, rating: tx.rating || q.rating || 5, text: tx.text });
     }
-    C.upsert('queue', q => q.id, { ...q, status: n > 0 ? 'running' : 'no_account', name: q.name || t.name, encid: t.encid, updatedAt: new Date().toISOString() });
+    C.upsert('queue', q => q.id, { ...q, status: 'running', note: short || q.note || '', name: q.name || t.name, encid: t.encid, updatedAt: new Date().toISOString() });
   }
   return jobs;
 }
 function apply(r) {
   const j = C.find('jobs', x => x.jobId === r.jobId); if (!j) return;
-  const status = { created: 'done', needs_email: 'needs_email', already: 'already', retry: 'queued', login_fail: 'failed', create_error: 'failed', block: 'queued' }[r.ev] || 'failed';
-  C.upsert('jobs', x => x.jobId, { ...j, status, encid: r.encid || null, code: r.code || null, note: (r.note || '').slice(0, 260), finishedAt: new Date().toISOString() });
+  const retryable = ['retry', 'login_fail', 'block'].includes(r.ev);
+  const attempts = (j.attempts || 0) + (retryable ? 1 : 0);
+  let status;
+  if (r.ev === 'created') status = 'done';
+  else if (r.ev === 'needs_email') status = 'needs_email';
+  else if (r.ev === 'already') status = 'already';
+  else if (r.ev === 'create_error') status = 'failed';
+  else status = attempts >= 3 ? 'failed' : 'queued';
+  if (r.ev === 'login_fail' && r.state === 'badpass') status = 'failed';
+  const note = (attempts > 1 ? '#' + attempts + ' ' : '') + (r.note || '');
+  C.upsert('jobs', x => x.jobId, { ...j, status, attempts, encid: r.encid || null, code: r.code || null, note: note.slice(0, 260), finishedAt: new Date().toISOString() });
   const a = C.find('accounts', x => x.email === r.email);
-  if (a && r.ev !== 'retry' && r.ev !== 'block') {
+  if (a && ['created', 'already', 'needs_email', 'login_fail'].includes(r.ev)) {
     const st = r.ev === 'needs_email' ? 'unconfirmed' : r.state === 'badpass' ? 'dead' : a.state;
-    C.upsert('accounts', x => x.email, { ...a, state: st, loginCount: (a.loginCount || 0) + 1, lastLoginAt: new Date().toISOString(), lastIp: r.ip || a.lastIp, lastMap: r.alias, lastMapName: C.find('queue', q => q.alias === r.alias)?.name || a.lastMapName, lastReviewAt: r.ev === 'created' ? new Date().toISOString() : a.lastReviewAt, reviewCount: (a.reviewCount || 0) + (r.ev === 'created' ? 1 : 0) });
+    const st2 = (st === 'unconfirmed' && (r.ev === 'created' || r.ev === 'already')) ? 'valid' : st;
+    C.upsert('accounts', x => x.email, { ...a, state: st2, loginCount: (a.loginCount || 0) + 1, lastLoginAt: new Date().toISOString(), lastIp: r.ip || a.lastIp, lastMap: r.alias, lastMapName: C.find('queue', q => q.alias === r.alias)?.name || a.lastMapName, lastReviewAt: r.ev === 'created' ? new Date().toISOString() : a.lastReviewAt, reviewCount: (a.reviewCount || 0) + (r.ev === 'created' ? 1 : 0) });
   }
   if (r.encid) C.upsert('reviews', x => x.encid, { encid: r.encid, alias: r.alias, email: r.email, rating: r.rating, text: r.text, state: 'pending', postedAt: new Date().toISOString() });
   const q = C.find('queue', x => x.alias === r.alias);
@@ -298,10 +312,12 @@ async function cycle(c, a) {
   try { for (const d of fs.readdirSync(os.tmpdir())) { if (/^(yar\\d|cdp-|cy\\d)/.test(d)) { const p = path.join(os.tmpdir(), d); if (Date.now() - fs.statSync(p).mtimeMs > 1800000) fs.rmSync(p, { recursive: true, force: true }); } } } catch (e) {}
   for (const q of C.read('queue').filter(q => q.status === 'planned')) C.upsert('queue', x => x.id, { ...q, status: 'pending' });
   if (c.spreadsheetId) { try { const n = await sheetPull(c); if (n) say('pull', n); } catch (e) { say('sheet pull lỗi:', e.message); } }
-  const qmap = new Map(C.read('queue').map(q => [q.alias, q])), seen = new Map();
+  const qmap = new Map(C.read('queue').map(q => [q.alias, q])), seen = new Map(), seenKey = new Set();
   C.write('jobs', C.read('jobs').filter(j => {
     if (j.status !== 'queued') return true;
-    const q = qmap.get(j.alias); if (!q) return false;
+    const q = qmap.get(j.alias); if (!q || q.status === 'paused') return false;
+    if (seenKey.has(j.alias + '|' + j.email)) return false;
+    seenKey.add(j.alias + '|' + j.email);
     const cap = Math.max(0, needOf(q) - (q.done || 0)), n = seen.get(j.alias) || 0;
     if (n >= cap) return false; seen.set(j.alias, n + 1); return true;
   }));
@@ -340,9 +356,11 @@ async function monitor(c, a) {
   await sheetPush(c); say('ok');
 }
 async function del(c, a) {
+  lock();
   const enc = a.encid || a._[1], r = C.find('reviews', x => x.encid === enc);
   if (!a.force) throw new Error('xoá review cần --force (thao tác không hoàn tác được)');
   if (!r) throw new Error('không thấy encid');
+  if (!proxies().length) throw new Error('thiếu proxies.txt');
   const res = await B.removeOne(proxies(), r);
   say(JSON.stringify(res));
   if (res.ok) C.upsert('reviews', x => x.encid, { ...r, state: 'deleted', verifiedAt: new Date().toISOString() });
@@ -363,8 +381,9 @@ async function report() {
       case 'sheet-init': return await sheetInit(c);
       case 'sheet-push': await sheetPush(c); return say('pushed');
       case 'sheet-pull': return say('pulled', await sheetPull(c));
-      case 'account-import': say('imported', importAccounts(a.file || a._[1])); return await sheetPush(c).catch(() => {});
-      case 'check': { const f = a.file ? path.resolve(a.file) : path.join(ROOT, 'inbox.txt'); lock(); importAccounts(f); return say(JSON.stringify(await runCheck(c, f, Number(a.take || 250), Number(a.workers || 2)))); }
+      case 'account-import': { const f = a.file || a._[1]; if (!f || !fs.existsSync(f)) throw new Error('không thấy file account'); say('imported', importAccounts(f)); return await sheetPush(c).catch(() => {}); }
+      case 'account-valid': { lock(); const e = a.email || a._[1]; const x = C.find('accounts', z => z.email === e); if (!x) throw new Error('không thấy account'); C.upsert('accounts', z => z.email, { ...x, state: 'valid', hitAt: x.hitAt || new Date().toISOString() }); say('ok', e); return await sheetPush(c).catch(() => {}); }
+      case 'check': { const f = a.file ? path.resolve(a.file) : path.join(ROOT, 'inbox.txt'); if (!fs.existsSync(f)) throw new Error('không thấy ' + f); lock(); importAccounts(f); return say(JSON.stringify(await runCheck(c, f, Number(a.take || 250), Number(a.workers || 2), !!a.recheck))); }
       case 'queue-add': {
         lock();
         const url = a.url || a._[1];
@@ -382,7 +401,7 @@ async function report() {
       case 'monitor': return await monitor(c, a);
       case 'delete': return await del(c, a);
       case 'report': return await report();
-      default: say('doctor | sheet-init | sheet-pull | sheet-push | account-import | check | queue-add | cycle [--dry|--mock] | monitor | delete | report');
+      default: say('doctor | sheet-init | sheet-pull | sheet-push | account-import | account-valid --email | check | queue-add | cycle [--dry|--mock] | monitor | delete --force | report');
     }
   } catch (e) { console.error('FATAL', e.message); process.exit(1); }
 })();

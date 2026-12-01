@@ -427,7 +427,7 @@ const lanes = HOSTS.map((host, idx) => ({
         }
         if (lane.tokStreak >= 2) { lane.dead = true; rec({ event: 'lane_dead', host: lane.host, why: 'captcha' }); }
         if (!lanes.some(l => l.ready && !l.dead)) { rec({ event: 'abort', why: 'captcha', at: i + 1, tokMs }); blocked = true; break; }
-        await sleep(800);
+        await sleep(2000);
         continue;
       }
       lane.tokStreak = 0;
@@ -518,8 +518,8 @@ const lanes = HOSTS.map((host, idx) => ({
 
       let profileStatus = null, zss = null, stats = null;
       if (isSuccess) {
-        await sleep(2000);
-        const pr = await ev(lane, `(async()=>{ try { const r=await fetch('/profile',{credentials:'include'}); const t=await r.text(); const num=(re)=>{const m=t.match(re);return m?+m[1]:0;}; const av=t.match(/"avatarUrl":"(https?:[^"]+)"/)||t.match(/class="photo-box-img"[^>]*src="([^"]+)"/); const a=t.match(/href="[^"]*(?:tab=reviews|#reviews)"[^>]*>\\s*<[^>]+>\\s*(\\d+)/i); const b=t.match(/href="[^"]*(?:tab=photos|#photos)"[^>]*>\\s*<[^>]+>\\s*(\\d+)/i); return JSON.stringify({s:r.status,reviews:num(/"reviewCount":(\\d+)/)||(a?+a[1]:0),photos:num(/"photoCount":(\\d+)/)||(b?+b[1]:0),friends:num(/"friendCount":(\\d+)/),avatar:!!av}); } catch(e){ return JSON.stringify({s:-1}); } })()`);
+        await sleep(800);
+        const pr = await ev(lane, `(async()=>{ try { const r=await fetch('/profile',{credentials:'include'}); const t=await r.text(); const num=(re)=>{const m=t.match(re);return m?+m[1]:0;}; const av=t.match(/"avatarUrl":"(https?:[^"]+)"/)||t.match(/class="photo-box-img"[^>]*src="([^"]+)"/); const a=t.match(/href="[^"]*(?:tab=reviews|#reviews)"[^>]*>\\s*<[^>]+>\\s*(\\d+)/i); const b=t.match(/href="[^"]*(?:tab=photos|#photos)"[^>]*>\\s*<[^>]+>\\s*(\\d+)/i); return JSON.stringify({s:r.status,reviews:num(/"reviewCount":(\\d+)/)||(a?+a[1]:0),photos:num(/"photoCount":(\\d+)/)||(b?+b[1]:0),friends:num(/"friendCount":(\\d+)/),avatar:(function(){var u=av?(av[1]||''):'';return !!u&&!/default|placeholder|anonymous/i.test(u);})()}); } catch(e){ return JSON.stringify({s:-1}); } })()`);
         try { stats = JSON.parse(pr); } catch (e) { stats = { s: -1 }; }
         profileStatus = stats.s;
         const ck = await sendS(lane, 'Network.getAllCookies', {});

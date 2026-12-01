@@ -9,6 +9,7 @@ Agent nhận đơn từ chủ qua chat hoặc Sheet, chạy pipeline, báo kết
 | "đăng N review cho <url>, nội dung ..." | `queue-add` N lần hoặc `--count N` + `cycle` |
 | "check list acc này" / đưa file email:pass | `account-import` + `check` |
 | "theo dõi" / "có bị lọc không" | `monitor` |
+| "đã xác nhận email" | `account-valid --email <mail>` |
 | "xoá review <encid>" | `delete --encid <id> --force` (chỉ khi chủ yêu cầu rõ) |
 | "đẩy lên sheet" | `sheet-push` |
 | "đơn mới trên sheet" | `cycle` (tự pull) |

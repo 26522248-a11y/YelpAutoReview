@@ -29,7 +29,8 @@ node runner/cli.js doctor
 | `doctor` | kiểm tra node/Chrome/đĩa/config/sheet |
 | `sheet-init` | tạo tab + header + share |
 | `account-import --file inbox.txt` | nạp account mới |
-| `check --take 250 --workers 2` | chạy checker, ghi `valid/dead/unconfirmed` |
+| `account-valid --email <mail>` | đánh dấu valid sau khi xác nhận email |
+| `check --take 250 --workers 2` | chạy checker, ghi `valid/dead/unconfirmed`; bỏ qua acc đang `valid` (thêm `--recheck` để check lại) |
 | `queue-add --url <biz> --text "..."` | thêm đơn |
 | `cycle` | pull đơn pending -> plan -> đăng -> verify -> push sheet |
 | `monitor` | verify lại review cũ, cập nhật filtered/removed |
@@ -78,9 +79,7 @@ File: `1144j35xg59JXmQYG691iNPnjnxykJDmvQ7FR6LKJbpQ` (public writer, service acc
 - `Nhật ký`: mọi bước.
 
 Chủ chỉ cần thêm dòng vào `Map`, để trống `Trạng thái`. Tool tự chia account `valid` chưa review map đó, ưu tiên `VIP` trước.
- `texts` + `count`, để `status` trống hoặc `pending`.
-
-`texts` là JSON array: `[{"text":"...","rating":5}]`.
+`texts` là JSON array: `[{"text":"...","rating":5}]` hoặc `["text 1","text 2"]`. Số phần tử phải >= `count`; thiếu thì tool đăng phần có và ghi chú.
 
 ## An toàn
 
