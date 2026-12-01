@@ -84,7 +84,7 @@ Trạng thái review: `pending -> recommended | filtered | removed | deleted`.
 
 File: `1144j35xg59JXmQYG691iNPnjnxykJDmvQ7FR6LKJbpQ` (public writer, service account có quyền).
 
-- `Tài khoản`: STT, tài khoản, mật khẩu, **Nhóm (VIP/Thường)**, ngày hit, trạng thái, số review, số ảnh, avatar, bạn bè (`đã log ...`, `đã review ... · map`, `CHẾT`, `CẦN XÁC NHẬN EMAIL`), số lần login, số review, map gần nhất, IP gần nhất, login cuối, review cuối, ghi chú.
+- `Tài khoản`: STT, tài khoản, **Tên profile**, mật khẩu, **Nhóm (VIP/Thường)**, Elite, ngày hit, trạng thái, số review, số ảnh, avatar, bạn bè, số lần login, số review đã đăng, map gần nhất, IP gần nhất, login cuối, review cuối, ghi chú. Tên lấy từ trang `user_details`; VIP khi Elite, hoặc ≥ 25 review, hoặc ≥ 10 review + ≥ 3 ảnh + avatar, hoặc ≥ 5 review + ≥ 5 ảnh.
 - `Map`: chủ điền `Link map`, `Cần đăng`, `Ưu tiên` (`VIP`/`Thường`, trống = không ràng buộc), `Nội dung (JSON)`, `Rating`; tool điền `Đã đăng`, `Còn lại`, `Trạng thái`.
 - `Phân phối`: map ↔ account, trạng thái gán, encid.
 - `Review`: encid, map, account, ngày đăng, trạng thái, link `hrid`, verify cuối.

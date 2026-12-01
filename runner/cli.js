@@ -14,7 +14,7 @@ const LOCK = path.join(C.DIR, 'lock');
 
 const HEAD = {
   dashboard: ['metric', 'value'],
-  accounts: ['STT', 'Tài khoản', 'Mật khẩu', 'Nhóm', 'Ngày hit', 'Trạng thái', 'Review', 'Ảnh', 'Avatar', 'Bạn bè', 'Số lần login', 'Số review', 'Map gần nhất', 'IP gần nhất', 'Login cuối', 'Review cuối', 'Ghi chú', 'Cập nhật lúc'],
+  accounts: ['STT', 'Tài khoản', 'Tên profile', 'Mật khẩu', 'Nhóm', 'Elite', 'Ngày hit', 'Trạng thái', 'Review', 'Ảnh', 'Avatar', 'Bạn bè', 'Số lần login', 'Số review', 'Map gần nhất', 'IP gần nhất', 'Login cuối', 'Review cuối', 'Ghi chú', 'Cập nhật lúc'],
   maps: ['STT', 'Link map', 'Alias', 'Tên quán', 'Cần đăng', 'Đã đăng', 'Còn lại', 'Ưu tiên', 'Rating', 'Nội dung (JSON)', 'Trạng thái', 'Ghi chú', 'Cập nhật lúc'],
   plan: ['Ngày', 'Map', 'Tài khoản', 'Trạng thái', 'Encid', 'Ghi chú'],
   reviews: ['Encid', 'Map', 'Tài khoản', 'Ngày đăng', 'Trạng thái', 'Link kiểm tra', 'Verify cuối', 'Ghi chú'],
@@ -80,7 +80,7 @@ async function sheetPush(c) {
   if (!c.spreadsheetId) return;
   const t = c.sheetTabs, acc = C.read('accounts'), maps = C.read('queue'), jobs = C.read('jobs'), revs = C.read('reviews'), qs = C.read('queue');
   const rows = {
-    accounts: acc.map((a, i) => [i + 1, a.email, a.pass || '', a.class === 'vip' ? 'VIP' : 'Thường', hitOf(a) ? C.FULL(hitOf(a)) : '', statusText(a), a.stats?.reviews ?? '', a.stats?.photos ?? '', a.stats?.avatar ? 'Có' : 'Không', a.stats?.friends ?? '', a.loginCount || 0, a.reviewCount || 0, a.lastMapName || a.lastMap || '', a.lastIp || '', a.lastLoginAt ? C.FULL(a.lastLoginAt) : '', a.lastReviewAt ? C.FULL(a.lastReviewAt) : '', a.note || '', C.FULL()]),
+    accounts: acc.map((a, i) => [i + 1, a.email, a.profileName || a.stats?.name || '', a.pass || '', a.class === 'vip' ? 'VIP' : 'Thường', a.stats?.elite ? 'Có' : '', hitOf(a) ? C.FULL(hitOf(a)) : '', statusText(a), a.stats?.reviews ?? '', a.stats?.photos ?? '', a.stats?.avatar ? 'Có' : 'Không', a.stats?.friends ?? '', a.loginCount || 0, a.reviewCount || 0, a.lastMapName || a.lastMap || '', a.lastIp || '', a.lastLoginAt ? C.FULL(a.lastLoginAt) : '', a.lastReviewAt ? C.FULL(a.lastReviewAt) : '', a.note || '', C.FULL()]),
     maps: maps.map((q, i) => [i + 1, q.url || '', q.alias || '', q.name || '', needOf(q), q.done || 0, Math.max(0, needOf(q) - (q.done || 0)), q.priority || '', q.rating || 5, JSON.stringify(q.texts || []), q.status || '', q.note || '', q.updatedAt ? C.FULL(q.updatedAt) : '']),
     plan: jobs.map(j => [j.createdAt ? C.FULL(j.createdAt) : '', j.alias || '', j.email || '', j.status || '', j.encid || '', (j.note || '').slice(0, 200)]),
     reviews: revs.map(r => [r.encid || '', r.alias || '', r.email || '', r.postedAt ? C.FULL(r.postedAt) : '', r.state || '', r.link || '', r.verifiedAt ? C.FULL(r.verifiedAt) : '', r.note || '']),
@@ -153,7 +153,8 @@ function importAccounts(f) {
 async function runCheck(c, f, take, workers, recheck) {
   const dir = path.join(ROOT, 'runs', 'check-' + Date.now()), src = path.join(dir, 'in.txt');
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(src, C.accounts(f).slice(0, take).map(a => a.email + ':' + a.pass).join('\n') + '\n');
+  const rows = C.accounts(f).filter(x => { const a = C.find('accounts', z => z.email === x.email); return !a || a.state !== 'valid' || recheck; }).slice(0, take);
+  fs.writeFileSync(src, rows.map(a => a.email + ':' + a.pass).join('\n') + '\n');
   log('check', 'start', { n: rows.length, take });
   const px = proxies();
   if (!px.length) throw new Error('proxies.txt rỗng hoặc không đọc được');
@@ -175,9 +176,9 @@ async function runCheck(c, f, take, workers, recheck) {
         const a = C.find('accounts', x => x.email === o.email); if (!a) continue;
         if (o.success && (o.zssLen >= 20 || o.profileStatus === 200)) {
           valid++;
-          const stats = { reviews: o.reviews || 0, photos: o.photos || 0, friends: o.friends || 0, avatar: !!o.avatar };
-          const cls = (stats.reviews >= 10 && stats.photos >= 3 && stats.avatar) || stats.reviews >= 25 || (stats.reviews >= 5 && stats.photos >= 5) ? 'vip' : 'normal';
-          C.upsert('accounts', x => x.email, { ...a, pass: o.pass, state: 'valid', class: cls, stats, hitAt: new Date().toISOString(), hits: (a.hits || 0) + 1 });
+          const stats = { reviews: o.reviews || 0, photos: o.photos || 0, friends: o.friends || 0, avatar: !!o.avatar, name: o.name || '', elite: !!o.elite };
+          const cls = stats.elite || (stats.reviews >= 10 && stats.photos >= 3 && stats.avatar) || stats.reviews >= 25 || (stats.reviews >= 5 && stats.photos >= 5) ? 'vip' : 'normal';
+          C.upsert('accounts', x => x.email, { ...a, pass: o.pass, state: 'valid', class: cls, profileName: stats.name || a.profileName || '', stats, hitAt: new Date().toISOString(), hits: (a.hits || 0) + 1 });
         }
         else if (o.closed) { bad++; C.upsert('accounts', x => x.email, { ...a, state: 'closed' }); }
         else if (/or password you ent/.test(o.body || '') || o.validated) { bad++; C.upsert('accounts', x => x.email, { ...a, state: 'dead' }); }

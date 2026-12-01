@@ -67,7 +67,14 @@ Tab do tool ghi, trừ `Map`. Chủ thêm dòng vào `Map`: `Link map`, `Cần �
 
 Không sửa tay `Review`/`Phân phối` (trừ `Ghi chú`), không đổi `encid`.
 
-## Phân nhóm tài khoản\n\nSau mỗi lần `check`, account được chấm từ `/profile`: số review, số ảnh, avatar, bạn bè.\nVIP = (review ≥ 10 và ảnh ≥ 3 và có avatar) hoặc review ≥ 25 hoặc (review ≥ 5 và ảnh ≥ 5); còn lại là Thường.\nMap có `Ưu tiên = VIP` chỉ nhận VIP; `Thường` chỉ nhận Thường; để trống thì nhận cả hai nhưng VIP đứng trước.\n\n## Luật cứng
+## Phân nhóm tài khoản
+
+Sau mỗi lần `check`, account được chấm từ `/profile` (settings) rồi `/user_details?userid=...`: tên hiển thị, số review, số ảnh, avatar, bạn bè.
+VIP = Elite, hoặc review ≥ 25, hoặc (review ≥ 10 và ảnh ≥ 3 và có avatar), hoặc (review ≥ 5 và ảnh ≥ 5); còn lại là Thường.
+Tên profile (ví dụ `Sally O.`) ghi vào cột `Tên profile`; nếu trang settings không có tên thì lấy `first_name + last initial`.
+Map có `Ưu tiên = VIP` chỉ nhận VIP; `Thường` chỉ nhận Thường; để trống thì nhận cả hai nhưng VIP đứng trước.
+
+## Luật cứng
 
 1. Token mint và POST phải cùng IP; không tách.
 2. 1 account = 1 review/business.
