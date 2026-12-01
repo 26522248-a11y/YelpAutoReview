@@ -79,8 +79,14 @@ async function sheetInit(c) {
 async function sheetPush(c) {
   if (!c.spreadsheetId) return;
   const t = c.sheetTabs, acc = C.read('accounts'), maps = C.read('queue'), jobs = C.read('jobs'), revs = C.read('reviews'), qs = C.read('queue');
+  // Tab Tài khoản chỉ chứa account HIT; account đã review lên đầu, sau đó VIP, rồi theo tên.
+  const hits = acc.filter(hitOf).sort((x, y) =>
+    (!!y.lastReviewAt - !!x.lastReviewAt) ||
+    ((y.class === 'vip') - (x.class === 'vip')) ||
+    ((y.reviewCount || 0) - (x.reviewCount || 0)) ||
+    String(x.profileName || x.email).localeCompare(String(y.profileName || y.email)));
   const rows = {
-    accounts: acc.map((a, i) => [i + 1, a.email, a.profileName || a.stats?.name || '', a.pass || '', a.class === 'vip' ? 'VIP' : 'Thường', a.stats?.elite ? 'Có' : '', hitOf(a) ? C.FULL(hitOf(a)) : '', statusText(a), a.stats?.reviews ?? '', a.stats?.photos ?? '', a.stats?.avatar ? 'Có' : 'Không', a.stats?.friends ?? '', a.loginCount || 0, a.reviewCount || 0, a.lastMapName || a.lastMap || '', a.lastIp || '', a.lastLoginAt ? C.FULL(a.lastLoginAt) : '', a.lastReviewAt ? C.FULL(a.lastReviewAt) : '', a.note || '', C.FULL()]),
+    accounts: hits.map((a, i) => [i + 1, a.email, a.profileName || a.stats?.name || '', a.pass || '', a.class === 'vip' ? 'VIP' : 'Thường', a.stats?.elite ? 'Có' : '', hitOf(a) ? C.FULL(hitOf(a)) : '', statusText(a), a.stats?.reviews ?? '', a.stats?.photos ?? '', a.stats?.avatar ? 'Có' : 'Không', a.stats?.friends ?? '', a.loginCount || 0, a.reviewCount || 0, a.lastMapName || a.lastMap || '', a.lastIp || '', a.lastLoginAt ? C.FULL(a.lastLoginAt) : '', a.lastReviewAt ? C.FULL(a.lastReviewAt) : '', a.note || '', C.FULL()]),
     maps: maps.map((q, i) => [i + 1, q.url || '', q.alias || '', q.name || '', needOf(q), q.done || 0, Math.max(0, needOf(q) - (q.done || 0)), q.priority || '', q.rating || 5, JSON.stringify(q.texts || []), q.status || '', q.note || '', q.updatedAt ? C.FULL(q.updatedAt) : '']),
     plan: jobs.map(j => [j.createdAt ? C.FULL(j.createdAt) : '', j.alias || '', j.email || '', j.status || '', j.encid || '', (j.note || '').slice(0, 200)]),
     reviews: revs.map(r => [r.encid || '', r.alias || '', r.email || '', r.postedAt ? C.FULL(r.postedAt) : '', r.state || '', r.link || '', r.verifiedAt ? C.FULL(r.verifiedAt) : '', r.note || '']),
@@ -89,7 +95,7 @@ async function sheetPush(c) {
   const data = Object.entries(rows).filter(([, v]) => v.length).map(([k, v]) => ({ range: "'" + t[k] + "'!A2", values: v }));
   if (data.length) await C.putMany(c, data);
   const dash = [
-    ['accounts_total', acc.length], ['accounts_hit', acc.filter(hitOf).length], ['accounts_hit_unused', acc.filter(a => hitOf(a) && !a.lastReviewAt && a.state === 'valid').length],
+    ['accounts_total', hits.length], ['accounts_hit', acc.filter(hitOf).length], ['accounts_hit_unused', acc.filter(a => hitOf(a) && !a.lastReviewAt && a.state === 'valid').length],
     ['accounts_valid', acc.filter(a => a.state === 'valid').length], ['accounts_dead', acc.filter(a => a.state === 'dead').length], ['accounts_unconfirmed', acc.filter(a => a.state === 'unconfirmed').length],
     ['accounts_vip', acc.filter(a => a.class === 'vip').length], ['accounts_normal', acc.filter(a => a.class !== 'vip').length],
     ['maps_total', qs.length], ['maps_running', qs.filter(q => q.status === 'running').length],
