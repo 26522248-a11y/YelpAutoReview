@@ -163,6 +163,8 @@ async function runCheck(c, f, take, workers, recheck) {
   const lines = fs.readFileSync(src, 'utf8').split(/\r?\n/).filter(Boolean);
   const chunks = []; for (let i = 0; i < lines.length; i += 250) chunks.push(lines.slice(i, i + 250));
   let pi = 0, valid = 0, bad = 0;
+  const dead = new Set();
+  const pickPx = () => { for (let k = 0; k < px.length * 3; k++) { const i = pi++ % px.length; if (!dead.has(i)) return { p: px[i], i }; } return null; };
   const seenEmails = new Set();
   const handle = out => {
     const links = [];
@@ -185,10 +187,11 @@ async function runCheck(c, f, take, workers, recheck) {
     return links;
   };
   const batch = async (ch, at) => {
-    const p = px[pi++ % px.length]; if (!p) throw new Error('hết proxy');
+    const slot = pickPx(); if (!slot) throw new Error('pool chết: toàn bộ proxy 407/403');
+    const p = slot.p;
     const sess = C.session(p), list = path.join(dir, 'c' + Math.random().toString(36).slice(2, 6) + '.txt'), out = list + '.jsonl';
     fs.writeFileSync(list, ch.join('\n') + '\n');
-    const g = await C.gate(sess); if (!g.ok) { log('check', 'gate_fail', g.code); return null; }
+    const g = await C.gate(sess); if (!g.ok) { log('check', 'gate_fail', g.code); if (/40[37]|429/.test(String(g.err || '') + String(g.code))) dead.add(slot.i); return null; }
     const env = { ...process.env, LIST: list, OUT: out, PU_BASE: p.u, PW: p.p, BID: String(at), BUDGET: '250' };
     await new Promise(r => spawn(process.execPath, [path.join(__dirname, 'batch-fast.js')], { env, stdio: 'inherit' }).on('exit', r));
     if (!fs.existsSync(out)) { log('check', 'no_out', { list }); return null; }
@@ -351,28 +354,38 @@ async function runJobs(c, jobs, mock) {
     cur.push(j);
   }
   const n = Math.max(1, Math.min(autoWorkers(c), chunks.length));
-  const sessions = [];
-  for (let k = 0; k < n; k++) {
-    const s = await B.open(null, k, { cacheDir: path.join(C.DIR, 'cache', 'w' + k) });
-    if (s) sessions.push(s); else log('post', 'chrome_fail', k);
-  }
-  if (!sessions.length) throw new Error('không mở được Chrome');
-  let pi = 0, fails = 0;
+  // Pool health-gate (pool.ps1): mỗi chunk lấy session mới, gate trước khi mở Chrome.
+  // 407 = hết quota account, 403/429 = IP cháy -> bỏ account đó cho cả lần chạy.
+  const dead = new Set();
+  let pi = 0, fails = 0, bid = 0;
+  const pick = () => { for (let k = 0; k < px.length * 3; k++) { const i = pi++ % px.length; if (!dead.has(i)) return { p: px[i], i }; } return null; };
   const ctx = { durability: c.durability, rec: (e, d) => { if (!['gate', 'ip'].includes(e)) log('post', e, d); } };
-  const one = async sess => {
+  const one = async () => {
     while (chunks.length && fails < 9) {
-      let pend = chunks.shift(); let got = [];
+      let pend = chunks.shift(), got = [];
       for (let at = 0; at < 3 && pend.length; at++) {
-        const r = await B.chunk({ ...ctx, sess }, pend, px[pi++ % px.length], Date.now() % 100000, { useCity: at < 2 }).catch(e => ({ ok: false, out: [], why: e.message }));
-        got.push(...r.out);
-        pend = pend.filter(j => !got.some(g => g.jobId === j.jobId));
-        if (!r.ok) { fails++; log('post', 'chunk_fail', r.why); } else fails = 0;
+        const slot = pick(); if (!slot) { log('post', 'pool_dead', {}); break; }
+        const g = await C.gate(C.session(slot.p), 25000);
+        if (!g.ok) {
+          log('post', 'pool_skip', { code: g.code, err: g.err });
+          if (/40[37]|429/.test(String(g.err || '') + String(g.code))) dead.add(slot.i);
+          fails++; continue;
+        }
+        // Đổi IP = relaunch Chrome, không xoay upstream trong browser đang sống (pitfall #20).
+        const sess = await B.open(null, ++bid, { cacheDir: path.join(C.DIR, 'cache', 'w' + (bid % 2)) });
+        if (!sess) { log('post', 'chrome_fail', bid); fails++; continue; }
+        try {
+          const r = await B.chunk({ ...ctx, sess }, pend, slot.p, Date.now() % 100000, { useCity: at < 2 }).catch(e => ({ ok: false, out: [], why: e.message }));
+          got.push(...r.out);
+          pend = pend.filter(j => !got.some(x => x.jobId === j.jobId));
+          if (!r.ok) { fails++; log('post', 'chunk_fail', r.why); if (r.why === 'block') dead.add(slot.i); } else fails = 0;
+        } finally { sess.close(); }
+        await C.sleep(1200);
       }
       got.forEach(apply);
     }
-    sess.close();
   };
-  await Promise.all(sessions.map(one));
+  await Promise.all(Array.from({ length: n }, one));
 }
 async function verifyList(list, mock) {
   const px = proxies();

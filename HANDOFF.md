@@ -111,6 +111,10 @@ node runner\cli.js report
 
 - 5 account đang chờ xác nhận email (1 VIP Sally O.).
 - Blue Bottle + Saved By The Bagel + Paradise đã huỷ, chờ chủ duyệt lại.
+- Ổ đĩa < 2 GB: xoá `%TEMP%\yar*`, `cdp-*` trước khi chạy (Chrome stall trông như bị block).
+- Đổi IP bằng **relaunch Chrome**, không `setProxy` trên browser đang sống (phá tunnel → hydrate fail).
+- Mỗi chunk phải health-gate proxy; 407 = hết quota account Oxylabs, 403/429 = IP cháy → bỏ proxy đó cho cả lần chạy.
+- `perIp = 2`, `workers = 2` (máy 4 GB; 3 worker = 0 verdict).
 - Ảnh review chưa gửi kèm được (`CreateReview` không có field ảnh; cần mutation upload riêng).
 - `Sally O.` số ảnh đã đúng 15; nếu lần check sau ra 0, kiểm tra block `user_details` trong `batch-fast.js`.
 - `check` từng đánh `dead` cho account login OK nhưng Yelp trả `validated` (đòi xác nhận email) — đã sửa `runner/cli.js` để xếp vào `unconfirmed`.

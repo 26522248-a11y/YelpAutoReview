@@ -23,7 +23,9 @@ không có row nào bị bỏ im lặng, không có job treo `queued`.
 3. **Route noise ≠ verdict.** Magic-link do routing phải retry; chỉ sau khi retry hết mới kết luận `needs_email`.
 4. **`validated` (login đúng, Yelp đòi confirm) ≠ `dead` (sai mật khẩu).** Gộp hai thứ này làm mất account thật.
 5. **Job chưa có verdict thì lần chạy chưa xong.** Cycle phải tự chốt, kể cả khi Chrome/post lỗi giữa chừng.
-6. **Đĩa là biến số ẩn.** Dưới 2 GB: Chrome stall, không 403/429, dễ đổ lỗi sai cho proxy.
+5. **Đổi IP = relaunch Chrome.** Không xoay upstream trong browser đang sống; tunnel bị phá làm Chrome không hydrate lại được.
+6. **Proxy phải health-gate trước mỗi chunk.** 407 = quota, 403/429 = IP cháy; bỏ account đó cho cả lần chạy, không thử lại.
+7. **Đĩa là biến số ẩn.** Dưới 2 GB: Chrome stall, không 403/429, dễ đổ lỗi sai cho proxy.
 
 ## 3. Đối chiếu với yelp-VPS1 (học được gì)
 
@@ -35,7 +37,18 @@ không có row nào bị bỏ im lặng, không có job treo `queued`.
 | Tổng kết | `{jobs: {status: n}}` | `report.ps1` có `tokfail`/`unresolved` riêng | `report` thêm khối `verdict` |
 | Job treo | `queued` vô hạn | không có khái niệm job, nhưng không bỏ row | 2 vòng retry + `RETRY_EXHAUSTED` |
 
-## 4. Acceptance mới (kiểm bằng `node runner\cli.js report`)
+## 5. Đợt sửa 2 (sau khi thay proxy mobile) — vì sao tỉ lệ thành công thấp
+
+Số liệu cũ: 16 `post/chunk_fail` cho 12 `created` — gần như mọi job đều đi qua ít nhất một chunk chết.
+
+| Sai ở đâu | Root cause | Đã sửa |
+|---|---|---|
+| `runJobs` mở Chrome 1 lần/worker rồi **xoay upstream trong browser đang sống** | `setProxy` phá tunnel relay; Chrome network service không nối lại được → `hydrate` fail, trông như bị block (yelp-VPS1 pitfall #20) | Mỗi chunk (mỗi IP) **relaunch Chrome**, `close()` sau chunk |
+| Không có health-gate proxy; proxy 407 (`traffic limit`) hoặc 403 vẫn bị dùng lại | Nguồn `chunk_fail` lớn nhất; 407 là quota Oxylabs chứ không phải Yelp block | `pool_skip` gate từng session trước khi mở Chrome; 407/403/429 đánh dấu **dead** cho cả lần chạy; hết proxy sạch → `pool_dead` thay vì đốt tiếp |
+| `perIp = 6`: 6 login + 6 review POST trên một IP | Review nặng hơn login rất nhiều; 1 IP nhiều account làm tăng filtered/burn | `perIp = 2`, `workers = 2` (4 GB RAM, 3 worker = 0 verdict) |
+| Không kiểm proxy trước khi chạy | Proxy sống/chết lẫn lộn, chunk chết ngẫu nhiên | Gate 6 proxy mobile mới: cả 6 trả 200, ~232 KB, IP US (3 IPv4 + 3 IPv6) |
+
+## 6. Acceptance mới (kiểm bằng `node runner\cli.js report`)
 
 ```json
 "verdict": { "jobs_total": N, "with_verdict": N, "hung": 0, "ok": true }

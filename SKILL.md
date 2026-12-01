@@ -84,6 +84,9 @@ Map có `Ưu tiên = VIP` chỉ nhận VIP; `Thường` chỉ nhận Thường; 
 3. 403/429: bỏ IP, không retry ngay trên IP đó.
 4. Mint rỗng 2 lần: bỏ IP.
 5. `link`: retry 1 lần trên IP khác rồi `needs_email`. Gặp magic link khi login: đổi IP login lại, không giữ nguyên IP.
+6. Health-gate proxy trước mỗi chunk; 407 (quota Oxylabs) hoặc 403/429 → bỏ account proxy đó cho cả lần chạy.
+7. Đổi IP = relaunch Chrome, không xoay upstream trong browser đang sống.
+8. Token rỗng: re-arm widget rồi mint lại; 2 lần liên tiếp → bỏ chunk, đổi IP, không POST token rỗng.
 6. Không chạy 2 `cycle` cùng lúc (có lock file).
 7. Không headless.
 8. Không commit `config.json`, `proxies.txt`, `inbox.txt`, `data/`.
