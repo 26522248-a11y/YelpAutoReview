@@ -33,7 +33,7 @@ node runner/cli.js doctor
 | `queue-add --url <biz> --text "..."` | thêm đơn |
 | `cycle` | pull đơn pending -> plan -> đăng -> verify -> push sheet |
 | `monitor` | verify lại review cũ, cập nhật filtered/removed |
-| `delete --encid <id>` | login đúng account và xoá review |
+| `delete --encid <id> --force` | login đúng account và xoá review (không hoàn tác) |
 | `report` | thống kê local |
 
 `cycle` là lệnh chính. Chạy định kỳ (Task Scheduler) hoặc sau mỗi lần chủ thêm đơn.

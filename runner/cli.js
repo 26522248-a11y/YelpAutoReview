@@ -48,7 +48,7 @@ function lock() {
   fs.writeFileSync(LOCK, String(process.pid));
   process.on('exit', () => { try { fs.unlinkSync(LOCK); } catch (e) {} });
 }
-const proxies = () => C.pairs(path.join(ROOT, 'proxies.txt'));
+const proxies = () => { try { return C.pairs(path.join(ROOT, 'proxies.txt')); } catch (e) { return []; } };
 function cache() { try { return JSON.parse(fs.readFileSync(CACHE, 'utf8')); } catch (e) { return {}; } }
 async function resolve(px, alias) {
   const c = cache()[alias];
@@ -84,7 +84,8 @@ async function sheetPush(c) {
     reviews: revs.map(r => [r.encid || '', r.alias || '', r.email || '', r.postedAt ? C.FULL(r.postedAt) : '', r.state || '', r.link || '', r.verifiedAt ? C.FULL(r.verifiedAt) : '', r.note || '']),
   };
   for (const k of ['accounts', 'maps', 'plan', 'reviews']) await C.clear(c, t[k], 'A2:Z5000');
-  await C.putMany(c, Object.entries(rows).map(([k, v]) => ({ range: "'" + t[k] + "'!A2", values: v })));
+  const data = Object.entries(rows).filter(([, v]) => v.length).map(([k, v]) => ({ range: "'" + t[k] + "'!A2", values: v }));
+  if (data.length) await C.putMany(c, data);
   const dash = [
     ['accounts_total', acc.length], ['accounts_hit', acc.filter(hitOf).length], ['accounts_hit_unused', acc.filter(a => hitOf(a) && !a.lastReviewAt && a.state === 'valid').length],
     ['accounts_valid', acc.filter(a => a.state === 'valid').length], ['accounts_dead', acc.filter(a => a.state === 'dead').length], ['accounts_unconfirmed', acc.filter(a => a.state === 'unconfirmed').length],
@@ -109,7 +110,8 @@ async function sheetPull(c) {
     const [, url, alias, name, need, done, , priority, rating, texts, status, note] = r;
     const a = alias || (String(url || '').match(/\/biz\/([A-Za-z0-9_-]+)/) || [])[1];
     if (!url || !a) continue;
-    by.set(a, { url, alias: a, name: name || '', need: Number(need) || 1, done: Number(done) || 0, priority: priority || '', rating: Number(rating) || 5, texts: texts ? JSON.parse(texts) : [], status: String(status || '').toLowerCase(), note: note || '' });
+    let t = []; try { t = texts ? JSON.parse(texts) : []; } catch (e) { t = []; }
+    by.set(a, { url, alias: a, name: name || '', need: Number(need) || 1, done: Number(done) || 0, priority: priority || '', rating: Number(rating) || 5, texts: t, status: String(status || '').toLowerCase(), note: note || '' });
   }
   const keep = new Set(by.keys()), seen = new Set();
   C.write('queue', C.read('queue').filter(q => keep.has(q.alias) && !seen.has(q.alias) && seen.add(q.alias)));
@@ -142,7 +144,7 @@ async function doctor(c) {
 // ---------- accounts ----------
 function importAccounts(f) {
   let n = 0;
-  for (const a of C.accounts(f)) { if (C.find('accounts', x => x.email === a.email)) continue; C.upsert('accounts', x => x.email, { email: a.email, pass: a.pass, state: 'new', hits: 0, loginCount: 0, reviewCount: 0 }); n++; }
+  for (const a of C.accounts(f)) { const cur = C.find('accounts', x => x.email === a.email); if (cur) { if (cur.pass !== a.pass) C.upsert('accounts', x => x.email, { ...cur, pass: a.pass, state: 'new' }); continue; } C.upsert('accounts', x => x.email, { email: a.email, pass: a.pass, state: 'new', hits: 0, loginCount: 0, reviewCount: 0 }); n++; }
   return n;
 }
 async function runCheck(c, f, take, workers) {
@@ -151,28 +153,39 @@ async function runCheck(c, f, take, workers) {
   fs.writeFileSync(src, C.accounts(f).slice(0, take).map(a => a.email + ':' + a.pass).join('\n') + '\n');
   log('check', 'start', { n: take });
   const px = proxies();
+  if (!px.length) throw new Error('proxies.txt rỗng hoặc không đọc được');
   const lines = fs.readFileSync(src, 'utf8').split(/\r?\n/).filter(Boolean);
   const chunks = []; for (let i = 0; i < lines.length; i += 250) chunks.push(lines.slice(i, i + 250));
   let pi = 0, valid = 0, bad = 0;
   const one = async ch => {
-    const p = px[pi++ % px.length]; if (!p) throw new Error('hết proxy');
-    const sess = C.session(p), list = path.join(dir, 'c' + Math.random().toString(36).slice(2, 6) + '.txt'), out = list + '.jsonl';
-    fs.writeFileSync(list, ch.join('\n') + '\n');
-    const g = await C.gate(sess); if (!g.ok) { log('check', 'gate_fail', g.code); return; }
-    const env = { ...process.env, LIST: list, OUT: out, PU_BASE: p.u, PW: p.p, BID: String(pi), BUDGET: '250' };
-    await new Promise(r => spawn(process.execPath, [path.join(__dirname, 'batch-fast.js')], { env, stdio: 'inherit' }).on('exit', r));
-    for (const l of fs.readFileSync(out, 'utf8').split(/\r?\n/).filter(Boolean)) {
-      let o; try { o = JSON.parse(l); } catch (e) { continue; }
-      if (!o.email) continue;
-      const a = C.find('accounts', x => x.email === o.email); if (!a) continue;
-      if (o.success && (o.zssLen >= 20 || o.profileStatus === 200)) { valid++; const stats = { reviews: o.reviews || 0, photos: o.photos || 0, friends: o.friends || 0, avatar: !!o.avatar }; const cls = (stats.reviews >= 10 && stats.photos >= 3 && stats.avatar) || stats.reviews >= 25 || (stats.reviews >= 5 && stats.photos >= 5) ? 'vip' : 'normal'; C.upsert('accounts', x => x.email, { ...a, pass: o.pass, state: 'valid', class: cls, stats, hitAt: new Date().toISOString(), hits: (a.hits || 0) + 1 }); }
-      else if (o.closed) { bad++; C.upsert('accounts', x => x.email, { ...a, state: 'closed' }); }
-      else if (/or password you ent/.test(o.body || '') || o.validated) { bad++; C.upsert('accounts', x => x.email, { ...a, state: 'dead' }); }
-      else if (o.link) C.upsert('accounts', x => x.email, { ...a, state: 'unconfirmed' });
+    for (let at = 0; at < 3; at++) {
+      const p = px[pi++ % px.length]; if (!p) throw new Error('hết proxy');
+      const sess = C.session(p), list = path.join(dir, 'c' + Math.random().toString(36).slice(2, 6) + '.txt'), out = list + '.jsonl';
+      fs.writeFileSync(list, ch.join('\n') + '\n');
+      const g = await C.gate(sess); if (!g.ok) { log('check', 'gate_fail', g.code); continue; }
+      const env = { ...process.env, LIST: list, OUT: out, PU_BASE: p.u, PW: p.p, BID: String(at), BUDGET: '250' };
+      await new Promise(r => spawn(process.execPath, [path.join(__dirname, 'batch-fast.js')], { env, stdio: 'inherit' }).on('exit', r));
+      for (const l of fs.readFileSync(out, 'utf8').split(/\r?\n/).filter(Boolean)) {
+        let o; try { o = JSON.parse(l); } catch (e) { continue; }
+        if (!o.email) continue;
+        const a = C.find('accounts', x => x.email === o.email); if (!a) continue;
+        if (o.success && (o.zssLen >= 20 || o.profileStatus === 200)) {
+          valid++;
+          const stats = { reviews: o.reviews || 0, photos: o.photos || 0, friends: o.friends || 0, avatar: !!o.avatar };
+          const cls = (stats.reviews >= 10 && stats.photos >= 3 && stats.avatar) || stats.reviews >= 25 || (stats.reviews >= 5 && stats.photos >= 5) ? 'vip' : 'normal';
+          C.upsert('accounts', x => x.email, { ...a, pass: o.pass, state: 'valid', class: cls, stats, hitAt: new Date().toISOString(), hits: (a.hits || 0) + 1 });
+        }
+        else if (o.closed) { bad++; C.upsert('accounts', x => x.email, { ...a, state: 'closed' }); }
+        else if (/or password you ent/.test(o.body || '') || o.validated) { bad++; C.upsert('accounts', x => x.email, { ...a, state: 'dead' }); }
+        else if (o.link) C.upsert('accounts', x => x.email, { ...a, state: 'unconfirmed' });
+      }
+      return;
     }
+    log('check', 'gate_drop', ch.length);
   };
   await Promise.all(Array.from({ length: Math.min(workers, chunks.length) }, async () => { while (chunks.length) await one(chunks.shift()); }));
   C.append('checkruns', { dir, valid, bad });
+  try { fs.writeFileSync(path.join(ROOT, 'hits.txt'), C.read('accounts').filter(a => a.state === 'valid').map(a => a.email + ':' + a.pass).join('\n') + '\n'); } catch (e) {}
   await sheetPush(c).catch(() => {});
   return { valid, bad, dir };
 }
@@ -180,7 +193,7 @@ async function runCheck(c, f, take, workers) {
 // ---------- map / plan ----------
 function addMap(url, alias, texts, rating, need) {
   const id = 'm_' + (alias || Date.now().toString(36)), cur = C.find('queue', q => q.id === id);
-  C.upsert('queue', q => q.id, { id, url, alias, name: cur?.name || '', need, done: 0, rating, texts, status: 'pending', createdAt: new Date().toISOString() });
+  C.upsert('queue', q => q.id, { id, url, alias, name: cur?.name || '', need: Math.max(need, cur?.need || 0), done: cur?.done || 0, rating, texts, status: 'pending', createdAt: new Date().toISOString() });
   return id;
 }
 function freeAccounts(alias) {
@@ -192,7 +205,7 @@ function freeAccounts(alias) {
 }
 async function plan() {
   const jobs = [], px = proxies()[0];
-  const pend = C.read('queue').filter(q => ['pending', 'running'].includes(q.status));
+  const pend = C.read('queue').filter(q => ['pending', 'running', 'no_account'].includes(q.status));
   const aliases = new Set(pend.map(q => q.alias));
   for (const j of C.read('jobs')) if (j.status === 'queued' && aliases.has(j.alias)) jobs.push({ jobId: j.jobId, alias: j.alias, biz: j.biz, email: j.email, pass: j.pass, rating: j.rating, text: j.text });
   for (const q of pend) {
@@ -203,18 +216,19 @@ async function plan() {
     let texts = (q.texts || []).slice(0, left);
     while (texts.length && texts.length < left) texts.push({ ...texts[texts.length % texts.length] });
     if (!texts.length) { C.upsert('queue', q => q.id, { ...q, status: 'failed', note: 'thiếu nội dung' }); continue; }
+    if (texts.some(t => !t.text || String(t.text).trim().length < 20)) { C.upsert('queue', q => q.id, { ...q, status: 'failed', note: 'nội dung < 20 ký tự' }); continue; }
     let pool = freeAccounts(q.alias);
     if (/^vip$/i.test(q.priority)) pool = pool.filter(a => a.class === 'vip');
     else if (/^th/i.test(q.priority)) pool = pool.filter(a => a.class !== 'vip');
     pool.sort((a, b) => jobs.filter(j => j.email === a.email).length - jobs.filter(j => j.email === b.email).length || (b.class === 'vip') - (a.class === 'vip'));
-    if (!pool.length) { C.upsert('queue', q => q.id, { ...q, status: 'no_account', note: 'cần ' + left + ' account' }); continue; }
+    if (!pool.length) { C.upsert('queue', q => q.id, { ...q, status: 'no_account', note: 'cần ' + left + ' account chưa review map này' }); continue; }
     const n = Math.min(left, pool.length, texts.length);
     for (let i = 0; i < n; i++) {
       const a = pool[i], tx = texts[i], jobId = C.uid('j');
       C.upsert('jobs', x => x.jobId, { jobId, queueId: q.id, alias: q.alias, biz: t.encid, email: a.email, pass: a.pass, rating: tx.rating || q.rating || 5, text: tx.text, status: 'queued', attempts: 0, createdAt: new Date().toISOString() });
       jobs.push({ jobId, alias: q.alias, biz: t.encid, email: a.email, pass: a.pass, rating: tx.rating || q.rating || 5, text: tx.text });
     }
-    C.upsert('queue', q => q.id, { ...q, status: n < left ? 'no_account' : 'running', name: q.name || t.name, encid: t.encid, updatedAt: new Date().toISOString() });
+    C.upsert('queue', q => q.id, { ...q, status: n > 0 ? 'running' : 'no_account', name: q.name || t.name, encid: t.encid, updatedAt: new Date().toISOString() });
   }
   return jobs;
 }
@@ -241,7 +255,11 @@ async function runJobs(c, jobs, mock) {
   const chunks = []; for (let i = 0; i < jobs.length; i += c.perIp) chunks.push(jobs.slice(i, i + c.perIp));
   const n = Math.max(1, Math.min(autoWorkers(c), chunks.length));
   const sessions = [];
-  for (let k = 0; k < n; k++) sessions.push(await B.open(null, k, { cacheDir: path.join(C.DIR, 'cache', 'w' + k) }));
+  for (let k = 0; k < n; k++) {
+    const s = await B.open(null, k, { cacheDir: path.join(C.DIR, 'cache', 'w' + k) });
+    if (s) sessions.push(s); else log('post', 'chrome_fail', k);
+  }
+  if (!sessions.length) throw new Error('không mở được Chrome');
   let pi = 0, fails = 0;
   const ctx = { rec: (e, d) => { if (!['gate', 'ip'].includes(e)) log('post', e, d); } };
   const one = async sess => {
@@ -271,14 +289,15 @@ async function verifyList(list, mock) {
 function autoWorkers(c) {
   if (process.env.WORKERS) return +process.env.WORKERS;
   const free = os.freemem() / 1e6;
-  return Math.max(1, Math.min(c.workers || 4, Math.floor(free / 900)));
+  return Math.max(1, Math.min(c.workers || 4, Math.floor(free / 1200)));
 }
 
 // ---------- cycle ----------
 async function cycle(c, a) {
   lock();
+  try { for (const d of fs.readdirSync(os.tmpdir())) { if (/^(yar\\d|cdp-|cy\\d)/.test(d)) { const p = path.join(os.tmpdir(), d); if (Date.now() - fs.statSync(p).mtimeMs > 1800000) fs.rmSync(p, { recursive: true, force: true }); } } } catch (e) {}
   for (const q of C.read('queue').filter(q => q.status === 'planned')) C.upsert('queue', x => x.id, { ...q, status: 'pending' });
-  if (c.spreadsheetId) { const n = await sheetPull(c); if (n) say('pull', n); }
+  if (c.spreadsheetId) { try { const n = await sheetPull(c); if (n) say('pull', n); } catch (e) { say('sheet pull lỗi:', e.message); } }
   const qmap = new Map(C.read('queue').map(q => [q.alias, q])), seen = new Map();
   C.write('jobs', C.read('jobs').filter(j => {
     if (j.status !== 'queued') return true;
@@ -289,16 +308,19 @@ async function cycle(c, a) {
   let jobs = await plan();
   if (!jobs.length && a.check && fs.existsSync(path.join(ROOT, 'inbox.txt'))) { await runCheck(c, path.join(ROOT, 'inbox.txt'), Number(a.take || 250), 2); jobs = await plan(); }
   say('jobs', jobs.length, 'workers', autoWorkers(c), 'mock', !!a.mock);
+  if (!jobs.length && !C.read('accounts').some(x => x.state === 'valid')) say('chưa có account valid — chạy account-import rồi check');
   if (jobs.length) {
-    await runJobs(c, jobs, !!a.mock);
-    // retry magic-link 1 lần
-    const retry = C.read('jobs').filter(j => jobs.some(x => x.jobId === j.jobId) && j.status === 'needs_email' && (j.attempts || 0) < 1);
-    if (retry.length) {
-      for (const j of retry) C.upsert('jobs', x => x.jobId, { ...j, status: 'queued', attempts: (j.attempts || 0) + 1 });
-      await runJobs(c, retry.map(j => ({ jobId: j.jobId, alias: j.alias, biz: j.biz, email: j.email, pass: j.pass, rating: j.rating, text: j.text })), !!a.mock);
-    }
-    const done = C.read('jobs').filter(j => jobs.some(x => x.jobId === j.jobId) && j.status === 'done');
-    await verifyList(done, !!a.mock);
+    try {
+      await runJobs(c, jobs, !!a.mock);
+      // retry magic-link 1 lần
+      const retry = C.read('jobs').filter(j => jobs.some(x => x.jobId === j.jobId) && j.status === 'needs_email' && (j.attempts || 0) < 1);
+      if (retry.length) {
+        for (const j of retry) C.upsert('jobs', x => x.jobId, { ...j, status: 'queued', attempts: (j.attempts || 0) + 1 });
+        await runJobs(c, retry.map(j => ({ jobId: j.jobId, alias: j.alias, biz: j.biz, email: j.email, pass: j.pass, rating: j.rating, text: j.text })), !!a.mock);
+      }
+      const done = C.read('jobs').filter(j => jobs.some(x => x.jobId === j.jobId) && j.status === 'done');
+      await verifyList(done, !!a.mock);
+    } catch (e) { say('post lỗi:', e.message); }
   }
   await sheetPush(c).catch(e => say('sheet push lỗi:', e.message));
   const js = C.read('jobs');
@@ -312,13 +334,14 @@ async function monitor(c, a) {
   say('monitor', list.length);
   const px = proxies();
   for (const [alias, enc] of Object.entries(list.reduce((m, r) => ((m[r.alias] = m[r.alias] || []).push(r.encid), m), {}))) {
-    const v = await C.verify(px[0], alias, enc);
-    for (const x of v) { const r = C.find('reviews', y => y.encid === x.encid); if (r) C.upsert('reviews', y => y.encid, { ...r, state: x.state, verifiedAt: new Date().toISOString() }); }
+    let v; try { v = await C.verify(px[0], alias, enc); } catch (e) { log('monitor', 'error', e.message); continue; }
+    for (const x of v) { const r = C.find('reviews', y => y.encid === x.encid); if (r) C.upsert('reviews', y => y.encid, { ...r, state: x.state, verifiedAt: new Date().toISOString(), link: 'https://www.yelp.com/biz/' + alias + '?hrid=' + x.encid }); }
   }
   await sheetPush(c); say('ok');
 }
 async function del(c, a) {
   const enc = a.encid || a._[1], r = C.find('reviews', x => x.encid === enc);
+  if (!a.force) throw new Error('xoá review cần --force (thao tác không hoàn tác được)');
   if (!r) throw new Error('không thấy encid');
   const res = await B.removeOne(proxies(), r);
   say(JSON.stringify(res));
@@ -341,11 +364,19 @@ async function report() {
       case 'sheet-push': await sheetPush(c); return say('pushed');
       case 'sheet-pull': return say('pulled', await sheetPull(c));
       case 'account-import': say('imported', importAccounts(a.file || a._[1])); return await sheetPush(c).catch(() => {});
-      case 'check': { const f = a.file ? path.resolve(a.file) : path.join(ROOT, 'inbox.txt'); importAccounts(f); return say(JSON.stringify(await runCheck(c, f, Number(a.take || 250), Number(a.workers || 2)))); }
+      case 'check': { const f = a.file ? path.resolve(a.file) : path.join(ROOT, 'inbox.txt'); lock(); importAccounts(f); return say(JSON.stringify(await runCheck(c, f, Number(a.take || 250), Number(a.workers || 2)))); }
       case 'queue-add': {
-        const url = a.url || a._[1], alias = a.alias || (url || '').match(/\/biz\/([A-Za-z0-9_-]+)/)?.[1] || '';
-        const texts = a.text ? [{ text: a.text, rating: Number(a.rating || c.rating) }] : [];
-        say('queued', addMap(url, alias, texts, Number(a.rating || c.rating), Number(a.count || texts.length || 1))); return await sheetPush(c).catch(() => {});
+        lock();
+        const url = a.url || a._[1];
+        if (!url) throw new Error('cần --url');
+        if (!a.text) throw new Error('cần --text');
+        const alias = a.alias || url.match(/\/biz\/([A-Za-z0-9_-]+)/)?.[1] || '';
+        if (!alias) throw new Error('URL không có /biz/<alias>');
+        const text = String(a.text).trim();
+        if (text.length < 20) throw new Error('nội dung quá ngắn (<20 ký tự)');
+        const rating = Math.min(5, Math.max(1, Math.round(Number(a.rating || c.rating))));
+        const texts = [{ text, rating }];
+        say('queued', addMap(url, alias, texts, rating, Number(a.count || texts.length || 1))); return await sheetPush(c).catch(() => {});
       }
       case 'cycle': return await cycle(c, a);
       case 'monitor': return await monitor(c, a);
