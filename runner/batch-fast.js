@@ -566,14 +566,17 @@ const lanes = HOSTS.map((host, idx) => ({
       fin = true;
 
       // Magic-link THẬT (Yelp đòi confirm): trang đã chuyển sang flow gửi mail, csrf/page
-      // hết dùng được. Nếu không re-hydrate, các row sau rơi hết vào magic link (dây chuyền).
+      // hết dùng được. Re-hydrate mỗi 2 link liên tiếp (không phải mỗi link — hydrate 5-12 s,
+      // làm từng link sẽ chậm gấp 3), nghỉ thêm mỗi 3 link.
       if (isLink) {
         linkStreak++;
         rec({ event: 'link_refresh', at: i + 1, streak: linkStreak, lane: lane.host });
         await sleep(300 + Math.floor(Math.random() * 700));
-        const h = await hydrate(lane, 3, false);
-        if (h) { lane.csrf = await csrfOf(lane); await armWidget(lane); sinceReload = 0; reloads++; }
-        else { rec({ event: 'rehydrate_fail', at: i + 1, lane: lane.host, why: 'link' }); lane.dead = true; continue; }
+        if (linkStreak % 2 === 0) {
+          const h = await hydrate(lane, 3, false);
+          if (h) { lane.csrf = await csrfOf(lane); await armWidget(lane); sinceReload = 0; reloads++; }
+          else { rec({ event: 'rehydrate_fail', at: i + 1, lane: lane.host, why: 'link' }); lane.dead = true; continue; }
+        }
         if (linkStreak % 3 === 0) await sleep(1500 + Math.floor(Math.random() * 1500));
       } else linkStreak = 0;
 
