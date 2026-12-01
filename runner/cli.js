@@ -183,8 +183,8 @@ async function runCheck(c, f, take, workers, recheck) {
           C.upsert('accounts', x => x.email, { ...a, pass: o.pass, state: 'valid', class: cls, profileName: stats.name || a.profileName || '', stats, hitAt: new Date().toISOString(), hits: (a.hits || 0) + 1 });
         }
         else if (o.closed) { bad++; C.upsert('accounts', x => x.email, { ...a, state: 'closed' }); }
-        else if (/or password you ent/.test(o.body || '') || o.validated) { bad++; C.upsert('accounts', x => x.email, { ...a, state: 'dead' }); }
-        else if (o.link) C.upsert('accounts', x => x.email, { ...a, state: 'unconfirmed' });
+        else if (/or password you ent/.test(o.body || '')) { bad++; C.upsert('accounts', x => x.email, { ...a, state: 'dead' }); }
+        else if (o.link || o.validated) C.upsert('accounts', x => x.email, { ...a, state: 'unconfirmed' });
       }
       return;
     }

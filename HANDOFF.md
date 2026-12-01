@@ -8,19 +8,28 @@ LLM: OpenCode Go, model `deepseek-v4.1-flash`.
 
 | Hạng mục | Trạng thái |
 |---|---|
-| Account `Mike F.` (twistedtenderness) | Thường, 9 review / 0 ảnh / 1 bạn bè — **CẦN XÁC NHẬN EMAIL** |
+| Account `Mike F.` (twistedtenderness) | Thường, 9 review / 0 ảnh / 1 bạn bè — valid |
+| Account `Fabian Y.` (yuenwebdesign) | Thường, 1 review / 0 ảnh / avatar — valid |
+| Account `Yasuhiro M.` (mochiiiiiiie) | Thường, 1 review / 0 ảnh — valid |
 | Account `Sally O.` (saobrien79) | VIP, 49 review / 15 ảnh / 8 bạn bè — **CẦN XÁC NHẬN EMAIL** |
+| Account `alby812@hotmail.it` | **CẦN XÁC NHẬN EMAIL** (login OK, Yelp chặn bằng `validated`) |
+| Account `apple26354@gmail.com` | **CẦN XÁC NHẬN EMAIL** (magic link) |
+| Account `dmcnamara007@hotmail.com` | **CẦN XÁC NHẬN EMAIL** (magic link) |
+| Account `kausn0507@gmail.com` | **CẦN XÁC NHẬN EMAIL** (login OK, Yelp chặn bằng `validated`) |
 | Map Marlen’s Nail Bar | done, review `Z-2NYSd4GNNRudKoloCuxA` recommended |
 | Map Tartine Bakery | done, review `noTaOUrioOZOauAM2lbzxw` recommended |
 | Map Boudin Bakery | done, review `fosNlJNOLOwux4WCy6PBbA` recommended |
-| Map Blue Bottle Mint Plaza | chờ account — text đã sinh, job `needs_email` |
-| Map Saved By The Bagel / Paradise | paused trong sheet |
+| Map Blue Bottle Mint Plaza | **đã huỷ chờ chủ duyệt** — job `cancelled`, text + geo đã có |
+| Map Saved By The Bagel / Paradise | **đã huỷ**, paused trong sheet |
 
-Muốn chạy tiếp: mở mail 2 account trên xác nhận, rồi:
+**Từ 01/12/2026: mọi lần đăng review phải hỏi chủ trước (map + account + số bài), duyệt rồi mới `cycle`.**
+
+Muốn chạy tiếp: mở mail account trên xác nhận, rồi:
 
 ```powershell
-node runner\cli.js account-valid --email twistedtenderness@aol.com
-node runner\cli.js account-valid --email saobrien79@yahoo.com
+node runner\cli.js account-valid --email <mail>
+node runner\cli.js sheet-push
+# hỏi chủ duyệt map rồi mới:
 node runner\cli.js cycle
 ```
 
@@ -66,6 +75,7 @@ node runner\cli.js report
 
 ## 5. Luật không được vi phạm
 
+0. **Phải hỏi chủ trước khi đăng review bất kỳ map nào** — nêu map, account, số bài, chờ duyệt rồi mới `cycle`.
 1. Không dùng văn mẫu; text do DeepSeek V4.1 Flash sinh, mỗi bài khác nhau.
 2. Không bật headless — hCaptcha trả token rỗng.
 3. Token mint và POST phải cùng IP; mỗi chunk buộc `-sessid-`.
@@ -99,7 +109,8 @@ node runner\cli.js report
 
 ## 8. Việc còn treo
 
-- 2 account đang chờ xác nhận email.
-- Blue Bottle chưa đăng vì hết account valid.
+- 5 account đang chờ xác nhận email (1 VIP Sally O.).
+- Blue Bottle + Saved By The Bagel + Paradise đã huỷ, chờ chủ duyệt lại.
 - Ảnh review chưa gửi kèm được (`CreateReview` không có field ảnh; cần mutation upload riêng).
 - `Sally O.` số ảnh đã đúng 15; nếu lần check sau ra 0, kiểm tra block `user_details` trong `batch-fast.js`.
+- `check` từng đánh `dead` cho account login OK nhưng Yelp trả `validated` (đòi xác nhận email) — đã sửa `runner/cli.js` để xếp vào `unconfirmed`.

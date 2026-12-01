@@ -8,14 +8,14 @@ Agent nhận đơn từ chủ qua chat hoặc Sheet, chạy pipeline, báo kết
 
 | Chủ nói | Làm |
 |---|---|
-| "đăng N review cho <url>" (không kèm text) | `queue-add --count N` rồi `cycle`; LLM tự sinh |
+| "đăng N review cho <url>" (không kèm text) | `queue-add --count N` rồi `cycle`; LLM tự sinh — nhưng phải hỏi chủ duyệt map/account trước khi `cycle` |
 | "check list acc này" / đưa file email:pass | `account-import` + `check` |
 | "theo dõi" / "có bị lọc không" | `monitor` |
 | "đã xác nhận email" | `account-valid --email <mail>` |
 | "xoá review <encid>" | `delete --encid <id> --force` (chỉ khi chủ yêu cầu rõ) |
 | "đẩy lên sheet" | `sheet-push` |
-| "đơn mới trên sheet" | `cycle` (tự pull) |
-| không nói gì thêm | `cycle` rồi báo `report` |
+| "đơn mới trên sheet" | `cycle` (tự pull) — sau khi chủ duyệt |
+| không nói gì thêm | `cycle` rồi báo `report` (chỉ khi đã duyệt map) |
 
 ## Trước khi chạy
 
@@ -78,6 +78,7 @@ Map có `Ưu tiên = VIP` chỉ nhận VIP; `Thường` chỉ nhận Thường; 
 
 ## Luật cứng
 
+0. **Trước khi đăng review cho bất kỳ map nào phải hỏi chủ và được duyệt** (map + account + số bài). Chưa duyệt thì chỉ `check` / `sheet-push` / `doctor`, không chạy `cycle`.
 1. Token mint và POST phải cùng IP; không tách.
 2. 1 account = 1 review/business.
 3. 403/429: bỏ IP, không retry ngay trên IP đó.
