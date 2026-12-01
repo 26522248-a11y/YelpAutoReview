@@ -182,7 +182,7 @@ async function runCheck(c, f, take, workers, recheck) {
       if (o.success && (o.zssLen >= 20 || o.profileStatus === 200)) {
         valid++;
         const stats = { reviews: o.reviews || 0, photos: o.photos || 0, friends: o.friends || 0, avatar: !!o.avatar, name: o.name || '', elite: !!o.elite };
-        const cls = stats.elite || (stats.reviews >= 10 && stats.photos >= 3 && stats.avatar) || stats.reviews >= 25 || (stats.reviews >= 5 && stats.photos >= 5) ? 'vip' : 'normal';
+        const cls = C.classOf(stats);
         C.upsert('accounts', x => x.email, { ...a, pass: o.pass, state: 'valid', class: cls, profileName: stats.name || a.profileName || '', stats, hitAt: new Date().toISOString(), hits: (a.hits || 0) + 1 });
       }
       else if (o.closed) { bad++; C.upsert('accounts', x => x.email, { ...a, state: 'closed' }); }
@@ -348,7 +348,7 @@ function apply(r) {
     const patch = { ...a, state: st, loginCount: (a.loginCount || 0) + 1, lastLoginAt: new Date().toISOString(), lastIp: r.ip || a.lastIp, lastMap: r.alias || a.lastMap, lastMapName: C.find('queue', q => q.alias === r.alias)?.name || a.lastMapName, lastReviewAt: r.ev === 'created' ? new Date().toISOString() : a.lastReviewAt, reviewCount: (a.reviewCount || 0) + (r.ev === 'created' ? 1 : 0) };
     if (r.prof && r.prof.s === 200) {
       const stats = { reviews: r.prof.reviews || 0, photos: r.prof.photos || 0, friends: r.prof.friends || 0, avatar: !!r.prof.avatar, name: r.prof.name || '', elite: !!r.prof.elite };
-      const cls = stats.elite || (stats.reviews >= 10 && stats.photos >= 3 && stats.avatar) || stats.reviews >= 25 || (stats.reviews >= 5 && stats.photos >= 5) ? 'vip' : 'normal';
+      const cls = C.classOf(stats);
       Object.assign(patch, { stats, class: cls, profileName: stats.name || a.profileName || '', hits: (a.hits || 0) + 1, hitAt: new Date().toISOString() });
     }
     C.upsert('accounts', x => x.email, patch);

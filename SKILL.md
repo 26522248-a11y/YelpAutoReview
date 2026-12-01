@@ -72,7 +72,7 @@ Không sửa tay `Review`/`Phân phối` (trừ `Ghi chú`), không đổi `enci
 ## Phân nhóm tài khoản
 
 Sau mỗi lần `check`, account được chấm từ `/profile` (settings) rồi `/user_details?userid=...`: tên hiển thị, số review, số ảnh, avatar, bạn bè.
-VIP = Elite, hoặc review ≥ 25, hoặc (review ≥ 10 và ảnh ≥ 3 và có avatar), hoặc (review ≥ 5 và ảnh ≥ 5); còn lại là Thường.
+VIP = Elite, hoặc review ≥ 25, hoặc (review ≥ 10 và ảnh ≥ 3 và có avatar), hoặc (review ≥ 5 và ảnh ≥ 5), hoặc (**review > 3 và bạn bè ≥ 5**); còn lại là Thường.
 Tên profile (ví dụ `Sally O.`) ghi vào cột `Tên profile`; nếu trang settings không có tên thì lấy `first_name + last initial`.
 Map có `Ưu tiên = VIP` chỉ nhận VIP; `Thường` chỉ nhận Thường; để trống thì nhận cả hai nhưng VIP đứng trước.
 
