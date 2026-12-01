@@ -70,14 +70,14 @@ Trạng thái review: `pending -> recommended | filtered | removed | deleted`.
 
 File: `1144j35xg59JXmQYG691iNPnjnxykJDmvQ7FR6LKJbpQ` (public writer, service account có quyền).
 
-- `Tài khoản`: STT, tài khoản, mật khẩu, ngày hit, trạng thái (`đã log ...`, `đã review ... · map`, `CHẾT`, `CẦN XÁC NHẬN EMAIL`), số lần login, số review, map gần nhất, IP gần nhất, login cuối, review cuối, ghi chú.
-- `Map`: chủ điền `Link map`, `Cần đăng`, `Nội dung (JSON)`, `Rating`; tool điền `Đã đăng`, `Còn lại`, `Trạng thái`.
+- `Tài khoản`: STT, tài khoản, mật khẩu, **Nhóm (VIP/Thường)**, ngày hit, trạng thái, số review, số ảnh, avatar, bạn bè (`đã log ...`, `đã review ... · map`, `CHẾT`, `CẦN XÁC NHẬN EMAIL`), số lần login, số review, map gần nhất, IP gần nhất, login cuối, review cuối, ghi chú.
+- `Map`: chủ điền `Link map`, `Cần đăng`, `Ưu tiên` (`VIP`/`Thường`, trống = không ràng buộc), `Nội dung (JSON)`, `Rating`; tool điền `Đã đăng`, `Còn lại`, `Trạng thái`.
 - `Phân phối`: map ↔ account, trạng thái gán, encid.
 - `Review`: encid, map, account, ngày đăng, trạng thái, link `hrid`, verify cuối.
 - `Tổng quan`: đếm account hit/valid/dead, slot cần/đã đăng/còn lại, review sống/bị lọc.
 - `Nhật ký`: mọi bước.
 
-Chủ chỉ cần thêm dòng vào `Map`, để trống `Trạng thái`. Tool tự chia account `valid` chưa review map đó.
+Chủ chỉ cần thêm dòng vào `Map`, để trống `Trạng thái`. Tool tự chia account `valid` chưa review map đó, ưu tiên `VIP` trước.
  `texts` + `count`, để `status` trống hoặc `pending`.
 
 `texts` là JSON array: `[{"text":"...","rating":5}]`.

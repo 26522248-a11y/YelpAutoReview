@@ -61,11 +61,11 @@ Chỉ xoá khi chủ yêu cầu.
 
 ## Sheet
 
-Tab do tool ghi, trừ `Map`. Chủ thêm dòng vào `Map`: `Link map`, `Cần đăng`, `Nội dung (JSON)`, `Rating`, để `Trạng thái` trống. Tool tự chia account `valid` và điền `Phân phối`.
+Tab do tool ghi, trừ `Map`. Chủ thêm dòng vào `Map`: `Link map`, `Cần đăng`, `Ưu tiên` (`VIP`/`Thường`), `Nội dung (JSON)`, `Rating`, để `Trạng thái` trống. Tool tự chia account `valid` (VIP trước) và điền `Phân phối`.
 
 Không sửa tay `Review`/`Phân phối` (trừ `Ghi chú`), không đổi `encid`.
 
-## Luật cứng
+## Phân nhóm tài khoản\n\nSau mỗi lần `check`, account được chấm từ `/profile`: số review, số ảnh, avatar, bạn bè.\nVIP = (review ≥ 10 và ảnh ≥ 3 và có avatar) hoặc review ≥ 25 hoặc (review ≥ 5 và ảnh ≥ 5); còn lại là Thường.\nMap có `Ưu tiên = VIP` chỉ nhận VIP; `Thường` chỉ nhận Thường; để trống thì nhận cả hai nhưng VIP đứng trước.\n\n## Luật cứng
 
 1. Token mint và POST phải cùng IP; không tách.
 2. 1 account = 1 review/business.

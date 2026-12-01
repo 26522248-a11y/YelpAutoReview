@@ -12,8 +12,8 @@ const LOCK = path.join(C.DIR, 'lock');
 
 const HEAD = {
   dashboard: ['metric', 'value'],
-  accounts: ['STT', 'Tài khoản', 'Mật khẩu', 'Ngày hit', 'Trạng thái', 'Số lần login', 'Số review', 'Map gần nhất', 'IP gần nhất', 'Login cuối', 'Review cuối', 'Ghi chú', 'Cập nhật lúc'],
-  maps: ['STT', 'Link map', 'Alias', 'Tên quán', 'Cần đăng', 'Đã đăng', 'Còn lại', 'Rating', 'Nội dung (JSON)', 'Trạng thái', 'Ghi chú', 'Cập nhật lúc'],
+  accounts: ['STT', 'Tài khoản', 'Mật khẩu', 'Nhóm', 'Ngày hit', 'Trạng thái', 'Review', 'Ảnh', 'Avatar', 'Bạn bè', 'Số lần login', 'Số review', 'Map gần nhất', 'IP gần nhất', 'Login cuối', 'Review cuối', 'Ghi chú', 'Cập nhật lúc'],
+  maps: ['STT', 'Link map', 'Alias', 'Tên quán', 'Cần đăng', 'Đã đăng', 'Còn lại', 'Ưu tiên', 'Rating', 'Nội dung (JSON)', 'Trạng thái', 'Ghi chú', 'Cập nhật lúc'],
   plan: ['Ngày', 'Map', 'Tài khoản', 'Trạng thái', 'Encid', 'Ghi chú'],
   reviews: ['Encid', 'Map', 'Tài khoản', 'Ngày đăng', 'Trạng thái', 'Link kiểm tra', 'Verify cuối', 'Ghi chú'],
   log: ['Thời gian', 'Bước', 'Trạng thái', 'Chi tiết'],
@@ -62,6 +62,7 @@ async function resolve(px, alias) {
 async function sheetInit(c) {
   if (!c.spreadsheetId) throw new Error('thiếu spreadsheetId');
   for (const [k, t] of Object.entries(c.sheetTabs)) await C.ensure(c, t, HEAD[k]);
+  for (const [k, t] of Object.entries(c.sheetTabs)) await C.put(c, t, 'A1', [HEAD[k]]).catch(() => {});
   const ids = await C.tabs(c), req = [];
   for (const [k, t] of Object.entries(c.sheetTabs)) {
     const id = ids.find(x => x.title === t)?.sheetId; if (id == null) continue;
@@ -70,15 +71,15 @@ async function sheetInit(c) {
     req.push({ autoResizeDimensions: { dimensions: { sheetId: id, dimension: 'COLUMNS', startIndex: 0, endIndex: HEAD[k].length } } });
   }
   if (req.length) await C.batch(c, req).catch(() => {});
-  if (c.shareEmail) await C.auth(c).then(() => fetch('https://www.googleapis.com/drive/v3/files/' + c.spreadsheetId + '/permissions?sendNotificationEmail=true', { method: 'POST', headers: { authorization: 'Bearer ' + '', 'content-type': 'application/json' }, body: JSON.stringify({ type: 'user', role: 'writer', emailAddress: c.shareEmail }) })).catch(() => {});
+  if (c.shareEmail) { const t = await C.auth(c).catch(() => ''); if (t) await fetch('https://www.googleapis.com/drive/v3/files/' + c.spreadsheetId + '/permissions?sendNotificationEmail=true', { method: 'POST', headers: { authorization: 'Bearer ' + t, 'content-type': 'application/json' }, body: JSON.stringify({ type: 'user', role: 'writer', emailAddress: c.shareEmail }) }).catch(() => {}); }
   say('sheet ok: https://docs.google.com/spreadsheets/d/' + c.spreadsheetId + '/edit');
 }
 async function sheetPush(c) {
   if (!c.spreadsheetId) return;
   const t = c.sheetTabs, acc = C.read('accounts'), maps = C.read('queue'), jobs = C.read('jobs'), revs = C.read('reviews'), qs = C.read('queue');
   const rows = {
-    accounts: acc.map((a, i) => [i + 1, a.email, a.pass || '', hitOf(a) ? C.FULL(hitOf(a)) : '', statusText(a), a.loginCount || 0, a.reviewCount || 0, a.lastMapName || a.lastMap || '', a.lastIp || '', a.lastLoginAt ? C.FULL(a.lastLoginAt) : '', a.lastReviewAt ? C.FULL(a.lastReviewAt) : '', a.note || '', C.FULL()]),
-    maps: maps.map((q, i) => [i + 1, q.url || '', q.alias || '', q.name || '', needOf(q), q.done || 0, Math.max(0, needOf(q) - (q.done || 0)), q.rating || 5, JSON.stringify(q.texts || []), q.status || '', q.note || '', q.updatedAt ? C.FULL(q.updatedAt) : '']),
+    accounts: acc.map((a, i) => [i + 1, a.email, a.pass || '', a.class === 'vip' ? 'VIP' : 'Thường', hitOf(a) ? C.FULL(hitOf(a)) : '', statusText(a), a.stats?.reviews ?? '', a.stats?.photos ?? '', a.stats?.avatar ? 'Có' : 'Không', a.stats?.friends ?? '', a.loginCount || 0, a.reviewCount || 0, a.lastMapName || a.lastMap || '', a.lastIp || '', a.lastLoginAt ? C.FULL(a.lastLoginAt) : '', a.lastReviewAt ? C.FULL(a.lastReviewAt) : '', a.note || '', C.FULL()]),
+    maps: maps.map((q, i) => [i + 1, q.url || '', q.alias || '', q.name || '', needOf(q), q.done || 0, Math.max(0, needOf(q) - (q.done || 0)), q.priority || '', q.rating || 5, JSON.stringify(q.texts || []), q.status || '', q.note || '', q.updatedAt ? C.FULL(q.updatedAt) : '']),
     plan: jobs.map(j => [j.createdAt ? C.FULL(j.createdAt) : '', j.alias || '', j.email || '', j.status || '', j.encid || '', (j.note || '').slice(0, 200)]),
     reviews: revs.map(r => [r.encid || '', r.alias || '', r.email || '', r.postedAt ? C.FULL(r.postedAt) : '', r.state || '', r.link || '', r.verifiedAt ? C.FULL(r.verifiedAt) : '', r.note || '']),
   };
@@ -87,6 +88,7 @@ async function sheetPush(c) {
   const dash = [
     ['accounts_total', acc.length], ['accounts_hit', acc.filter(hitOf).length], ['accounts_hit_unused', acc.filter(a => hitOf(a) && !a.lastReviewAt && a.state === 'valid').length],
     ['accounts_valid', acc.filter(a => a.state === 'valid').length], ['accounts_dead', acc.filter(a => a.state === 'dead').length], ['accounts_unconfirmed', acc.filter(a => a.state === 'unconfirmed').length],
+    ['accounts_vip', acc.filter(a => a.class === 'vip').length], ['accounts_normal', acc.filter(a => a.class !== 'vip').length],
     ['maps_total', qs.length], ['maps_running', qs.filter(q => q.status === 'running').length],
     ['slots_need', qs.reduce((s, q) => s + needOf(q), 0)], ['slots_done', qs.reduce((s, q) => s + (q.done || 0), 0)],
     ['slots_left', qs.reduce((s, q) => s + Math.max(0, needOf(q) - (q.done || 0)), 0)],
@@ -102,19 +104,19 @@ async function sheetPush(c) {
 }
 async function sheetPull(c) {
   if (!c.spreadsheetId) return 0;
-  const rows = await C.values(c, c.sheetTabs.maps, 'A2:L2000'), by = new Map();
+  const rows = await C.values(c, c.sheetTabs.maps, 'A2:M2000'), by = new Map();
   for (const r of rows) {
-    const [, url, alias, name, need, done, , rating, texts, status, note] = r;
+    const [, url, alias, name, need, done, , priority, rating, texts, status, note] = r;
     const a = alias || (String(url || '').match(/\/biz\/([A-Za-z0-9_-]+)/) || [])[1];
     if (!url || !a) continue;
-    by.set(a, { url, alias: a, name: name || '', need: Number(need) || 1, done: Number(done) || 0, rating: Number(rating) || 5, texts: texts ? JSON.parse(texts) : [], status: String(status || '').toLowerCase(), note: note || '' });
+    by.set(a, { url, alias: a, name: name || '', need: Number(need) || 1, done: Number(done) || 0, priority: priority || '', rating: Number(rating) || 5, texts: texts ? JSON.parse(texts) : [], status: String(status || '').toLowerCase(), note: note || '' });
   }
   const keep = new Set(by.keys()), seen = new Set();
   C.write('queue', C.read('queue').filter(q => keep.has(q.alias) && !seen.has(q.alias) && seen.add(q.alias)));
   for (const [a, r] of by) {
     const cur = C.find('queue', q => q.alias === a);
     C.upsert('queue', q => q.id, {
-      id: cur ? cur.id : 'm_' + a, url: r.url, alias: a, name: cur?.name || r.name, need: r.need,
+      id: cur ? cur.id : 'm_' + a, url: r.url, alias: a, name: cur?.name || r.name, need: r.need, priority: r.priority,
       done: Math.max(r.done, cur?.done || 0), rating: r.rating, texts: r.texts.length ? r.texts : cur?.texts || [], note: r.note,
       status: r.status === 'paused' ? 'paused' : cur?.status === 'done' && r.done >= r.need ? 'done' : 'pending',
     });
@@ -163,7 +165,7 @@ async function runCheck(c, f, take, workers) {
       let o; try { o = JSON.parse(l); } catch (e) { continue; }
       if (!o.email) continue;
       const a = C.find('accounts', x => x.email === o.email); if (!a) continue;
-      if (o.success && (o.zssLen >= 20 || o.profileStatus === 200)) { valid++; C.upsert('accounts', x => x.email, { ...a, pass: o.pass, state: 'valid', hitAt: new Date().toISOString(), hits: (a.hits || 0) + 1 }); }
+      if (o.success && (o.zssLen >= 20 || o.profileStatus === 200)) { valid++; const stats = { reviews: o.reviews || 0, photos: o.photos || 0, friends: o.friends || 0, avatar: !!o.avatar }; const cls = (stats.reviews >= 10 && stats.photos >= 3 && stats.avatar) || stats.reviews >= 25 || (stats.reviews >= 5 && stats.photos >= 5) ? 'vip' : 'normal'; C.upsert('accounts', x => x.email, { ...a, pass: o.pass, state: 'valid', class: cls, stats, hitAt: new Date().toISOString(), hits: (a.hits || 0) + 1 }); }
       else if (o.closed) { bad++; C.upsert('accounts', x => x.email, { ...a, state: 'closed' }); }
       else if (/or password you ent/.test(o.body || '') || o.validated) { bad++; C.upsert('accounts', x => x.email, { ...a, state: 'dead' }); }
       else if (o.link) C.upsert('accounts', x => x.email, { ...a, state: 'unconfirmed' });
@@ -201,7 +203,10 @@ async function plan() {
     let texts = (q.texts || []).slice(0, left);
     while (texts.length && texts.length < left) texts.push({ ...texts[texts.length % texts.length] });
     if (!texts.length) { C.upsert('queue', q => q.id, { ...q, status: 'failed', note: 'thiếu nội dung' }); continue; }
-    const pool = freeAccounts(q.alias).sort((a, b) => jobs.filter(j => j.email === a.email).length - jobs.filter(j => j.email === b.email).length);
+    let pool = freeAccounts(q.alias);
+    if (/^vip$/i.test(q.priority)) pool = pool.filter(a => a.class === 'vip');
+    else if (/^th/i.test(q.priority)) pool = pool.filter(a => a.class !== 'vip');
+    pool.sort((a, b) => jobs.filter(j => j.email === a.email).length - jobs.filter(j => j.email === b.email).length || (b.class === 'vip') - (a.class === 'vip'));
     if (!pool.length) { C.upsert('queue', q => q.id, { ...q, status: 'no_account', note: 'cần ' + left + ' account' }); continue; }
     const n = Math.min(left, pool.length, texts.length);
     for (let i = 0; i < n; i++) {
