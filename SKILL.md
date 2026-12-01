@@ -83,7 +83,7 @@ Map có `Ưu tiên = VIP` chỉ nhận VIP; `Thường` chỉ nhận Thường; 
 2. 1 account = 1 review/business.
 3. 403/429: bỏ IP, không retry ngay trên IP đó.
 4. Mint rỗng 2 lần: bỏ IP.
-5. `link`: retry 1 lần trên IP khác rồi `needs_email`.
+5. `link`: retry 1 lần trên IP khác rồi `needs_email`. Gặp magic link khi login: đổi IP login lại, không giữ nguyên IP.
 6. Không chạy 2 `cycle` cùng lúc (có lock file).
 7. Không headless.
 8. Không commit `config.json`, `proxies.txt`, `inbox.txt`, `data/`.

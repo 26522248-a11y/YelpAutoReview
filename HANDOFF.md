@@ -80,7 +80,7 @@ node runner\cli.js report
 2. Không bật headless — hCaptcha trả token rỗng.
 3. Token mint và POST phải cùng IP; mỗi chunk buộc `-sessid-`.
 4. 1 account = 1 review/business.
-5. 403/429 bỏ IP; mint rỗng 2 lần bỏ IP; `link` retry 1 lần rồi `needs_email`.
+5. 403/429 bỏ IP; mint rỗng 2 lần bỏ IP; gặp magic link (`link`) đổi IP login lại 1 lần, vẫn link thì `needs_email`.
 6. Không chạy 2 `cycle` cùng lúc (lock file).
 7. `delete` chỉ khi chủ yêu cầu rõ, phải `--force`.
 8. Không commit `config.json`, `proxies.txt`, `inbox.txt`, `data/`, `handoff/`.
