@@ -4,7 +4,7 @@
   "shareEmail": "",
   "publicRead": true,
   "perIp": 6,
-  "workers": 1,
+  "workers": 4,
   "rating": 5,
   "defaultProxies": "./proxies.txt",
   "defaultAccounts": "./hits.txt",

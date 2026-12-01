@@ -239,21 +239,25 @@ async function runJobs(c, jobs, mock) {
   if (mock) { for (const j of jobs) { await C.sleep(80); apply({ ...j, ev: 'created', encid: Buffer.from(j.jobId + Date.now()).toString('base64url').slice(0, 22), ip: 'mock' }); } return; }
   const px = proxies(); if (!px.length) throw new Error('proxies.txt rỗng');
   const chunks = []; for (let i = 0; i < jobs.length; i += c.perIp) chunks.push(jobs.slice(i, i + c.perIp));
+  const n = Math.max(1, Math.min(autoWorkers(c), chunks.length));
+  const sessions = [];
+  for (let k = 0; k < n; k++) sessions.push(await B.open(null, k, { cacheDir: path.join(C.DIR, 'cache', 'w' + k) }));
   let pi = 0, fails = 0;
   const ctx = { rec: (e, d) => { if (!['gate', 'ip'].includes(e)) log('post', e, d); } };
-  const one = async () => {
+  const one = async sess => {
     while (chunks.length && fails < 9) {
       let pend = chunks.shift(); let got = [];
       for (let at = 0; at < 3 && pend.length; at++) {
-        const r = await B.chunk(ctx, pend, px[pi++ % px.length], Date.now() % 100000).catch(e => ({ ok: false, out: [], why: e.message }));
+        const r = await B.chunk({ ...ctx, sess }, pend, px[pi++ % px.length], Date.now() % 100000).catch(e => ({ ok: false, out: [], why: e.message }));
         got.push(...r.out);
         pend = pend.filter(j => !got.some(g => g.jobId === j.jobId));
         if (!r.ok) { fails++; log('post', 'chunk_fail', r.why); } else fails = 0;
       }
       got.forEach(apply);
     }
+    sess.close();
   };
-  await Promise.all(Array.from({ length: Math.min(c.workers, chunks.length || 1) }, one));
+  await Promise.all(sessions.map(one));
 }
 async function verifyList(list, mock) {
   const px = proxies();

@@ -40,7 +40,7 @@ node runner/cli.js doctor
 ## Hiệu năng và ổn định
 
 - `--workers` tự tính theo RAM trống (~1,5 GB/worker), không cần chỉnh tay.
-- Gate, mở Chrome và lấy IP chạy **song song**; token hCaptcha của account kế được **pre-mint trong lúc create** account trước.
+- Mỗi worker giữ **một Chrome** cho nhiều IP: đổi proxy qua relay, xoá cookie/storage giữa chunk, cache đĩa giữ lại (trang warm ~0,1 MB thay vì ~1,5 MB). Gate, lấy IP và mint chạy song song; token account kế pre-mint trong lúc create.
 - Verify chỉ chạy trên review `created`, một query theo business; sheet ghi bằng **1 request batch** thay vì 10.
 - Magic-link được retry tự động 1 lần trên IP khác; mint rỗng và `block` giữ job ở `queued`, không đánh account chết oan.
 - Cầu dao: 9 lần chunk fail liên tiếp thì dừng run, phần còn lại giữ nguyên trong queue.
