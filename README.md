@@ -6,7 +6,7 @@ Pipeline khép kín cho Yelp:
 stuffing account  ->  đơn của chủ  ->  đăng review  ->  verify  ->  monitor  ->  Google Sheet
 ```
 
-- `runner/batch-fast.js` + `pool.ps1` + `run-all.ps1`: checker account (250 dòng/IP, encoded endpoint).
+- `runner/batch-fast.js`: checker account (250 dòng/IP, encoded endpoint), gọi trực tiếp từ CLI, không PowerShell.
 - `runner/cli.js`: điều phối toàn bộ; account chỉ được dùng khi đã `valid`.
 - `lib/`: HTTP qua proxy, CDP/Chrome, GraphQL Yelp, Google Sheets, store JSONL.
 - Google Sheet là bảng điều khiển: chủ thêm map vào `Map`, xem `Review` / `Tổng quan`.
@@ -37,6 +37,21 @@ node runner/cli.js doctor
 | `report` | thống kê local |
 
 `cycle` là lệnh chính. Chạy định kỳ (Task Scheduler) hoặc sau mỗi lần chủ thêm đơn.
+## Hiệu năng và ổn định
+
+- `--workers` tự tính theo RAM trống (~1,5 GB/worker), không cần chỉnh tay.
+- Gate, mở Chrome và lấy IP chạy **song song**; token hCaptcha của account kế được **pre-mint trong lúc create** account trước.
+- Verify chỉ chạy trên review `created`, một query theo business; sheet ghi bằng **1 request batch** thay vì 10.
+- Magic-link được retry tự động 1 lần trên IP khác; mint rỗng và `block` giữ job ở `queued`, không đánh account chết oan.
+- Cầu dao: 9 lần chunk fail liên tiếp thì dừng run, phần còn lại giữ nguyên trong queue.
+
+`--mock` giả lập toàn bộ create/verify, không cần proxy/Chrome — dùng để test plan, chia account, sheet:
+
+```powershell
+node runner\cli.js cycle --mock
+```
+
+Sàn thời gian thật là hCaptcha (2–12 s/lần mint) và Yelp (create 2–3 s). Muốn nhanh gấp nhiều lần phải tăng worker + IP; code chỉ cắt phần lãng phí.
 
 ## Luồng `cycle`
 
