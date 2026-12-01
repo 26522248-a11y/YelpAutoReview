@@ -8,3 +8,9 @@ state.txt
 missed.txt
 proxies.txt
 node_modules/
+
+# credential lists and run output
+combo*.txt
+retry*.txt
+hits*.txt
+closed.txt

