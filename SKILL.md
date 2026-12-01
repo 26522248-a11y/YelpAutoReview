@@ -39,7 +39,7 @@ Mỗi bài một account khác nhau.
 `cycle` tự: pull đơn `pending` -> resolve encid -> chọn account `valid` chưa review biz -> gate IP ->
 login -> `CreateReview` -> verify bucket -> push sheet.
 
-Theo dõi log: `data/events.jsonl`, tab `YAR_Log`.
+Theo dõi log: `data/events.jsonl`, tab `Nhật ký`.
 
 ## Kết quả
 
@@ -61,9 +61,9 @@ Chỉ xoá khi chủ yêu cầu.
 
 ## Sheet
 
-Tab `YAR_*` do tool ghi. Chủ điền `YAR_Queue`: `url`, `texts` (JSON `[{"text":"...","rating":5}]`), `count`, để `status` trống.
+Tab do tool ghi, trừ `Map`. Chủ thêm dòng vào `Map`: `Link map`, `Cần đăng`, `Nội dung (JSON)`, `Rating`, để `Trạng thái` trống. Tool tự chia account `valid` và điền `Phân phối`.
 
-Không sửa tay `YAR_Reviews` (trừ `note`), không đổi `encid`.
+Không sửa tay `Review`/`Phân phối` (trừ `Ghi chú`), không đổi `encid`.
 
 ## Luật cứng
 
@@ -81,5 +81,5 @@ Không sửa tay `YAR_Reviews` (trừ `note`), không đổi `encid`.
 - `jobs_total = jobs_done + jobs_already + jobs_needs_email + jobs_failed`.
 - 100% `done` có `encid` 22 ký tự.
 - 100% `encid` có `state` trong `recommended/filtered/removed/deleted`.
-- `YAR_Dashboard` khớp số trong `data/`.
+- `Tổng quan` khớp số trong `data/`.
 - Không còn process Chrome sau khi lệnh kết thúc.

@@ -9,7 +9,7 @@ stuffing account  ->  đơn của chủ  ->  đăng review  ->  verify  ->  moni
 - `runner/batch-fast.js` + `pool.ps1` + `run-all.ps1`: checker account (250 dòng/IP, encoded endpoint).
 - `runner/cli.js`: điều phối toàn bộ; account chỉ được dùng khi đã `valid`.
 - `lib/`: HTTP qua proxy, CDP/Chrome, GraphQL Yelp, Google Sheets, store JSONL.
-- Google Sheet là bảng điều khiển: chủ thêm đơn vào `YAR_Queue`, xem `YAR_Reviews` / `YAR_Dashboard`.
+- Google Sheet là bảng điều khiển: chủ thêm map vào `Map`, xem `Review` / `Tổng quan`.
 
 ## Cài
 
@@ -40,28 +40,30 @@ node runner/cli.js doctor
 
 ## Luồng `cycle`
 
-1. `sheet-pull`: lấy các dòng `pending` từ `YAR_Queue`.
+1. `sheet-pull`: lấy các map còn slot từ `Map`.
 2. Resolve URL -> `businessEncid` (cache `targets.json`).
 3. Chọn account `valid` chưa review business đó; thiếu thì báo `no_account`.
 4. Chia chunk `per-ip`, mỗi chunk một session proxy mới, gate 200 trước khi mở Chrome.
 5. Login từng account (hCaptcha + `zss`), gửi `CreateReview` bằng một GraphQL mutation.
 6. Verify ngay bằng 2 bucket `notRecommendedReviews` / `adminRemovedReviews`.
-7. Đẩy toàn bộ trạng thái lên sheet; `YAR_Dashboard` cập nhật đếm.
+7. Đẩy toàn bộ trạng thái lên sheet; `Tổng quan` cập nhật đếm.
 
 Trạng thái job: `queued -> done | already | needs_email | failed`.
 Trạng thái review: `pending -> recommended | filtered | removed | deleted`.
 
 ## Google Sheet
 
-Dùng chung file với `YAR_*` tab:
+File: `1144j35xg59JXmQYG691iNPnjnxykJDmvQ7FR6LKJbpQ` (public writer, service account có quyền).
 
-- `YAR_Queue`: `id, created_at, url, alias, count, rating, texts, status, note, updated_at`
-- `YAR_Accounts`: `email, state, hits, checked_at, last_used_at, note`
-- `YAR_Reviews`: `encid, alias, email, rating, state, posted_at, verified_at, link, note`
-- `YAR_Log`: `ts, stage, status, detail`
-- `YAR_Dashboard`: đếm theo trạng thái
+- `Tài khoản`: STT, tài khoản, mật khẩu, ngày hit, trạng thái (`đã log ...`, `đã review ... · map`, `CHẾT`, `CẦN XÁC NHẬN EMAIL`), số lần login, số review, map gần nhất, IP gần nhất, login cuối, review cuối, ghi chú.
+- `Map`: chủ điền `Link map`, `Cần đăng`, `Nội dung (JSON)`, `Rating`; tool điền `Đã đăng`, `Còn lại`, `Trạng thái`.
+- `Phân phối`: map ↔ account, trạng thái gán, encid.
+- `Review`: encid, map, account, ngày đăng, trạng thái, link `hrid`, verify cuối.
+- `Tổng quan`: đếm account hit/valid/dead, slot cần/đã đăng/còn lại, review sống/bị lọc.
+- `Nhật ký`: mọi bước.
 
-Chủ chỉ cần điền `url` + `texts` + `count`, để `status` trống hoặc `pending`.
+Chủ chỉ cần thêm dòng vào `Map`, để trống `Trạng thái`. Tool tự chia account `valid` chưa review map đó.
+ `texts` + `count`, để `status` trống hoặc `pending`.
 
 `texts` là JSON array: `[{"text":"...","rating":5}]`.
 

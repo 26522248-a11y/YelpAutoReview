@@ -22,7 +22,7 @@ Sửa `config.json`:
 - `spreadsheetId`: ID file Google Sheet (lấy giữa `/d/` và `/edit`).
 - `credentialsPath`: đường dẫn `credentials.json`.
 - `shareEmail`: email chủ (tuỳ chọn).
-- Tab: giữ mặc định `YAR_*` hoặc đổi.
+- Tab: giữ mặc định (`Tổng quan`, `Map`, `Tài khoản`, `Phân phối`, `Review`, `Nhật ký`).
 
 ## 2. File bí mật
 
@@ -46,7 +46,7 @@ Không commit 2 file này.
 node runner/cli.js sheet-init
 ```
 
-Tạo 5 tab `YAR_*` + header. Nếu `shareEmail` có, tool share luôn.
+Tạo 6 tab (`Tổng quan`, `Map`, `Tài khoản`, `Phân phối`, `Review`, `Nhật ký`) + header. File phải để quyền Writer cho service account hoặc "ai có link".
 
 ## 4. Nạp và check account
 
@@ -55,7 +55,7 @@ node runner/cli.js account-import --file inbox.txt
 node runner/cli.js check --take 250 --workers 2
 ```
 
-Kết quả vào `data/accounts.jsonl` và tab `YAR_Accounts`.
+Kết quả vào `data/accounts.jsonl` và tab `Tài khoản`.
 Chỉ account `valid` mới được dùng để đăng.
 
 Kiểm tra: `node runner/cli.js report` phải thấy `accounts.valid > 0`.
@@ -76,8 +76,8 @@ node runner/cli.js cycle
 ## 6. Kiểm tra kết quả
 
 - `data/jobs.jsonl`, `data/reviews.jsonl`
-- Tab `YAR_Reviews`: `state = recommended`
-- Tab `YAR_Dashboard`: `reviews_recommended` tăng
+- Tab `Review`: `state = recommended`
+- Tab `Tổng quan`: `reviews_recommended` tăng
 
 Xong khi `job.status = done`, review có `encid` và `state = recommended`.
 

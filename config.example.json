@@ -9,10 +9,11 @@
   "defaultProxies": "./proxies.txt",
   "defaultAccounts": "./hits.txt",
   "sheetTabs": {
-    "dashboard": "YAR_Dashboard",
-    "queue": "YAR_Queue",
-    "accounts": "YAR_Accounts",
-    "reviews": "YAR_Reviews",
-    "log": "YAR_Log"
+    "dashboard": "Tổng quan",
+    "maps": "Map",
+    "accounts": "Tài khoản",
+    "reviews": "Review",
+    "plan": "Phân phối",
+    "log": "Nhật ký"
   }
 }
