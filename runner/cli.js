@@ -5,6 +5,7 @@
 const fs = require('fs'), path = require('path'), os = require('os'), { spawn } = require('child_process');
 const C = require('../lib/core');
 const B = require('../lib/browser');
+const G = require('../lib/gen');
 
 const ROOT = path.join(__dirname, '..');
 const CACHE = path.join(ROOT, 'targets.json');
@@ -115,11 +116,11 @@ async function sheetPull(c) {
     by.set(a, { url, alias: a, name: name || '', need: Number(need) || 1, done: Number(done) || 0, priority: String(priority || '').trim(), rating: Number(rating) || 5, texts: t, status: String(status || '').toLowerCase(), note: note || '' });
   }
   const keep = new Set(by.keys()), seen = new Set();
-  C.write('queue', C.read('queue').filter(q => keep.has(q.alias) && !seen.has(q.alias) && seen.add(q.alias)));
+  C.write('queue', C.read('queue').filter(q => (keep.has(q.alias) || q.source !== 'sheet') && !seen.has(q.alias) && seen.add(q.alias)));
   for (const [a, r] of by) {
     const cur = C.find('queue', q => q.alias === a);
     C.upsert('queue', q => q.id, {
-      id: cur ? cur.id : 'm_' + a, url: r.url, alias: a, name: r.name || cur?.name || '', need: r.need, priority: r.priority,
+      id: cur ? cur.id : 'm_' + a, source: 'sheet', url: r.url, alias: a, name: r.name || cur?.name || '', need: r.need, priority: r.priority,
       done: Math.max(r.done, cur?.done || 0), rating: r.rating, texts: r.texts.length ? r.texts : cur?.texts || [], note: r.note,
       status: r.status === 'paused' ? 'paused' : cur?.status === 'done' && r.done >= r.need ? 'done' : 'pending',
     });
@@ -195,7 +196,7 @@ async function runCheck(c, f, take, workers, recheck) {
 // ---------- map / plan ----------
 function addMap(url, alias, texts, rating, need) {
   const id = 'm_' + (alias || Date.now().toString(36)), cur = C.find('queue', q => q.id === id);
-  C.upsert('queue', q => q.id, { id, url, alias, name: cur?.name || '', need: Math.max(need, cur?.need || 0), done: cur?.done || 0, rating, texts, status: 'pending', createdAt: new Date().toISOString() });
+  C.upsert('queue', q => q.id, { id, source: cur?.source || 'cli', url, alias, name: cur?.name || '', need: Math.max(need, cur?.need || 0), done: cur?.done || 0, rating, texts, status: 'pending', createdAt: new Date().toISOString() });
   return id;
 }
 function freeAccounts(alias) {
@@ -205,7 +206,7 @@ function freeAccounts(alias) {
   ]);
   return C.read('accounts').filter(a => a.state === 'valid' && a.pass && !used.has(a.email));
 }
-async function plan() {
+async function plan(c) {
   const jobs = [], px = proxies()[0];
   const pend = C.read('queue').filter(q => ['pending', 'running', 'no_account'].includes(q.status));
   const aliases = new Set(pend.map(q => q.alias));
@@ -216,15 +217,31 @@ async function plan() {
     if (!left) { C.upsert('queue', q => q.id, { ...q, status: (q.done || 0) >= needOf(q) ? 'done' : 'running' }); continue; }
     let t; try { t = await resolve(px, q.alias); } catch (e) { C.upsert('queue', q => q.id, { ...q, status: 'failed', note: e.message.slice(0, 180) }); continue; }
     const pr = String(q.priority || '').trim();
-    const usedTexts = new Set(C.read('jobs').filter(j => j.alias === q.alias && j.status !== 'failed').map(j => j.text));
-    const rawTexts = (q.texts || []).map(x => typeof x === 'string' ? { text: x, rating: q.rating || 5 } : x);
-    const texts = rawTexts.filter(x => x && String(x.text || '').trim().length >= 20 && !usedTexts.has(x.text)).slice(0, left);
-    if (!texts.length) { C.upsert('queue', q => q.id, { ...q, status: 'failed', note: 'thiếu nội dung' }); continue; }
     let pool = freeAccounts(q.alias);
     if (/^vip$/i.test(pr)) pool = pool.filter(a => a.class === 'vip');
     else if (/^th/i.test(pr)) pool = pool.filter(a => a.class !== 'vip');
     pool.sort((a, b) => jobs.filter(j => j.email === a.email).length - jobs.filter(j => j.email === b.email).length || (b.class === 'vip') - (a.class === 'vip'));
     if (!pool.length) { C.upsert('queue', q => q.id, { ...q, status: 'no_account', note: 'cần ' + left + ' account chưa review map này' }); continue; }
+    const usedTexts = new Set(C.read('jobs').filter(j => j.alias === q.alias && j.status !== 'failed').map(j => j.text));
+    const rawTexts = (q.texts || []).map(x => typeof x === 'string' ? { text: x, rating: q.rating || 5 } : x);
+    let avail = rawTexts.filter(x => x && String(x.text || '').trim().length >= 20 && !usedTexts.has(x.text));
+    let genErr = '';
+    if (avail.length < left && !c.noGen) {
+      for (let tries = 0; tries < 4 && avail.length < left; tries++) {
+        try {
+          const got = await G.generate(c, { name: q.name || t.name, alias: q.alias, rating: q.rating || 5, need: Math.min(5, left - avail.length), avoid: [...usedTexts, ...avail.map(x => x.text)] });
+          const add = got.map(x => ({ text: x, rating: q.rating || 5 }));
+          q.texts = [...(q.texts || []), ...add];
+          C.upsert('queue', x => x.id, { ...q, texts: q.texts, updatedAt: new Date().toISOString() });
+          avail = avail.concat(add);
+        } catch (e) {
+          genErr = 'gen lỗi: ' + e.message.slice(0, 120);
+          break;
+        }
+      }
+    }
+    const texts = avail.slice(0, left);
+    if (!texts.length) { C.upsert('queue', q => q.id, { ...q, status: 'need_texts', note: genErr || 'thiếu nội dung (LLM tắt)' }); continue; }
     const n = Math.min(left, pool.length, texts.length);
     const short = texts.length < left ? 'thiếu ' + (left - texts.length) + ' nội dung' : '';
     for (let i = 0; i < n; i++) {
@@ -275,7 +292,7 @@ async function runJobs(c, jobs, mock) {
   }
   if (!sessions.length) throw new Error('không mở được Chrome');
   let pi = 0, fails = 0;
-  const ctx = { rec: (e, d) => { if (!['gate', 'ip'].includes(e)) log('post', e, d); } };
+  const ctx = { durability: c.durability, rec: (e, d) => { if (!['gate', 'ip'].includes(e)) log('post', e, d); } };
   const one = async sess => {
     while (chunks.length && fails < 9) {
       let pend = chunks.shift(); let got = [];
@@ -309,6 +326,8 @@ function autoWorkers(c) {
 // ---------- cycle ----------
 async function cycle(c, a) {
   lock();
+  const dry = !!a.dry;
+  c.noGen = !!a['no-gen'];
   try { for (const d of fs.readdirSync(os.tmpdir())) { if (/^(yar\\d|cdp-|cy\\d)/.test(d)) { const p = path.join(os.tmpdir(), d); if (Date.now() - fs.statSync(p).mtimeMs > 1800000) fs.rmSync(p, { recursive: true, force: true }); } } } catch (e) {}
   for (const q of C.read('queue').filter(q => q.status === 'planned')) C.upsert('queue', x => x.id, { ...q, status: 'pending' });
   if (c.spreadsheetId) { try { const n = await sheetPull(c); if (n) say('pull', n); } catch (e) { say('sheet pull lỗi:', e.message); } }
@@ -321,11 +340,11 @@ async function cycle(c, a) {
     const cap = Math.max(0, needOf(q) - (q.done || 0)), n = seen.get(j.alias) || 0;
     if (n >= cap) return false; seen.set(j.alias, n + 1); return true;
   }));
-  let jobs = await plan();
-  if (!jobs.length && a.check && fs.existsSync(path.join(ROOT, 'inbox.txt'))) { await runCheck(c, path.join(ROOT, 'inbox.txt'), Number(a.take || 250), 2); jobs = await plan(); }
-  say('jobs', jobs.length, 'workers', autoWorkers(c), 'mock', !!a.mock);
+  let jobs = await plan(c);
+  if (!jobs.length && a.check && fs.existsSync(path.join(ROOT, 'inbox.txt'))) { await runCheck(c, path.join(ROOT, 'inbox.txt'), Number(a.take || 250), 2); jobs = await plan(c); }
+  say('jobs', jobs.length, 'workers', autoWorkers(c), 'dry', dry, 'mock', !!a.mock);
   if (!jobs.length && !C.read('accounts').some(x => x.state === 'valid')) say('chưa có account valid — chạy account-import rồi check');
-  if (jobs.length) {
+  if (jobs.length && !dry) {
     try {
       await runJobs(c, jobs, !!a.mock);
       // retry magic-link 1 lần
@@ -381,6 +400,7 @@ async function report() {
       case 'sheet-init': return await sheetInit(c);
       case 'sheet-push': await sheetPush(c); return say('pushed');
       case 'sheet-pull': return say('pulled', await sheetPull(c));
+      case 'resolve': { const al = a.alias || (a.url || a._[1] || '').match(/\/biz\/([A-Za-z0-9_-]+)/)?.[1]; if (!al) throw new Error('cần --alias'); return say(JSON.stringify(await resolve(proxies()[0], al))); }
       case 'account-import': { const f = a.file || a._[1]; if (!f || !fs.existsSync(f)) throw new Error('không thấy file account'); say('imported', importAccounts(f)); return await sheetPush(c).catch(() => {}); }
       case 'account-valid': { lock(); const e = a.email || a._[1]; const x = C.find('accounts', z => z.email === e); if (!x) throw new Error('không thấy account'); C.upsert('accounts', z => z.email, { ...x, state: 'valid', hitAt: x.hitAt || new Date().toISOString() }); say('ok', e); return await sheetPush(c).catch(() => {}); }
       case 'check': { const f = a.file ? path.resolve(a.file) : path.join(ROOT, 'inbox.txt'); if (!fs.existsSync(f)) throw new Error('không thấy ' + f); lock(); importAccounts(f); return say(JSON.stringify(await runCheck(c, f, Number(a.take || 250), Number(a.workers || 2), !!a.recheck))); }
@@ -388,13 +408,12 @@ async function report() {
         lock();
         const url = a.url || a._[1];
         if (!url) throw new Error('cần --url');
-        if (!a.text) throw new Error('cần --text');
         const alias = a.alias || url.match(/\/biz\/([A-Za-z0-9_-]+)/)?.[1] || '';
         if (!alias) throw new Error('URL không có /biz/<alias>');
-        const text = String(a.text).trim();
-        if (text.length < 20) throw new Error('nội dung quá ngắn (<20 ký tự)');
+        const text = String(a.text || '').trim();
+        if (text && text.length < 20) throw new Error('nội dung quá ngắn (<20 ký tự)');
         const rating = Math.min(5, Math.max(1, Math.round(Number(a.rating || c.rating))));
-        const texts = [{ text, rating }];
+        const texts = text ? [{ text, rating }] : [];
         say('queued', addMap(url, alias, texts, rating, Number(a.count || texts.length || 1))); return await sheetPush(c).catch(() => {});
       }
       case 'cycle': return await cycle(c, a);

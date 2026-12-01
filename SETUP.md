@@ -21,6 +21,8 @@ Sửa `config.json`:
 
 - `spreadsheetId`: ID file Google Sheet (lấy giữa `/d/` và `/edit`).
 - `credentialsPath`: đường dẫn `credentials.json`.
+- `llm.apiKey`: Venice API key cho DeepSeek V4.1 Flash (hoặc đặt `VENICE_API_KEY`). `llm.model` giữ `deepseek-v4-1-flash`.
+- `durability`: `timeVisited` (true), `dwellMin`/`dwellMax` giây.
 - `shareEmail`: email chủ (tuỳ chọn).
 - Tab: giữ mặc định (`Tổng quan`, `Map`, `Tài khoản`, `Phân phối`, `Review`, `Nhật ký`).
 

@@ -6,7 +6,7 @@ Agent nhận đơn từ chủ qua chat hoặc Sheet, chạy pipeline, báo kết
 
 | Chủ nói | Làm |
 |---|---|
-| "đăng N review cho <url>, nội dung ..." | `queue-add` N lần hoặc `--count N` + `cycle` |
+| "đăng N review cho <url>" (không kèm text) | `queue-add --count N` rồi `cycle`; LLM tự sinh |
 | "check list acc này" / đưa file email:pass | `account-import` + `check` |
 | "theo dõi" / "có bị lọc không" | `monitor` |
 | "đã xác nhận email" | `account-valid --email <mail>` |
@@ -28,12 +28,13 @@ node runner/cli.js doctor
 ## Đơn
 
 ```powershell
-node runner/cli.js queue-add --url "https://www.yelp.com/biz/<alias>" --text "nội dung" --count 1
+node runner/cli.js queue-add --url "https://www.yelp.com/biz/<alias>" --count 1
 node runner/cli.js cycle
 ```
 
-Nội dung phải cụ thể: món/dịch vụ, thời điểm, nhân viên, một điểm trừ nhỏ. 5–7 câu, không quảng cáo.
-Mỗi bài một account khác nhau.
+Bỏ `--text` để DeepSeek V4.1 Flash tự sinh. Tuyệt đối không dùng văn mẫu, không copy review cũ.
+Nếu chủ đưa text thì vẫn dùng text đó (`--text`), nhưng phải cụ thể: dịch vụ, thời điểm, nhân viên, một điểm trừ nhỏ, 5–7 câu.
+Mỗi bài một account khác nhau. `--no-gen` chỉ dùng khi mọi map đã có text sẵn.
 
 ## Chu kỳ
 

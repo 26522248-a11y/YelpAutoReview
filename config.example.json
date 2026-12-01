@@ -8,6 +8,18 @@
   "rating": 5,
   "defaultProxies": "./proxies.txt",
   "defaultAccounts": "./hits.txt",
+  "llm": {
+    "baseUrl": "https://api.venice.ai/api/v1/chat/completions",
+    "apiKey": "VENICE_INFERENCE_KEY_...",
+    "model": "deepseek-v4-1-flash",
+    "temperature": 1.0,
+    "maxTokens": 1400
+  },
+  "durability": {
+    "timeVisited": true,
+    "dwellMin": 3,
+    "dwellMax": 8
+  },
   "sheetTabs": {
     "dashboard": "Tổng quan",
     "maps": "Map",

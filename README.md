@@ -11,6 +11,18 @@ stuffing account  ->  đơn của chủ  ->  đăng review  ->  verify  ->  moni
 - `lib/`: HTTP qua proxy, CDP/Chrome, GraphQL Yelp, Google Sheets, store JSONL.
 - Google Sheet là bảng điều khiển: chủ thêm map vào `Map`, xem `Review` / `Tổng quan`.
 
+Nội dung review do **DeepSeek V4.1 Flash** sinh qua `lib/gen.js`: mỗi bài một văn phong khác, chi tiết cụ thể, không dùng mẫu.
+
+## Độ bền review
+
+Mỗi lần đăng inject thêm:
+
+- `timeVisited`: ngày ghé thăm lùi 2–9 ngày (Int epoch giây, field thật của Yelp).
+- Dwell 3–8 s + scroll trước khi gửi, giống người đang đọc trang.
+- Timezone và kích thước cửa sổ theo IP (lấy từ `ip.oxylabs.io`), khớp fingerprint.
+- Text do LLM sinh, chống trùng theo từng map; map `Ưu tiên = VIP` dùng account nhiều lịch sử.
+- `reviewOrigin = biz-details-war-button` (đúng luồng từ trang business).
+
 ## Cài
 
 ```powershell
@@ -31,7 +43,7 @@ node runner/cli.js doctor
 | `account-import --file inbox.txt` | nạp account mới |
 | `account-valid --email <mail>` | đánh dấu valid sau khi xác nhận email |
 | `check --take 250 --workers 2` | chạy checker, ghi `valid/dead/unconfirmed`; bỏ qua acc đang `valid` (thêm `--recheck` để check lại) |
-| `queue-add --url <biz> --text "..."` | thêm đơn |
+| `queue-add --url <biz> [--text "..."] [--count N]` | thêm đơn; bỏ `--text` để LLM tự sinh |
 | `cycle` | pull đơn pending -> plan -> đăng -> verify -> push sheet |
 | `monitor` | verify lại review cũ, cập nhật filtered/removed |
 | `delete --encid <id> --force` | login đúng account và xoá review (không hoàn tác) |
@@ -79,7 +91,7 @@ File: `1144j35xg59JXmQYG691iNPnjnxykJDmvQ7FR6LKJbpQ` (public writer, service acc
 - `Nhật ký`: mọi bước.
 
 Chủ chỉ cần thêm dòng vào `Map`, để trống `Trạng thái`. Tool tự chia account `valid` chưa review map đó, ưu tiên `VIP` trước.
-`texts` là JSON array: `[{"text":"...","rating":5}]` hoặc `["text 1","text 2"]`. Số phần tử phải >= `count`; thiếu thì tool đăng phần có và ghi chú.
+`texts` là JSON array: `[{"text":"...","rating":5}]` hoặc `["text 1","text 2"]`. Số phần tử phải >= `count`; thiếu thì tool đăng phần có và ghi chú. Để trống thì `cycle` gọi DeepSeek V4.1 Flash sinh đủ; `--no-gen` để tắt.
 
 ## An toàn
 
