@@ -38,7 +38,10 @@ cycle
 ## Vì sao nhanh hơn
 
 - 1 gate + 1 lần mở Chrome cho **2 job/IP** (`perIp=2`), thay vì mở browser theo worker rồi xoay IP trong browser (hay hỏng).
-- Không gate lại trong chunk khi đã gate ngoài; không verify riêng lẻ từng review.
+- Gate **một lần/chunk**: CLI gate đúng session (kèm city) rồi `chunk()` chạy `skipGate`, không gate lại.
+- Bỏ gọi dịch vụ IP mỗi chunk khi map đã có geo (city/tz lấy từ review).
+- `check` chia list theo số worker (≤250/chunk) nên 2 lane chạy song song.
+- Dọn `%TEMP%` + đọc dung lượng đĩa bằng Node (`fs.statfsSync`), không spawn PowerShell.
 - Chỉ đăng khi proxy đã qua health-gate → không đốt 15 giây launch Chrome trên IP chết.
 - Song song 2 worker (máy 4 GB), mỗi worker 1 Chrome.
 

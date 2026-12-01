@@ -150,7 +150,7 @@ async function doctor(c) {
 function cleanTemp() {
   // Chrome để lại profile 30-80 MB mỗi chunk; đầy đĩa làm hydrate stall, trông y như bị block.
   try { for (const d of fs.readdirSync(os.tmpdir())) if (/^(yar\d|cdp-|cy\d)/.test(d)) fs.rmSync(path.join(os.tmpdir(), d), { recursive: true, force: true }); } catch (e) {}
-  try { const free = require('child_process').execSync('powershell -nop -c "(Get-PSDrive C).Free/1GB"', { encoding: 'utf8' }).trim(); say('disk', Number(free).toFixed(2), 'GB'); } catch (e) {}
+  try { const st = fs.statfsSync('C:'); say('disk', (st.bavail * st.bsize / 1e9).toFixed(2), 'GB'); } catch (e) {}
 }
 function importAccounts(f) {
   let n = 0;
@@ -166,7 +166,9 @@ async function runCheck(c, f, take, workers, recheck) {
   const px = proxies();
   if (!px.length) throw new Error('proxies.txt rỗng hoặc không đọc được');
   const lines = fs.readFileSync(src, 'utf8').split(/\r?\n/).filter(Boolean);
-  const chunks = []; for (let i = 0; i < lines.length; i += 250) chunks.push(lines.slice(i, i + 250));
+  // Chia list theo số worker (tối đa 250/row-chunk) để 2 lane chạy song song thay vì 1 chunk to.
+  const size = Math.max(25, Math.min(250, Math.ceil(lines.length / Math.max(1, workers))));
+  const chunks = []; for (let i = 0; i < lines.length; i += size) chunks.push(lines.slice(i, i + size));
   let pi = 0, valid = 0, bad = 0;
   const dead = new Set();
   const pickPx = () => { for (let k = 0; k < px.length * 3; k++) { const i = pi++ % px.length; if (!dead.has(i)) return { p: px[i], i }; } return null; };
@@ -383,7 +385,11 @@ async function runJobs(c, jobs, mock) {
       let lastWhy = '';
       for (let at = 0; at < 3 && pend.length; at++) {
         const slot = pick(); if (!slot) { log('post', 'pool_dead', {}); break; }
-        const g = await C.gate(C.session(slot.p), 25000);
+        // Gate đúng session sẽ dùng (kèm city), rồi chunk khỏi gate lại.
+        const geo = GEO.get(pend[0].alias);
+        const city = geo && !geo.cityFail ? GEO.slug(geo.city) : '';
+        const pxS = C.session(slot.p, 1800, city);
+        const g = await C.gate(pxS, city ? 10000 : 20000);
         if (!g.ok) {
           log('post', 'pool_skip', { code: g.code, err: g.err });
           if (/40[37]|429/.test(String(g.err || '') + String(g.code))) dead.add(slot.i);
@@ -393,7 +399,7 @@ async function runJobs(c, jobs, mock) {
         const sess = await B.open(null, ++bid, { cacheDir: path.join(C.DIR, 'cache', 'w' + (bid % 2)) });
         if (!sess) { log('post', 'chrome_fail', bid); fails++; continue; }
         try {
-          const r = await B.chunk({ ...ctx, sess }, pend, slot.p, Date.now() % 100000, { useCity: at === 0 && lastWhy !== 'hydrate' }).catch(e => ({ ok: false, out: [], why: e.message }));
+          const r = await B.chunk({ ...ctx, sess }, pend, slot.p, Date.now() % 100000, { px: pxS, skipGate: true }).catch(e => ({ ok: false, out: [], why: e.message }));
           got.push(...r.out);
           pend = pend.filter(j => !got.some(x => x.jobId === j.jobId));
           if (!r.ok) { fails++; lastWhy = r.why; log('post', 'chunk_fail', r.why); if (r.why === 'block') dead.add(slot.i); } else { fails = 0; lastWhy = ''; }
