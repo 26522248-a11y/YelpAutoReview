@@ -11,13 +11,19 @@ $targets = if ($Accounts.Count -gt 0) { $Accounts } else { @($env:PU_BASE + ":" 
 $results = @()
 
 foreach ($a in $targets) {
-  $u = ($a -split ':', 2)[0]
-  $p = ($a -split ':', 2)[1]
-  $sess = "chk" + (Get-Random -Minimum 100000 -Maximum 999999)
-  $cred = $u + "-sessid-" + $sess + "-sesstime-10:" + $p
+  if ($a -match '^([^:]+):(\d+):([^:]+):(.+)$') {
+    # host:port:user:pass -> exact-username proxy, use the user verbatim
+    $px = "$($matches[1]):$($matches[2])"; $u = $matches[3]; $p = $matches[4]; $cred = "$u`:$p"
+  } else {
+    $u = ($a -split ':', 2)[0]
+    $p = ($a -split ':', 2)[1]
+    $sess = "chk" + (Get-Random -Minimum 100000 -Maximum 999999)
+    $cred = $u + "-sessid-" + $sess + "-sesstime-10:" + $p
+    $px = "${ProxyHost}:${ProxyPort}"
+  }
 
-  $code = (& curl.exe -s -o NUL -w "%{http_code}" --max-time 40 -x "${ProxyHost}:${ProxyPort}" -U $cred "https://www.yelp.com/login/" 2>$null) -join ""
-  $ipJson = (& curl.exe -s --max-time 30 -x "${ProxyHost}:${ProxyPort}" -U $cred "https://ip.oxylabs.io/location" 2>$null) -join ""
+  $code = (& curl.exe -s -o NUL -w "%{http_code}" --max-time 40 -x $px -U $cred "https://www.yelp.com/login/" 2>$null) -join ""
+  $ipJson = (& curl.exe -s --max-time 30 -x $px -U $cred "https://ip.oxylabs.io/location" 2>$null) -join ""
   $ip = "?"
   try { $ip = ($ipJson | ConvertFrom-Json).ip } catch {}
 

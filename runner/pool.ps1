@@ -33,9 +33,17 @@ $runner = Join-Path $PSScriptRoot "batch-fast.js"
 if (-not (Test-Path $runner)) { throw "runner not found: $runner" }
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
-$pool = Get-Content $PoolFile | Where-Object { $_ -match ':' -and $_.Trim() -ne '' } | ForEach-Object {
-  $i = $_.IndexOf(':'); [pscustomobject]@{ user = $_.Substring(0, $i); pass = $_.Substring($i + 1) }
-}
+$pool = @(Get-Content $PoolFile | Where-Object { $_ -match ':' -and $_.Trim() -ne '' } | ForEach-Object {
+  $line = $_.Trim()
+  # Two formats:
+  #   user:pass                                  -> Oxylabs sticky account (sessid is generated)
+  #   host:port:user:pass                        -> exact-username proxy (session baked into the user)
+  if ($line -match '^([^:]+):(\d+):([^:]+):(.+)$') {
+    [pscustomobject]@{ host = $matches[1]; port = [int]$matches[2]; user = $matches[3]; pass = $matches[4] }
+  } else {
+    $i = $line.IndexOf(':'); [pscustomobject]@{ host = $null; port = $null; user = $line.Substring(0, $i); pass = $line.Substring($i + 1) }
+  }
+})
 if ($pool.Count -lt $Workers) { throw "pool needs at least $Workers accounts" }
 
 $lines = Get-Content $Source | Where-Object { $_ -match ':' -and $_.Trim() -ne '' } | Select-Object -Skip $Skip -First $Take
@@ -58,9 +66,16 @@ $t0 = Get-Date
 
 function Test-Account($acc) {
   # A fresh session, one request. 200 = clean, 407 = quota exhausted, anything else = dirty/dead.
+  # Exact-username proxies cannot take a generated sessid: send the user exactly as supplied.
   $sess = "p" + (Get-Random -Minimum 100000 -Maximum 999999)
-  $cred = $acc.user + "-sessid-" + $sess + "-sesstime-10:" + $acc.pass
-  $code = (& curl.exe -s -o NUL -w "%{http_code}" --max-time 35 -x "${ProxyHost}:${ProxyPort}" -U $cred "https://www.yelp.com/login/" 2>$null) -join ""
+  if ($acc.host) {
+    $cred = $acc.user + ":" + $acc.pass
+    $px = "$($acc.host):$($acc.port)"
+  } else {
+    $cred = $acc.user + "-sessid-" + $sess + "-sesstime-10:" + $acc.pass
+    $px = "${ProxyHost}:${ProxyPort}"
+  }
+  $code = (& curl.exe -s -o NUL -w "%{http_code}" --max-time 35 -x $px -U $cred "https://www.yelp.com/login/" 2>$null) -join ""
   if (-not $code) { $code = "000" }
   return $code
 }
@@ -89,7 +104,16 @@ for ($c = 0; $c -lt $chunks.Count; $c += $Workers) {
     $used += $acc.user
     $out = Join-Path $OutDir ("w{0}-{1}.jsonl" -f $wave, $w)
     $env:BID = "$w"; $env:LIST = $chunks[$c + $w]; $env:OUT = $out
-    $env:PU_BASE = $acc.user; $env:PW = $acc.pass; $env:PACE = "$Pace"; $env:BUDGET = "$Chunk"
+    $env:PACE = "$Pace"; $env:BUDGET = "$Chunk"
+    if ($acc.host) {
+      # Exact-username proxy: PU is used verbatim by batch-fast.js, no sessid suffix.
+      $env:PU = $acc.user; $env:PW = $acc.pass
+      $env:PROXY_HOST = $acc.host; $env:PROXY_PORT = "$($acc.port)"
+    } else {
+      Remove-Item Env:PU -ErrorAction SilentlyContinue
+      $env:PU_BASE = $acc.user; $env:PW = $acc.pass
+      $env:PROXY_HOST = $ProxyHost; $env:PROXY_PORT = "$ProxyPort"
+    }
     $procs += Start-Process -FilePath "node" -ArgumentList "`"$runner`"" -WindowStyle Hidden -PassThru
     $batch += $out
     Start-Sleep -Seconds 2

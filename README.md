@@ -68,8 +68,9 @@ numbers without touching a proxy.
 - Windows 10/11, PowerShell 5.1.
 - **Node >= 22** (global `fetch`, `WebSocket`, `statfsSync`).
 - Chrome at `C:\Program Files\Google\Chrome\Application\chrome.exe` or `$env:CHROME`.
-- Oxylabs-style sticky proxy accounts, `customer-<type>_<id>-cc-us:<password>` (`mobile` and `resi` both work), one
-  per line.
+- Oxylabs-style sticky proxy accounts, `customer-<type>_<id>-cc-us:<password>` (`mobile` and `resi` both work), one per line.
+- Exact-username proxies are supported too, as `host:port:user:pass` in `proxies.txt` - the user string is sent
+  verbatim (no `-sessid-...` suffix is appended). Put the session/country parameters in the user field.
 - 4 GB RAM, >= 2 GB free disk.
 
 `407 traffic limit reached` is the Oxylabs account quota, not a Yelp block. Expect to rotate accounts.

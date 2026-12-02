@@ -6,7 +6,7 @@ chunks/
 hits.txt
 state.txt
 missed.txt
-proxies.txt
+proxies*.txt
 node_modules/
 
 # credential lists and run output
