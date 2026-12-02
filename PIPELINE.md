@@ -6,7 +6,7 @@ Một câu: **mỗi account chỉ login 1 lần, trong đúng 1 IP, rồi đi th
 
 ```
 cycle
- ├─ sheet-pull                (đơn mới từ tab Map)
+ ├─ sheet-pull                (đơn mới từ tab Đơn)
  ├─ plan                      queue pending/running → job {account, text, biz}
  │    pool = account valid  →  hết thì lấy 'new' (login luôn trong chunk)
  ├─ prefetchTexts             LLM sinh text còn thiếu (không mẫu, không lặp)
@@ -21,7 +21,7 @@ cycle
       └─ verdict                done(encid) | already | needs_email | failed
  ├─ retry queued 2 vòng (IP mới) → còn lại failed RETRY_EXHAUSTED
  ├─ verifyList                đọc lại review → recommended/filtered/removed
- └─ sheet-push                Tài khoản / Map / Phân phối / Review / Tổng quan
+ └─ sheet-push                Tài khoản / Đơn / Kết quả / Tổng quan
 ```
 
 ## Vì sao gọn hơn trước

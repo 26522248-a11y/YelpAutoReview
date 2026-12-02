@@ -20,12 +20,19 @@
     "dwellMin": 3,
     "dwellMax": 8
   },
+  "options": {
+    "autoGen": true,
+    "minTextChars": 20,
+    "defaultRating": 5,
+    "defaultPerDay": 0,
+    "peakOnly": true,
+    "peakWindows": [[11, 14], [17, 22]],
+    "pauseKeyword": "tạm dừng"
+  },
   "sheetTabs": {
     "dashboard": "Tổng quan",
-    "maps": "Map",
-    "accounts": "Tài khoản",
-    "reviews": "Review",
-    "plan": "Phân phối",
-    "log": "Nhật ký"
+    "maps": "Đơn",
+    "reviews": "Kết quả",
+    "accounts": "Tài khoản"
   }
 }

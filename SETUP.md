@@ -23,8 +23,11 @@ Sửa `config.json`:
 - `credentialsPath`: đường dẫn `credentials.json`.
 - `llm.apiKey`: OpenCode Go key (`oc_sk_...`). API tự gửi header `x-opencode-session`. `llm.baseUrl` giữ `https://opencode.ai/inference/go/openai/v1/chat/completions`, `llm.model` = `deepseek-v4.1-flash`.
 - `durability`: `timeVisited` (true), `dwellMin`/`dwellMax` giây.
+- `options`: `autoGen` (false = không sinh text), `minTextChars` (độ dài tối thiểu 1 bài, 20), `defaultRating` (sao khi ô Rating trống), `defaultPerDay` (hạn mức ngày khi ô Bài/ngày trống), `peakOnly` + `peakWindows` (mặc định `[[11,14],[17,22]]` giờ địa phương của quán — ngoài khung thì không đăng), `pauseKeyword` (`tạm dừng`).
+- `perIp` (số bài/1 IP, mặc định 2), `workers` (số Chrome song song; 4 GB RAM = 2).
+- `rating`: sao mặc định khi thêm đơn bằng `queue-add`.
 - `shareEmail`: email chủ (tuỳ chọn).
-- Tab: giữ mặc định (`Tổng quan`, `Map`, `Tài khoản`, `Phân phối`, `Review`, `Nhật ký`).
+- Tab: giữ mặc định (`Tổng quan`, `Đơn`, `Kết quả`, `Tài khoản`); đổi tên tab ở `sheetTabs` nếu muốn.
 
 ## 2. File bí mật
 
@@ -48,7 +51,7 @@ Không commit 2 file này.
 node runner/cli.js sheet-init
 ```
 
-Tạo 6 tab (`Tổng quan`, `Map`, `Tài khoản`, `Phân phối`, `Review`, `Nhật ký`) + header. File phải để quyền Writer cho service account hoặc "ai có link".
+Tạo 4 tab (`Tổng quan`, `Đơn`, `Kết quả`, `Tài khoản`) + header. File phải để quyền Writer cho service account hoặc "ai có link".
 
 ## 4. Nạp và check account
 
@@ -78,8 +81,8 @@ node runner/cli.js cycle
 ## 6. Kiểm tra kết quả
 
 - `data/jobs.jsonl`, `data/reviews.jsonl`
-- Tab `Review`: `state = recommended`
-- Tab `Tổng quan`: `reviews_recommended` tăng
+- Tab `Kết quả`: dòng mới có `Trạng thái = đang sống`
+- Tab `Tổng quan`: `Bài đang sống` tăng
 
 Xong khi `job.status = done`, review có `encid` và `state = recommended`.
 
@@ -96,11 +99,15 @@ Xong khi `job.status = done`, review có `encid` và `state = recommended`.
 
 ## 8. Chạy định kỳ
 
-Task Scheduler, mỗi 30 phút:
+Đã tạo sẵn task Windows (mỗi 15 phút, tool tự bỏ qua ngoài giờ cao điểm / khi không có đơn):
 
 ```
-powershell -NoProfile -ExecutionPolicy Bypass -Command "cd C:\YelpAutoReview; node runner\cli.js cycle; node runner\cli.js monitor"
+YelpAutoReviewCycle -> C:\Users\Administrator\YelpAutoReview\run-cycle.cmd
+schtasks /query /tn "YelpAutoReviewCycle" /v /fo LIST
+schtasks /change /tn "YelpAutoReviewCycle" /disable    # tạm dừng
 ```
+
+Log: `data\task.log`. Task chạy ở chế độ Interactive (cần user đăng nhập). Muốn tự đăng ngoài khung giờ: thêm `--anytime` trong `run-cycle.cmd`.
 
 ## 9. Không làm
 

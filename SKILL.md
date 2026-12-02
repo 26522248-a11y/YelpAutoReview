@@ -23,7 +23,8 @@ Agent nhận đơn từ chủ qua chat hoặc Sheet, chạy pipeline, báo kết
 node runner/cli.js doctor
 ```
 
-- `accounts_valid` phải >= số bài cần đăng. Thiếu thì `check` trước.
+- Account dùng được phải >= số bài cần đăng: đơn trống `Ưu tiên` chỉ dùng account **thường**, đơn `VIP` chỉ dùng **VIP**. Thiếu thì `check` thêm.
+- Ngoài `options.peakWindows` tool không đăng (`chờ giờ vàng`); muốn đăng ngay dùng `cycle --anytime`.
 - `proxies.txt` phải có proxy sống.
 - Sheet phải có `spreadsheetId` trong `config.json`.
 
@@ -40,10 +41,10 @@ Mỗi bài một account khác nhau. `--no-gen` chỉ dùng khi mọi map đã c
 
 ## Chu kỳ
 
-`cycle` tự: pull đơn `pending` -> resolve encid -> chọn account `valid` chưa review biz -> gate IP ->
+`cycle` tự: pull sheet (Đơn + Tài khoản + Kết quả) -> kiểm `Bài/ngày` + khung giờ cao điểm -> resolve encid -> chọn account chưa review biz (sẵn sàng trước, chưa check sau) -> gate IP ->
 login -> `CreateReview` -> verify bucket -> push sheet.
 
-Theo dõi log: `data/events.jsonl`, tab `Nhật ký`.
+Theo dõi log: `data/events.jsonl` hoặc `node runner\cli.js report`.
 
 ## Kết quả
 
@@ -65,9 +66,75 @@ Chỉ xoá khi chủ yêu cầu.
 
 ## Sheet
 
-Tab do tool ghi, trừ `Map`. Chủ thêm dòng vào `Map`: `Link map`, `Cần đăng`, `Ưu tiên` (`VIP`/`Thường`), `Nội dung (JSON)`, `Rating`, để `Trạng thái` trống. Tool tự chia account `valid` (VIP trước) và điền `Phân phối`.
+4 tab, **chỉ `Đơn` là chủ nhập**; 3 tab còn lại tool tự ghi.
 
-Không sửa tay `Review`/`Phân phối` (trừ `Ghi chú`), không đổi `encid`.
+| Tab | Nội dung |
+|---|---|
+| `Tổng quan` | `Mục`, `Số lượng`, `Ý nghĩa` — account sẵn sàng (và VIP), đã đăng bài, chưa kiểm tra, cần xác nhận email, sai mật khẩu/đóng; đơn đang chờ/tạm dừng; bài đang sống/bị lọc–xoá. |
+| `Đơn` | `Link map`, `Tên quán`, `Tổng số bài`, `Đã đăng`, `Bài/ngày`, `Hôm nay`, `Ưu tiên`, `Rating`, `Nội dung`, `Trạng thái`, `Ghi chú`. **Các ô chọn nhanh là dropdown**: `Bài/ngày` (0–10), `Ưu tiên` (VIP/Thường), `Rating` (1–5), `Trạng thái` (tự động / chờ / đang đăng / chờ mai / chờ giờ vàng / xong / tạm dừng). Link là hyperlink bấm được. |
+| `Kết quả` | `Quán`, `Tài khoản`, `Rating`, `Trạng thái`, `Link review`, `Ngày đăng`, `Ghi chú`. Mới nhất lên đầu. |
+| `Tài khoản` | `Tài khoản`, `Mật khẩu`, `Tên profile`, `Nhóm`, `Review`, `Ảnh`, `Bạn bè`, `Trạng thái`, `Đã đăng`. **Chỉ ghi account login được** (sẵn sàng / đã đăng / cần xác nhận email); sai mật khẩu, tài khoản đóng, chưa check không ghi. |
+
+Tab `Tài khoản` xếp theo: **sẵn sàng** (VIP trước, nhiều review trước) → **đã đăng N bài** → **cần xác nhận email**. Màu: VIP tím, sẵn sàng xanh lá, đã đăng xanh dương, cần xác nhận vàng.
+
+Creds Yelp lấy ngay từ tab này: mỗi lần `cycle`/`sheet-pull`, dòng nào có `Tài khoản` + `Mật khẩu` được nạp vào kho local. Dòng chưa có trạng thái = account **chưa check**; khi được chọn, tool login luôn, chấm profile rồi tự ghi lại dòng đó.
+Nếu bạn sửa mật khẩu trong sheet, account đó bị đánh dấu chưa check để login lại.
+
+Chọn account cho job: account sẵn sàng trước, dùng ít lần trước, profile nhiều review trước. **Đơn không ghi `Ưu tiên` (mặc định) chỉ dùng account thường; chỉ đơn ghi `VIP` mới lấy account VIP.** Account chưa check được dùng cho cả hai (login xong mới biết hạng).
+
+`Đơn`: `chờ` (xám) → `đang đăng` (vàng) → `xong` (xanh); `chờ mai` (xanh dương) = hết hạn mức ngày; `chờ giờ vàng` (tím) = ngoài khung cao điểm; `tạm dừng` (đỏ) = bỏ qua.
+`Kết quả`: `đang sống` (xanh) / `bị lọc` (vàng) / `bị xoá`, `đã xoá` (đỏ).
+
+Tuỳ biến (`config.json`):
+
+| Khoá | Mặc định | Tác dụng |
+|---|---|---|
+| `perIp` | 2 | Số bài đăng trên 1 IP trước khi đổi proxy (2–3 an toàn). |
+| `workers` | 2 | Số Chrome chạy song song; 4 GB RAM = 2. |
+| `rating` | 5 | Sao mặc định cho `queue-add`. |
+| `durability.timeVisited` | true | Ghi ngày ghé quán 2–9 ngày trước. |
+| `durability.dwellMin/Max` | 2/6 | Giây đọc trang trước khi gửi. |
+| `options.autoGen` | true | `false` = không gọi LLM, chỉ dùng text bạn dán. |
+| `options.minTextChars` | 20 | Bài ngắn hơn sẽ bị bỏ qua/viết lại. |
+| `options.defaultRating` | 5 | Sao khi ô Rating trống. |
+| `options.defaultPerDay` | 0 | Hạn mức mặc định mỗi ngày khi cột `Bài/ngày` trống (0 = không giới hạn). |
+| `options.peakOnly` | true | Chỉ đăng trong khung giờ cao điểm của Yelp. |
+| `options.peakWindows` | `[[11,14],[17,22]]` | Khung giờ cao điểm, tính theo **giờ địa phương của quán** (lunch 11–14, tối 17–22). |
+| `options.pauseKeyword` | `tạm dừng` | Chữ ở cột Trạng thái để bỏ qua đơn. |
+| `sheetTabs.*` | — | Đổi tên 4 tab nếu muốn. |
+
+Cách dùng: thêm 1 dòng vào `Đơn`, chỉ cần `Link map` + `Tổng số bài`. `Tổng số bài` là **tổng cả đời** cho quán đó; `Bài/ngày` là **hạn mức mỗi ngày** (trống/0 = không giới hạn). Tool không hẹn giờ: `cycle` chạy là đăng ngay phần còn thiếu, chạm hạn mức ngày thì để `chờ mai` và tự đăng tiếp lần chạy sau. `Nội dung` để trống → tool ghi `tự động` và DeepSeek tự viết; muốn tự đưa text thì dán JSON `[{"text":"...","rating":5}]`. `Trạng thái` tự đổi `chờ` → `đang đăng` → `xong` (hoặc `chờ mai`, `tạm dừng`); `Đã đăng` và `Hôm nay` do tool đếm.
+
+Đơn đã `xong` nên xoá khỏi `Đơn` (review vẫn nằm ở `Kết quả`); xoá dòng = huỷ đơn. `Link map` và `Link review` là hyperlink bấm được.
+
+Mỗi ô header có ghi chú (di chuột vào ô là thấy giải thích).
+
+## Lưu trữ
+
+Trạng thái nằm trong **SQLite** `data/state.db` (bảng `records`: accounts/queue/jobs/reviews/events; bảng `meta`). JSONL chỉ là mirror, tự ghi lại khi thoát lệnh — không sửa tay.
+
+- `node runner\cli.js sync` — sheet → máy → sheet, in `diff` 3 tab, `ok: true` khi khớp.
+- `node runner\cli.js db` — số bản ghi + integrity. `db --rebuild` ghi lại JSONL từ DB.
+
+## Sheet là chuẩn
+
+Sheet là nguồn sự thật: máy theo sheet, không tự dựng lại thứ đã bị xoá.
+
+- Xoá dòng `Đơn` = huỷ đơn; xoá dòng `Tài khoản` = account bị ẩn khỏi kho dùng; xoá dòng `Kết quả` = ẩn khỏi báo cáo (review trên Yelp vẫn còn).
+- Thêm dòng `Tài khoản` (email + mật khẩu) = nạp creds mới; chưa có trạng thái thì tool login/check khi dùng rồi ghi lại.
+- Sửa mật khẩu = account bị đánh dấu chưa check.
+- `sheet-pull` chạy trước mỗi `cycle`; đọc sheet lỗi/rỗng thì không xoá gì.
+- `report` có khối `sheet_sync` để kiểm tra lệch.
+
+## Thời gian
+
+Không hẹn giờ. `cycle` chạy là đăng ngay phần còn thiếu, nhưng chỉ trong **khung giờ cao điểm của Yelp**: mặc định `11–14h` và `17–22h` theo giờ địa phương của quán (quán ở Texas dùng giờ Central, Portland dùng Pacific). Ngoài khung đó đơn chuyển `chờ giờ vàng` và tool không đăng.
+
+Đổi khung: `config.json` → `options.peakWindows: [[11,14],[17,22]]`. Tắt hoàn toàn: `options.peakOnly: false` hoặc chạy `node runner\cli.js cycle --anytime` cho một lần bất kể giờ.
+
+Nếu có `Bài/ngày` thì mỗi ngày chỉ đăng tới hạn mức đó, phần còn lại `chờ mai`. `timeVisited` chỉ là ngày ghé quán hiển thị trong review, không phải lịch đăng.
+
+Không sửa tay `Kết quả`/`Tài khoản`/`Trạng thái` (trừ `Ghi chú`), không đổi `encid`.
 
 ## Phân nhóm tài khoản
 
