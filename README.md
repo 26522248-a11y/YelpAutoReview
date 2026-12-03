@@ -55,6 +55,8 @@ node runner/cli.js doctor
 | `sync` | pull + push + đối chiếu số dòng 3 tab (diff, ok) |
 | `db [--rebuild]` | xem SQLite `data/state.db` / ghi lại JSONL mirror |
 | `restore --file <backup.enc>` | phục hồi `state.db` từ backup mã hoá (dừng cycle trước) |
+| `secure-on` / `secure-off` | che/giải mã `config.json`, `proxies.txt` bằng DPAPI |
+| `dashboard [--port 8787]` | dashboard local (token in ra khi start) |
 | `report` | thống kê local |
 
 `cycle` là lệnh chính. Chạy định kỳ (Task Scheduler) hoặc sau mỗi lần chủ thêm đơn.

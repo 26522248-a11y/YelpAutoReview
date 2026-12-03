@@ -20,6 +20,7 @@ const HEAD = {
   maps: ['Link map', 'Tên quán', 'Tổng số bài', 'Đã đăng', 'Bài/ngày', 'Hôm nay', 'Ưu tiên', 'Rating', 'Nội dung', 'Trạng thái', 'Ghi chú'],
   reviews: ['Quán', 'Tài khoản', 'Rating', 'Trạng thái', 'Link review', 'Ngày đăng', 'Ghi chú', 'IP'],
   accounts: ['Tài khoản', 'Mật khẩu', 'Tên profile', 'Nhóm', 'Review', 'Ảnh', 'Bạn bè', 'Trạng thái', 'Đã đăng'],
+  commands: ['Lệnh', 'Trạng thái', 'Ghi chú'],
 };
 // Ghi chú (tooltip) cho từng ô header — để không ai phải đoán cột này nghĩa gì.
 const NOTES = {
@@ -57,12 +58,27 @@ const NOTES = {
     'sẵn sàng = login được, chưa đăng bài; đã đăng N bài; cần xác nhận email = Yelp chặn tới khi mở mail. Account sai mật khẩu / đóng / chưa check không hiện ở tab này.',
     'Số bài tool đã đăng bằng account này.',
   ],
+  commands: [
+    'Chọn 1 lệnh rồi để đó. Lượt cycle kế tiếp (15 phút) sẽ chạy và ghi kết quả sang cột bên cạnh.',
+    'Tool ghi kết quả: ok / ? / lỗi.',
+    'Thời điểm chạy + giải thích.',
+  ],
 };
 
 function cfg() {
   const c = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.example.json'), 'utf8').replace(/^\uFEFF/, ''));
-  try { Object.assign(c, JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8').replace(/^\uFEFF/, ''))); } catch (e) {}
+  const plain = path.join(ROOT, 'config.json'), enc = path.join(ROOT, 'config.enc');
+  try {
+    if (fs.existsSync(plain)) Object.assign(c, JSON.parse(fs.readFileSync(plain, 'utf8').replace(/^\uFEFF/, '')));
+    else if (fs.existsSync(enc)) Object.assign(c, JSON.parse(require('../lib/secure').unprotect(fs.readFileSync(enc)).toString('utf8')));
+  } catch (e) { console.error('config lỗi:', e.message); }
   return c;
+}
+function proxyText() {
+  const plain = path.join(ROOT, 'proxies.txt'), enc = path.join(ROOT, 'proxies.enc');
+  if (fs.existsSync(plain)) return fs.readFileSync(plain, 'utf8');
+  if (fs.existsSync(enc)) return require('../lib/secure').unprotect(fs.readFileSync(enc)).toString('utf8');
+  return '';
 }
 function args(v) {
   const o = { _: [] };
@@ -98,7 +114,7 @@ function lock() {
   process.on('exit', () => { try { fs.unlinkSync(LOCK); } catch (e) {} });
 }
 const proxies = () => {
-  let list = []; try { list = C.pairs(path.join(ROOT, 'proxies.txt')); } catch (e) { return []; }
+  let list = []; try { list = C.pairsText(proxyText()); } catch (e) { return []; }
   const h = C.read('proxyHealth'), now = Date.now();
   const key = p => p.host ? p.host + ':' + p.port : p.u;
   const score = p => { const x = h.find(z => z.key === key(p)); return x ? (x.wins || 0) - (x.fails || 0) * 2 : 0; };
@@ -127,19 +143,21 @@ const THEME = {
   header: { red: 0.09, green: 0.32, blue: 0.36 },
   band1: { red: 1, green: 1, blue: 1 },
   band2: { red: 0.95, green: 0.97, blue: 0.97 },
-  tab: { dashboard: { red: 0.42, green: 0.45, blue: 0.5 }, maps: { red: 0.09, green: 0.32, blue: 0.36 }, reviews: { red: 0.11, green: 0.45, blue: 0.28 }, accounts: { red: 0.16, green: 0.33, blue: 0.6 } },
+  tab: { dashboard: { red: 0.42, green: 0.45, blue: 0.5 }, maps: { red: 0.09, green: 0.32, blue: 0.36 }, reviews: { red: 0.11, green: 0.45, blue: 0.28 }, accounts: { red: 0.16, green: 0.33, blue: 0.6 }, commands: { red: 0.45, green: 0.28, blue: 0.1 } },
 };
 const WIDTHS = {
   dashboard: [260, 110, 430],
   maps: [250, 180, 110, 95, 95, 95, 105, 70, 90, 120, 220],
   reviews: [190, 240, 70, 110, 250, 140, 190, 150],
   accounts: [240, 150, 150, 80, 70, 60, 70, 150, 80],
+  commands: [220, 110, 340],
 };
 const CENTER = { maps: [2, 3, 4, 5, 7], reviews: [2], accounts: [4, 5, 6, 8] };
 // Dropdown cho các cột chọn nhanh: [cột 0-based, danh sách giá trị]
 const DROPDOWN = {
   maps: [[4, ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10']], [6, ['VIP', 'Thường']], [7, ['1', '2', '3', '4', '5']], [9, ['tự động', 'chờ', 'đang đăng', 'chờ mai', 'chờ giờ vàng', 'xong', 'tạm dừng']]],
   accounts: [[3, ['VIP', 'Thường']]],
+  commands: [[0, ['chạy ngay', 'tạm dừng tất cả', 'chạy lại job lỗi']]],
 };
 const WRAP = { maps: [10, 8], reviews: [6], accounts: [] };
 const COLOR = {
@@ -394,8 +412,8 @@ async function doctor(c) {
   try { const cnt = C.DB.counts() || {}; add('state_db', C.DB.available(), Object.entries(cnt).map(([k, v]) => k + '=' + v).join(' ')); } catch (e) { add('state_db', false, e.message); }
   add('config', fs.existsSync(path.join(ROOT, 'config.json')) || fs.existsSync(path.join(ROOT, 'config.example.json')), fs.existsSync(path.join(ROOT, 'config.json')) ? 'config.json' : 'config.example.json');
   add('credentials', fs.existsSync(c.credentialsPath), c.credentialsPath);
-  add('proxies', fs.existsSync(path.join(ROOT, 'proxies.txt')), 'proxies.txt');
-  try { const p = C.pairs(path.join(ROOT, 'proxies.txt')); add('proxy_formats', p.length > 0, p.length + ' proxy (' + [...new Set(p.map(x => x.kind || 'oxylabs'))].join(',') + ')'); } catch (e) { add('proxy_formats', false, e.message); }
+  add('proxies', proxyText().trim().length > 0, fs.existsSync(path.join(ROOT, 'proxies.enc')) && !fs.existsSync(path.join(ROOT, 'proxies.txt')) ? 'proxies.enc' : 'proxies.txt');
+  try { const p = proxies(); add('proxy_formats', p.length > 0, p.length + ' proxy (' + [...new Set(p.map(x => x.kind || 'oxylabs'))].join(',') + ')'); } catch (e) { add('proxy_formats', false, e.message); }
   try { const hb = fs.readFileSync(path.join(C.DIR, 'heartbeat'), 'utf8'); const age = (Date.now() - new Date(hb).getTime()) / 60000; add('heartbeat', age < 45, Math.round(age) + ' phút'); } catch (e) { add('heartbeat', false, 'chưa có'); }
   try { const n = fs.readdirSync(path.join(C.DIR, 'backups')).filter(f => /\.db\.enc$/.test(f)).length; add('backups', n > 0, n + ' bản mã hoá'); } catch (e) { add('backups', false, '0'); }
   add('accounts_valid', C.read('accounts').filter(a => a.state === 'valid').length > 0, String(C.read('accounts').filter(a => a.state === 'valid').length));
@@ -815,6 +833,34 @@ function autoWorkers(c) {
 }
 
 // ---------- cycle ----------
+// Tab Lệnh: chủ chọn 1 lệnh, cycle kế tiếp chạy rồi ghi kết quả.
+async function runCommands(c) {
+  const t = c.sheetTabs?.commands;
+  if (!t) return false;
+  let rows = []; try { rows = await C.values(c, t, 'A2:C20'); } catch (e) { return false; }
+  let anytime = false;
+  for (let i = 0; i < rows.length; i++) {
+    const cmd = String(rows[i][0] || '').trim().toLowerCase();
+    if (!cmd) continue;
+    let st = 'ok', note = '';
+    try {
+      if (/chạy ngay|chay ngay|^run$/.test(cmd)) { anytime = true; note = 'lượt này bỏ qua khung giờ vàng'; }
+      else if (/tạm dừng tất cả|tam dung tat ca|pause all/.test(cmd)) {
+        let n = 0;
+        for (const q of C.read('queue')) if (!['done', 'paused'].includes(q.status)) { C.upsert('queue', x => x.id, { ...q, status: 'paused', note: 'tạm dừng từ tab Lệnh' }); n++; }
+        note = 'đã tạm dừng ' + n + ' đơn';
+      } else if (/chạy lại job lỗi|chay lai job loi|retry/.test(cmd)) {
+        let n = 0;
+        for (const j of C.read('jobs')) if (j.status === 'failed' && Date.now() - new Date(j.finishedAt || 0).getTime() < 7 * 864e5) { C.upsert('jobs', x => x.jobId, { ...j, status: 'queued', attempts: 0, note: '' }); n++; }
+        note = 'đã đưa ' + n + ' job lỗi về hàng đợi';
+      } else { st = '?'; note = 'không hiểu lệnh'; }
+    } catch (e) { st = 'lỗi'; note = e.message.slice(0, 120); }
+    await C.put(c, t, 'A' + (i + 2), [['']]).catch(() => {});
+    await C.put(c, t, 'B' + (i + 2), [[st]]).catch(() => {});
+    await C.put(c, t, 'C' + (i + 2), [[C.FULL() + ' — ' + note]]).catch(() => {});
+  }
+  return anytime;
+}
 async function cycle(c, a) {
   lock();
   cleanTemp();
@@ -828,6 +874,7 @@ async function cycle(c, a) {
   try { for (const d of fs.readdirSync(os.tmpdir())) { if (/^(yar\\d|cdp-|cy\\d)/.test(d)) { const p = path.join(os.tmpdir(), d); if (Date.now() - fs.statSync(p).mtimeMs > 1800000) fs.rmSync(p, { recursive: true, force: true }); } } } catch (e) {}
   for (const q of C.read('queue').filter(q => q.status === 'planned')) C.upsert('queue', x => x.id, { ...q, status: 'pending' });
   if (c.spreadsheetId) { try { const n = await sheetPull(c); if (n) say('pull', n); const na = await sheetPullAccounts(c); if (na) say('pull acc', na); await sheetPullReviews(c); } catch (e) { say('sheet pull lỗi:', e.message); } }
+  if (await runCommands(c).catch(() => false)) c.anytime = true;
   if (!c.noGen) await prefetchTexts(c).catch(e => say('gen lỗi:', e.message));
   const qmap = new Map(C.read('queue').map(q => [q.alias, q])), seen = new Map(), seenKey = new Set();
   C.write('jobs', C.read('jobs').filter(j => {
@@ -956,7 +1003,13 @@ async function dbCmd(c, a) {
         C.DB.flush();
         const out = path.resolve(a.out || 'handoff');
         fs.mkdirSync(out, { recursive: true });
-        for (const f of ['config.json', 'proxies.txt', 'inbox.txt', 'hits.txt', 'targets.json']) { const src = path.join(ROOT, f); if (fs.existsSync(src)) fs.copyFileSync(src, path.join(out, f)); }
+        const S = require('../lib/secure');
+        for (const [plain, enc] of [['config.json', 'config.enc'], ['proxies.txt', 'proxies.enc']]) {
+          const p = path.join(ROOT, plain), e = path.join(ROOT, enc);
+          if (fs.existsSync(p)) fs.copyFileSync(p, path.join(out, plain));
+          else if (fs.existsSync(e)) fs.writeFileSync(path.join(out, plain), S.unprotect(fs.readFileSync(e)));
+        }
+        for (const f of ['inbox.txt', 'hits.txt', 'targets.json']) { const src = path.join(ROOT, f); if (fs.existsSync(src)) fs.copyFileSync(src, path.join(out, f)); }
         fs.cpSync(C.DIR, path.join(out, 'data'), { recursive: true });
         say('exported', out);
         say('CẢNH BÁO: thư mục này chứa config.json, proxies.txt và data/accounts.jsonl (mật khẩu). Không đưa lên git.');
@@ -985,6 +1038,18 @@ async function dbCmd(c, a) {
         fs.writeFileSync(path.join(C.DIR, 'state.db'), buf);
         return say('restored', path.basename(String(f)), buf.length, 'bytes');
       }
+      case 'secure-on': {
+        const S = require('../lib/secure');
+        const a1 = S.seal(path.join(ROOT, 'config.json'), path.join(ROOT, 'config.enc'));
+        const a2 = S.seal(path.join(ROOT, 'proxies.txt'), path.join(ROOT, 'proxies.enc'));
+        return say('secured', a1 ? 'config.enc' : '', a2 ? 'proxies.enc' : '');
+      }
+      case 'secure-off': {
+        const S = require('../lib/secure');
+        const a1 = S.open(path.join(ROOT, 'config.enc'), path.join(ROOT, 'config.json'));
+        const a2 = S.open(path.join(ROOT, 'proxies.enc'), path.join(ROOT, 'proxies.txt'));
+        return say('unsecured', a1 ? 'config.json' : '', a2 ? 'proxies.txt' : '');
+      }
       case 'check': { const f = a.file ? path.resolve(a.file) : path.join(ROOT, 'inbox.txt'); if (!fs.existsSync(f)) throw new Error('không thấy ' + f); lock(); cleanTemp(); importAccounts(f); return say(JSON.stringify(await runCheck(c, f, Number(a.take || 250), Number(a.workers || 2), !!a.recheck))); }
       case 'queue-add': {
         lock();
@@ -1009,8 +1074,9 @@ async function dbCmd(c, a) {
         const r = await N.run(c, { force: !!a.test });
         return say('gửi', r.sent.join(',') || 'chưa có kênh ngoài (đã ghi sheet + data/NEEDS.txt)', 'mới', (r.fresh || []).length);
       }
+      case 'dashboard': return await require('./dashboard').start(c, a);
       case 'report': return await report();
-      default: say('doctor | sheet-init | sheet-pull | sheet-push | sync | db [--rebuild] | account-import | account-valid --email | check [--recheck] | queue-add | cycle [--dry|--mock|--no-gen|--anytime|--burst] | alerts [--test] | monitor | delete --force | export/import | report');
+      default: say('doctor | sheet-init | sheet-pull | sheet-push | sync | db [--rebuild] | account-import | account-valid --email | account-pass --email | secure-on/off | check [--recheck] | queue-add | cycle [--dry|--mock|--no-gen|--anytime|--burst] | alerts [--test] | dashboard [--port] | monitor | restore --file | delete --force | export/import | report');
     }
   } catch (e) { console.error('FATAL', e.stack || e.message); process.exit(1); }
 })();

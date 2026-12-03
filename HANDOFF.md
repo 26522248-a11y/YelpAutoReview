@@ -20,14 +20,15 @@ Một câu: tool nhận đơn (map + số bài) từ Google Sheet, tự chọn a
 
 ---
 
-## 1. Sheet có 4 tab — chỉ `Đơn` là chủ nhập
+## 1. Sheet có 5 tab — chỉ `Đơn` và `Lệnh` là chủ nhập
 
 | Tab | Vai trò |
 |---|---|
 | `Tổng quan` | `Mục / Số lượng / Ý nghĩa`. **Đầu tab là khối `⚠️ CẦN BẠN`** — tool tự liệt kê thứ đang thiếu và việc bạn cần gửi. Dòng `Tổng dòng tab Tài khoản` để đối chiếu khớp. |
 | `Đơn` | **INPUT**: `Link map`, `Tên quán`, `Tổng số bài`, `Đã đăng`, `Bài/ngày`, `Hôm nay`, `Ưu tiên`, `Rating`, `Nội dung`, `Trạng thái`, `Ghi chú`. Dropdown: `Bài/ngày` 0–10, `Ưu tiên` VIP/Thường, `Rating` 1–5, `Trạng thái` (tự động/chờ/đang đăng/chờ mai/chờ giờ vàng/xong/tạm dừng). |
 | `Kết quả` | Mỗi review đã đăng: quán, account, rating, `đang sống`/`bị lọc`/`bị xoá`/`đã xoá`, link `hrid`, ngày đăng, IP dùng để đăng. |
-| `Tài khoản` | **Chỉ account login được** (sẵn sàng / đã đăng N bài / cần xác nhận email). Cũng là **nguồn creds Yelp**. |
+| `Tài khoản` | **Chỉ account login được** (sẵn sàng / đã đăng N bài / cần xác nhận email). Cũng là **nguồn creds Yelp**; mật khẩu hiển thị `••••••`. |
+| `Lệnh` | **INPUT**: chọn `chạy ngay` / `tạm dừng tất cả` / `chạy lại job lỗi`. Lượt `cycle` kế tiếp chạy rồi ghi `ok` + thời gian vào cột B/C. |
 
 Định dạng: header xanh đậm chữ trắng, khoá dòng 1, kẻ sọc, bộ lọc, màu theo trạng thái, hyperlink ở cột link, tooltip giải thích từng cột. Dựng lại: `node runner\cli.js sheet-init` (idempotent). `sheet-push` chỉ ghi dữ liệu.
 
@@ -149,7 +150,7 @@ node runner\cli.js db --rebuild    # ghi lại toàn bộ JSONL từ DB
 | env `GATE` | bật | `GATE=0` chỉ để đo, không dùng production |
 | `options.peakOnly` / `peakWindows` | true / [[11,14],[17,22]] | khung giờ vàng |
 | `options.pauseKeyword` | `tạm dừng` | chữ để bỏ qua đơn |
-| `sheetTabs` | 4 tab | đổi tên tab nếu cần |
+| `sheetTabs` | 5 tab | đổi tên tab nếu cần |
 
 ---
 
@@ -176,7 +177,7 @@ Chuyển máy: `node runner\cli.js export --out handoff` (gồm config/proxies/i
 
 ```powershell
 node runner\cli.js doctor                 # kiểm node/chrome/đĩa/sheet/accounts_valid
-node runner\cli.js sheet-init             # dựng 4 tab + format + dropdown + tooltip
+node runner\cli.js sheet-init             # dựng 5 tab + format + dropdown + tooltip
 node runner\cli.js sheet-pull             # sheet -> máy (Đơn, Tài khoản, Kết quả)
 node runner\cli.js sheet-push             # máy -> sheet
 node runner\cli.js sync                   # pull + push + đối chiếu diff 3 tab (ok/mismatch)
@@ -192,6 +193,9 @@ node runner\cli.js monitor --since-hours 24
 node runner\cli.js alerts                 # xem tool đang cần gì + đẩy kênh ngoài
 node runner\cli.js alerts --test          # gửi thử ngay, bỏ qua cooldown
 node runner\cli.js restore --file data\backups\state-YYYYMMDD.db.enc  # phục hồi DB
+node runner\cli.js secure-on              # che config.json + proxies.txt bằng DPAPI (.enc)
+node runner\cli.js secure-off             # giải mã lại để sửa tay
+node runner\cli.js dashboard --port 8787  # dashboard local (token in ra khi start)
 node runner\cli.js report                 # acceptance + sheet_sync
 node runner\cli.js delete --encid <id> --force   # chỉ khi chủ yêu cầu
 ```
@@ -243,5 +247,6 @@ Tự động: `YelpAutoReviewCycle` (15 phút + at logon) và `YelpAutoReviewWat
 - **IP**: từ lượt đăng tới mới ghi IP (cột `IP` ở tab `Kết quả`, `lastIp` ở `Tài khoản`). 15 review cũ không có IP.
 - **Hạ tầng chờ chủ gửi dần**: account → thả `inbox/*.txt`; proxy → thêm dòng vào `proxies.txt` (đã hỗ trợ Oxylabs / host:port:user:pass / http / socks5). Chưa có VPS 16 GB, chưa có 20+ proxy, chưa có 300 account.
 - **Task** `YelpAutoReviewCycle` chỉ chạy khi user Administrator đăng nhập; muốn chạy cả khi logout phải tạo lại với `/ru` + mật khẩu hoặc SYSTEM.
-- **Chưa làm**: IMAP tự xác nhận email, upload ảnh review, dashboard web, tab `Lệnh` trên sheet, ETA từng đơn.
+- **Chưa làm**: IMAP tự xác nhận email, upload ảnh review, ETA từng đơn.
+- **Bảo mật mức 2**: `secure-on` đã có nhưng **chưa bật mặc định** (để chủ còn sửa `config.json`/`proxies.txt`); `state.db` vẫn plaintext trên đĩa. Bật bằng `node runner\cli.js secure-on` sau khi nhập xong hạ tầng.
 - **Git**: code + docs đã commit; `config.json`, `proxies.txt`, `inbox.txt`, `data/`, `handoff/` không nằm trong git.

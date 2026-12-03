@@ -47,3 +47,9 @@ test('socks5: handshake with local mock', async () => {
   sock.destroy();
   srv.close();
 });
+
+test('secure: DPAPI roundtrip', { skip: process.platform !== 'win32' }, () => {
+  const S = require('../lib/secure');
+  const b = Buffer.from('secret payload');
+  assert.equal(S.unprotect(S.protect(b)).toString(), 'secret payload');
+});

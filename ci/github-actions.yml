@@ -10,6 +10,7 @@ jobs:
           node-version: 24
       - run: node --check runner/cli.js
       - run: node --check runner/batch-fast.js
+      - run: node --check runner/dashboard.js
       - run: node --check lib/core.js
       - run: node --check lib/browser.js
       - run: node --check lib/db.js

@@ -79,14 +79,15 @@ Chỉ xoá khi chủ yêu cầu.
 
 ## Sheet
 
-4 tab, **chỉ `Đơn` là chủ nhập**; 3 tab còn lại tool tự ghi.
+5 tab, **chỉ `Đơn` và `Lệnh` là chủ nhập**; 3 tab còn lại tool tự ghi.
 
 | Tab | Nội dung |
 |---|---|
-| `Tổng quan` | `Mục`, `Số lượng`, `Ý nghĩa` — account sẵn sàng (và VIP), đã đăng bài, chưa kiểm tra, cần xác nhận email, sai mật khẩu/đóng; đơn đang chờ/tạm dừng; bài đang sống/bị lọc–xoá. |
+| `Tổng quan` | `Mục`, `Số lượng`, `Ý nghĩa` — account sẵn sàng (và VIP), đã đăng bài, chưa kiểm tra, cần xác nhận email, sai mật khẩu/đóng; đơn đang chờ/tạm dừng; bài đang sống/bị lọc–xoá. Đầu tab là khối `CẦN BẠN`. |
 | `Đơn` | `Link map`, `Tên quán`, `Tổng số bài`, `Đã đăng`, `Bài/ngày`, `Hôm nay`, `Ưu tiên`, `Rating`, `Nội dung`, `Trạng thái`, `Ghi chú`. **Các ô chọn nhanh là dropdown**: `Bài/ngày` (0–10), `Ưu tiên` (VIP/Thường), `Rating` (1–5), `Trạng thái` (tự động / chờ / đang đăng / chờ mai / chờ giờ vàng / xong / tạm dừng). Link là hyperlink bấm được. |
 | `Kết quả` | `Quán`, `Tài khoản`, `Rating`, `Trạng thái`, `Link review`, `Ngày đăng`, `Ghi chú`. Mới nhất lên đầu. |
-| `Tài khoản` | `Tài khoản`, `Mật khẩu`, `Tên profile`, `Nhóm`, `Review`, `Ảnh`, `Bạn bè`, `Trạng thái`, `Đã đăng`. **Chỉ ghi account login được** (sẵn sàng / đã đăng / cần xác nhận email); sai mật khẩu, tài khoản đóng, chưa check không ghi. |
+| `Tài khoản` | `Tài khoản`, `Mật khẩu`, `Tên profile`, `Nhóm`, `Review`, `Ảnh`, `Bạn bè`, `Trạng thái`, `Đã đăng`. **Chỉ ghi account login được**; mật khẩu hiển thị `••••••`, lấy thật bằng `account-pass`. |
+| `Lệnh` | Chọn `chạy ngay` / `tạm dừng tất cả` / `chạy lại job lỗi`; cycle kế tiếp chạy và ghi kết quả. |
 
 Tab `Tài khoản` xếp theo: **sẵn sàng** (VIP trước, nhiều review trước) → **đã đăng N bài** → **cần xác nhận email**. Màu: VIP tím, sẵn sàng xanh lá, đã đăng xanh dương, cần xác nhận vàng.
 
@@ -114,7 +115,7 @@ Tuỳ biến (`config.json`):
 | `options.peakOnly` | true | Chỉ đăng trong khung giờ cao điểm của Yelp. |
 | `options.peakWindows` | `[[11,14],[17,22]]` | Khung giờ cao điểm, tính theo **giờ địa phương của quán** (lunch 11–14, tối 17–22). |
 | `options.pauseKeyword` | `tạm dừng` | Chữ ở cột Trạng thái để bỏ qua đơn. |
-| `sheetTabs.*` | — | Đổi tên 4 tab nếu muốn. |
+| `sheetTabs.*` | — | Đổi tên 5 tab nếu muốn. |
 
 Cách dùng: thêm 1 dòng vào `Đơn`, chỉ cần `Link map` + `Tổng số bài`. `Tổng số bài` là **tổng cả đời** cho quán đó; `Bài/ngày` là **hạn mức mỗi ngày** (trống/0 = không giới hạn). Tool không hẹn giờ: `cycle` chạy là đăng ngay phần còn thiếu, chạm hạn mức ngày thì để `chờ mai` và tự đăng tiếp lần chạy sau. `Nội dung` để trống → tool ghi `tự động` và DeepSeek tự viết; muốn tự đưa text thì dán JSON `[{"text":"...","rating":5}]`. `Trạng thái` tự đổi `chờ` → `đang đăng` → `xong` (hoặc `chờ mai`, `tạm dừng`); `Đã đăng` và `Hôm nay` do tool đếm.
 
