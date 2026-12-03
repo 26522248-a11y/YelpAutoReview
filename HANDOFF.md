@@ -48,19 +48,19 @@ Một câu: tool nhận đơn (map + số bài) từ Google Sheet, tự chọn a
 
 ---
 
-## 2. Trạng thái hiện tại (02/12/2026)
+## 2. Trạng thái hiện tại (03/12/2026)
 
 | Hạng mục | Giá trị |
 |---|---|
 | Đơn đang chạy | Marlen's Nail Bar `8/10` · Paradise Nails & Spa `9/10`; cả hai `Bài/ngày 3`, trạng thái `chờ mai` |
 | Ưu tiên | cả 2 đơn để trống → **chỉ dùng account thường** |
-| Account | 183 tổng: 61 valid (52 sẵn sàng: 50 thường + 2 VIP), 36 cần xác nhận email, 41 sai mật khẩu, 1 đóng, 44 chưa check |
+| Account | 183 tổng: 61 valid (52 sẵn sàng: 50 thường + 2 VIP), 44 cần xác nhận email, 41 sai mật khẩu, 1 đóng, 36 chưa check |
 | Account mới 02/12 | 42 dòng chủ đưa, import thẳng `valid` + `hitAt` (chưa login thử); lần dùng đầu tự kiểm, sai pass sẽ thành `dead` |
 | Review | 15 dòng: 14 đang sống, 1 đã xoá; 0 dòng có IP (đăng trước khi sửa lỗi IP) |
 | Proxy | 6 proxy residential Oxylabs trong `proxies.txt`; mobile cũ chết vì 407 hết quota. Yêu cầu thêm `global.socksnode.com` đã huỷ, chưa cấu hình |
 | Job | 23 job: 13 done, 10 needs_email; không job treo (`hung 0`) |
 | Đĩa | ~2,5 GB trống (ngưỡng abort 2 GB) |
-| Task Scheduler | `YelpAutoReviewCycle` mỗi 15 phút → `run-cycle.cmd` → `cycle`, log `data/task.log`, chế độ Interactive (cần user đăng nhập). Task cũ `\YelpFixChannelPollLocal` hỏng, không liên quan |
+| Task Scheduler | `YelpAutoReviewCycle` có 2 trigger: **at logon** + **mỗi 15 phút** → `run-cycle.cmd` → `cycle`, log `data/task.log`, chế độ Interactive (cần user đăng nhập). Task cũ `\YelpFixChannelPollLocal` hỏng, không liên quan |
 | Hôm nay đã đăng | 6 bài (3 Marlen 11:00–11:46, 3 Paradise 13:00), tất cả đã verify `recommended` |
 
 Ghi chú: hôm nay `verify` lỗi `QDOC is not defined` làm 6 review kẹt `pending`; đã tách dòng khai báo và chạy `monitor` → cả 6 chuyển `recommended`.
@@ -118,7 +118,9 @@ node runner\cli.js db --rebuild    # ghi lại toàn bộ JSONL từ DB
 - Không hẹn giờ: `cycle` chạy là đăng phần còn thiếu.
 - `Bài/ngày` = hạn mức mỗi ngày (trống/0 = không giới hạn). Chạm hạn mức → `chờ mai`, hôm sau tự đăng tiếp.
 - `options.peakOnly` (mặc định true) + `options.peakWindows` `[[11,14],[17,22]]` = chỉ đăng trong giờ cao điểm **theo giờ địa phương của quán**; ngoài khung → `chờ giờ vàng`. Bỏ qua một lần: `cycle --anytime`.
+- `options.maxJobsPerOrder` (mặc định **1**) = mỗi lượt `cycle` chỉ tạo tối đa 1 job/đơn, các bài còn lại tự rải sang các lượt 15 phút kế tiếp → giống người thật, không bắn 3 bài trong 1 phút. Đăng dồn ngay: `cycle --burst`.
 - `timeVisited` (2–9 ngày trước) chỉ là ngày ghé quán in trong review, không phải lịch đăng.
+- Rác tự dọn đầu mỗi `cycle`: `task.log` > 5 MB cắt còn 1 MB, cache Chrome > 400 MB xoá, `state.db` backup 1 bản/ngày vào `data/backups/` (giữ 7 bản).
 
 ---
 
@@ -135,6 +137,7 @@ node runner\cli.js db --rebuild    # ghi lại toàn bộ JSONL từ DB
 | `options.minTextChars` | 20 | độ dài tối thiểu 1 bài |
 | `options.defaultRating` | 5 | sao khi ô Rating trống |
 | `options.defaultPerDay` | 0 | hạn mức ngày khi ô Bài/ngày trống |
+| `options.maxJobsPerOrder` | 1 | số job tối đa/đơn/lượt `cycle` (0 = không giới hạn, như `--burst`) |
 | `options.peakOnly` / `peakWindows` | true / [[11,14],[17,22]] | khung giờ vàng |
 | `options.pauseKeyword` | `tạm dừng` | chữ để bỏ qua đơn |
 | `sheetTabs` | 4 tab | đổi tên tab nếu cần |
@@ -210,9 +213,9 @@ node runner\cli.js delete --encid <id> --force   # chỉ khi chủ yêu cầu
 
 ## 10. Việc còn treo
 
-- **36 account `cần xác nhận email`** → mở mail xác nhận rồi `account-valid --email <mail>` (tab tự cập nhật).
+- **44 account `cần xác nhận email`** → mở mail xác nhận rồi `account-valid --email <mail>` (tab tự cập nhật). Check thử 03/12: 8/8 account gặp "confirm it's really you" → Yelp đang chặn mạnh acc chưa xác nhận; **không check hàng loạt nữa** cho tới khi có IMAP.
 - **42 account mới (02/12) chưa login thử** — đang đánh dấu `valid` để dùng ngay; sai pass sẽ tự rớt ở lần đăng đầu.
-- **44 account `chưa check`** → tự check khi được chọn, hoặc `check --file inbox.txt`.
+- **36 account `chưa check`** → tự check khi được chọn (login + chấm profile trong session đăng).
 - **Đơn còn thiếu**: Marlen 2 bài, Paradise 1 bài → lượt ngày 03/12 là xong cả hai (hạn mức 3/ngày).
 - **IP**: từ lượt đăng tới mới ghi IP (cột `IP` ở tab `Kết quả`, `lastIp` ở `Tài khoản`). 15 review cũ không có IP.
 - **Proxy**: chỉ có 6 Oxylabs; yêu cầu thêm `global.socksnode.com:10000` (`host:port:user:pass`, socks5) đã bị huỷ. Nếu làm tiếp phải hỗ trợ socks5 trong `lib/browser.js` relay + `core.viaProxy` (đang hardcode `pr.oxylabs.io:7777`).

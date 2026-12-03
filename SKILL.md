@@ -144,6 +144,8 @@ Không hẹn giờ. `cycle` chạy là đăng ngay phần còn thiếu, nhưng c
 
 Nếu có `Bài/ngày` thì mỗi ngày chỉ đăng tới hạn mức đó, phần còn lại `chờ mai`. `timeVisited` chỉ là ngày ghé quán hiển thị trong review, không phải lịch đăng.
 
+Mỗi lượt `cycle` chỉ tạo tối đa **1 job/đơn** (`options.maxJobsPerOrder`, mặc định 1) để các bài tự rải qua các lượt 15 phút thay vì bắn dồn. Muốn đăng hết ngay trong một lượt: `cycle --burst` (hoặc đặt `maxJobsPerOrder: 0`).
+
 Không sửa tay `Kết quả`/`Tài khoản`/`Trạng thái` (trừ `Ghi chú`), không đổi `encid`.
 
 ## Phân nhóm tài khoản

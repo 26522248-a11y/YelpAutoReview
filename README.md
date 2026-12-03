@@ -126,6 +126,7 @@ Tool không hẹn giờ. `cycle` chạy là đăng ngay các bài còn thiếu, 
 - `Bài/ngày` = hạn mức mỗi ngày (trống hoặc 0 = không giới hạn). Chạm hạn mức thì đơn chuyển `chờ mai`, lần chạy sau tự đăng tiếp.
 - **Giờ đăng**: chỉ đăng trong khung cao điểm của Yelp — mặc định `11–14h` và `17–22h` theo giờ địa phương của quán (`options.peakWindows`). Ngoài khung đơn ở trạng thái `chờ giờ vàng`. Muốn đăng ngay bất kể giờ: `node runner\cli.js cycle --anytime`; muốn tắt hẳn: `options.peakOnly: false`.
 - Muốn mỗi ngày 1 bài cho quán: `Tổng số bài = 30`, `Bài/ngày = 1`, bật Task Scheduler chạy `cycle` mỗi ngày.
+- **Rải bài**: mỗi lượt `cycle` chỉ tạo tối đa 1 job/đơn (`options.maxJobsPerOrder`, mặc định 1), các bài còn lại tự rải qua các lượt 15 phút. Muốn đăng dồn một lượt: `cycle --burst`.
 - `timeVisited` (2–9 ngày trước) chỉ là ngày ghé quán hiển thị trong review, không phải lịch đăng.
 
 ## An toàn

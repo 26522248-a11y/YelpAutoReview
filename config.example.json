@@ -27,7 +27,8 @@
     "defaultPerDay": 0,
     "peakOnly": true,
     "peakWindows": [[11, 14], [17, 22]],
-    "pauseKeyword": "tạm dừng"
+    "pauseKeyword": "tạm dừng",
+    "maxJobsPerOrder": 1
   },
   "sheetTabs": {
     "dashboard": "Tổng quan",

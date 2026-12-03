@@ -383,6 +383,33 @@ function cleanTemp() {
   try { for (const d of fs.readdirSync(os.tmpdir())) if (/^(yar\d|cdp-|cy\d)/.test(d)) fs.rmSync(path.join(os.tmpdir(), d), { recursive: true, force: true }); } catch (e) {}
   try { const st = fs.statfsSync('C:'); say('disk', (st.bavail * st.bsize / 1e9).toFixed(2), 'GB'); } catch (e) {}
 }
+// Dọn rác định kỳ: log phình, cache Chrome phình, backup DB 1 bản/ngày (giữ 7).
+function maintain() {
+  const out = [];
+  try {
+    const lf = path.join(C.DIR, 'task.log');
+    if (fs.existsSync(lf) && fs.statSync(lf).size > 5e6) { const b = fs.readFileSync(lf); fs.writeFileSync(lf, b.subarray(b.length - 1e6)); out.push('log'); }
+  } catch (e) {}
+  try {
+    const cd = path.join(C.DIR, 'cache');
+    if (fs.existsSync(cd)) {
+      let sz = 0;
+      const walk = d => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else { try { sz += fs.statSync(p).size; } catch (e2) {} } } };
+      walk(cd);
+      if (sz > 4e8) { fs.rmSync(cd, { recursive: true, force: true }); out.push('cache ' + Math.round(sz / 1e6) + 'MB'); }
+    }
+  } catch (e) {}
+  try {
+    const bk = path.join(C.DIR, 'backups');
+    const dest = path.join(bk, 'state-' + new Date().toISOString().slice(0, 10).replace(/-/g, '') + '.db');
+    if (!fs.existsSync(dest) && C.backup && C.backup(dest)) {
+      const old = fs.readdirSync(bk).filter(f => /^state-\d{8}\.db$/.test(f)).sort();
+      while (old.length > 7) { try { fs.unlinkSync(path.join(bk, old.shift())); } catch (e) {} }
+      out.push('db');
+    }
+  } catch (e) {}
+  if (out.length) say('maint', out.join(' '));
+}
 function importAccounts(f) {
   let n = 0;
   for (const a of C.accounts(f)) { const cur = C.find('accounts', x => x.email === a.email); if (cur) { if (cur.pass !== a.pass) C.upsert('accounts', x => x.email, { ...cur, pass: a.pass, state: 'new' }); continue; } C.upsert('accounts', x => x.email, { email: a.email, pass: a.pass, state: 'new', hits: 0, loginCount: 0, reviewCount: 0 }); n++; }
@@ -569,9 +596,11 @@ async function plan(c) {
     }
     const texts = avail.slice(0, left);
     if (!texts.length) { C.upsert('queue', q => q.id, { ...q, status: 'need_texts', note: genErr || 'thiếu nội dung (LLM tắt)' }); continue; }
-    const n = Math.min(left, pool.length, texts.length);
+    const cap = Number(c.options?.maxJobsPerOrder ?? 1);
+    const room = cap > 0 ? Math.max(0, cap - queued) : Infinity;
+    const n = Math.min(left, pool.length, texts.length, room);
     if (!pool.length) { C.upsert('queue', q => q.id, { ...q, status: 'no_account', note: `cần ${left} account ${wantVip ? 'VIP' : 'thường'} chưa review map này` }); continue; }
-    const short = texts.length < left ? 'thiếu ' + (left - texts.length) + ' nội dung' : '';
+    const short = n < left ? `còn ${left - n} bài cho lượt sau` : '';
     for (let i = 0; i < n; i++) {
       const a = pool[i], tx = texts[i], jobId = C.uid('j');
       runUsed.add(a.email);
@@ -690,9 +719,11 @@ function autoWorkers(c) {
 async function cycle(c, a) {
   lock();
   cleanTemp();
+  maintain();
   const dry = !!a.dry;
   c.noGen = !!a['no-gen'] || c.options?.autoGen === false;
   if (a.anytime) c.anytime = true;
+  if (a.burst) c.options = { ...(c.options || {}), maxJobsPerOrder: 0 };
   try { for (const d of fs.readdirSync(os.tmpdir())) { if (/^(yar\\d|cdp-|cy\\d)/.test(d)) { const p = path.join(os.tmpdir(), d); if (Date.now() - fs.statSync(p).mtimeMs > 1800000) fs.rmSync(p, { recursive: true, force: true }); } } } catch (e) {}
   for (const q of C.read('queue').filter(q => q.status === 'planned')) C.upsert('queue', x => x.id, { ...q, status: 'pending' });
   if (c.spreadsheetId) { try { const n = await sheetPull(c); if (n) say('pull', n); const na = await sheetPullAccounts(c); if (na) say('pull acc', na); await sheetPullReviews(c); } catch (e) { say('sheet pull lỗi:', e.message); } }
