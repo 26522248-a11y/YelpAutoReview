@@ -30,6 +30,14 @@
     "pauseKeyword": "tạm dừng",
     "maxJobsPerOrder": 1
   },
+  "notify": {
+    "enabled": true,
+    "cooldownHours": 6,
+    "minValidAccounts": 10,
+    "ntfy": { "url": "https://ntfy.sh", "topic": "", "token": "" },
+    "telegram": { "token": "", "chatId": "" },
+    "webhook": { "url": "" }
+  },
   "sheetTabs": {
     "dashboard": "Tổng quan",
     "maps": "Đơn",

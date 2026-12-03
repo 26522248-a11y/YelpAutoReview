@@ -49,6 +49,7 @@ node runner/cli.js doctor
 | `queue-add --url <biz> [--text "..."] [--count N]` | thêm đơn; bỏ `--text` để LLM tự sinh |
 | `cycle` | pull đơn pending -> plan -> đăng -> verify -> push sheet |
 | `monitor` | verify lại review cũ, cập nhật filtered/removed |
+| `alerts [--test]` | xem tool đang thiếu gì và nhắc chủ (sheet + `data/NEEDS.txt` + ntfy/Telegram/webhook nếu cấu hình) |
 | `delete --encid <id> --force` | login đúng account và xoá review (không hoàn tác) |
 | `sync` | pull + push + đối chiếu số dòng 3 tab (diff, ok) |
 | `db [--rebuild]` | xem SQLite `data/state.db` / ghi lại JSONL mirror |

@@ -24,7 +24,7 @@ Một câu: tool nhận đơn (map + số bài) từ Google Sheet, tự chọn a
 
 | Tab | Vai trò |
 |---|---|
-| `Tổng quan` | `Mục / Số lượng / Ý nghĩa`. Dòng đầu `Tổng dòng tab Tài khoản` để đối chiếu khớp. |
+| `Tổng quan` | `Mục / Số lượng / Ý nghĩa`. **Đầu tab là khối `⚠️ CẦN BẠN`** — tool tự liệt kê thứ đang thiếu và việc bạn cần gửi. Dòng `Tổng dòng tab Tài khoản` để đối chiếu khớp. |
 | `Đơn` | **INPUT**: `Link map`, `Tên quán`, `Tổng số bài`, `Đã đăng`, `Bài/ngày`, `Hôm nay`, `Ưu tiên`, `Rating`, `Nội dung`, `Trạng thái`, `Ghi chú`. Dropdown: `Bài/ngày` 0–10, `Ưu tiên` VIP/Thường, `Rating` 1–5, `Trạng thái` (tự động/chờ/đang đăng/chờ mai/chờ giờ vàng/xong/tạm dừng). |
 | `Kết quả` | Mỗi review đã đăng: quán, account, rating, `đang sống`/`bị lọc`/`bị xoá`/`đã xoá`, link `hrid`, ngày đăng, IP dùng để đăng. |
 | `Tài khoản` | **Chỉ account login được** (sẵn sàng / đã đăng N bài / cần xác nhận email). Cũng là **nguồn creds Yelp**. |
@@ -138,6 +138,10 @@ node runner\cli.js db --rebuild    # ghi lại toàn bộ JSONL từ DB
 | `options.defaultRating` | 5 | sao khi ô Rating trống |
 | `options.defaultPerDay` | 0 | hạn mức ngày khi ô Bài/ngày trống |
 | `options.maxJobsPerOrder` | 1 | số job tối đa/đơn/lượt `cycle` (0 = không giới hạn, như `--burst`) |
+| `notify.enabled` | true | bật nhắc việc thiếu (sheet + file + kênh ngoài) |
+| `notify.cooldownHours` | 6 | giãn cách nhắc lại cùng một việc |
+| `notify.minValidAccounts` | 10 | dưới ngưỡng này thì xin thêm account |
+| `notify.ntfy` / `telegram` / `webhook` | trống | kênh đẩy ngoài; trống = chỉ ghi `Tổng quan` + `data/NEEDS.txt` |
 | `options.peakOnly` / `peakWindows` | true / [[11,14],[17,22]] | khung giờ vàng |
 | `options.pauseKeyword` | `tạm dừng` | chữ để bỏ qua đơn |
 | `sheetTabs` | 4 tab | đổi tên tab nếu cần |
@@ -175,6 +179,8 @@ node runner\cli.js queue-add --url "https://www.yelp.com/biz/<alias>" --count 1
 node runner\cli.js cycle --dry            # xem kế hoạch, không đăng
 node runner\cli.js cycle                  # đăng thật
 node runner\cli.js monitor --since-hours 24
+node runner\cli.js alerts                 # xem tool đang cần gì + đẩy kênh ngoài
+node runner\cli.js alerts --test          # gửi thử ngay, bỏ qua cooldown
 node runner\cli.js report                 # acceptance + sheet_sync
 node runner\cli.js delete --encid <id> --force   # chỉ khi chủ yêu cầu
 ```

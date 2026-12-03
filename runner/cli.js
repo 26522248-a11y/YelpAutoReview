@@ -7,6 +7,7 @@ const C = require('../lib/core');
 const B = require('../lib/browser');
 const G = require('../lib/gen');
 const GEO = require('../lib/geo');
+const N = require('../lib/notify');
 
 const ROOT = path.join(__dirname, '..');
 const CACHE = path.join(ROOT, 'targets.json');
@@ -231,7 +232,13 @@ async function sheetPush(c) {
   await linkify(c, rows);
   const alive = revs.filter(r => !r.hidden && r.state === 'recommended').length;
   const ready = acc.filter(a => a.state === 'valid' && !(a.reviewCount || 0));
+  const needs = N.collect(c);
+  const needRows = needs.length
+    ? needs.map(x => ['⚠️ CẦN BẠN', x.level === 'high' ? 'gấp' : 'thông tin', x.text + ' → ' + x.ask])
+    : [['✅ KHÔNG CẦN GÌ', '', 'Đủ account/proxy/đĩa để chạy.']];
   const dash = [
+    ...needRows,
+    ['', '', ''],
     ['Tổng dòng tab Tài khoản', hits.length, 'Bằng đúng số dòng trong tab Tài khoản (chỉ account login được).'],
     ['   sẵn sàng', ready.length, 'Đăng nhập được, chưa đăng bài nào — dùng được ngay.'],
     ['      trong đó VIP', ready.filter(a => a.class === 'vip').length, 'Đơn Ưu tiên = VIP sẽ lấy nhóm này trước.'],
@@ -768,6 +775,10 @@ async function cycle(c, a) {
     }
   }
   await sheetPush(c).catch(e => say('sheet push lỗi:', e.message));
+  try {
+    const nr = await N.run(c);
+    if (nr.fresh && nr.fresh.length) say('cần bạn', nr.fresh.length, nr.sent.length ? 'đã gửi ' + nr.sent.join(',') : 'xem tab Tổng quan');
+  } catch (e) { say('notify lỗi:', e.message.slice(0, 100)); }
   const js = C.read('jobs');
   say(JSON.stringify({ jobs: jobs.length, done: js.filter(j => j.status === 'done').length, failed: js.filter(j => j.status === 'failed').length }));
 }
@@ -884,8 +895,16 @@ async function dbCmd(c, a) {
       case 'cycle': return await cycle(c, a);
       case 'monitor': return await monitor(c, a);
       case 'delete': return await del(c, a);
+      case 'alerts': {
+        const needs = N.collect(c);
+        N.write(needs);
+        if (!needs.length) return say('không cần gì');
+        for (const x of needs) say(x.level === 'high' ? '!!' : '--', x.text, '|', x.ask);
+        const r = await N.run(c, { force: !!a.test });
+        return say('gửi', r.sent.join(',') || 'chưa có kênh ngoài (đã ghi sheet + data/NEEDS.txt)', 'mới', (r.fresh || []).length);
+      }
       case 'report': return await report();
-      default: say('doctor | sheet-init | sheet-pull | sheet-push | sync | db [--rebuild] | account-import | account-valid --email | check [--recheck] | queue-add | cycle [--dry|--mock|--no-gen|--anytime] | monitor | delete --force | export/import | report');
+      default: say('doctor | sheet-init | sheet-pull | sheet-push | sync | db [--rebuild] | account-import | account-valid --email | check [--recheck] | queue-add | cycle [--dry|--mock|--no-gen|--anytime|--burst] | alerts [--test] | monitor | delete --force | export/import | report');
     }
   } catch (e) { console.error('FATAL', e.stack || e.message); process.exit(1); }
 })();

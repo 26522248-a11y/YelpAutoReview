@@ -33,6 +33,7 @@ node runner/cli.js doctor
 ```powershell
 node runner/cli.js queue-add --url "https://www.yelp.com/biz/<alias>" --count 1
 node runner/cli.js cycle
+node runner/cli.js alerts   # tool đang thiếu gì (account/proxy/mail/đĩa) + đẩy kênh ngoài
 ```
 
 Bỏ `--text` để DeepSeek V4.1 Flash tự sinh. Tuyệt đối không dùng văn mẫu, không copy review cũ.
