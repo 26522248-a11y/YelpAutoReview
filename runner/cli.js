@@ -609,6 +609,13 @@ function apply(r) {
     C.upsert('accounts', x => x.email, patch);
   }
   if (r.encid) C.upsert('reviews', x => x.encid, { encid: r.encid, alias: r.alias, email: r.email, rating: r.rating, text: r.text, state: 'pending', ip: r.ip || null, postedAt: new Date().toISOString() });
+  // Review có sẵn trên Yelp (recommended) thì tính luôn vào đơn, không đăng thêm.
+  if (r.counted && r.encid) {
+    const cur = C.find('reviews', x => x.encid === r.encid);
+    if (!cur || cur.state !== 'recommended') C.upsert('reviews', x => x.encid, { encid: r.encid, alias: r.alias, email: r.email, rating: r.rating || 5, text: cur?.text || '', state: 'recommended', ip: r.ip || null, postedAt: cur?.postedAt || new Date().toISOString(), note: 'review có sẵn' });
+    const q0 = C.find('queue', x => x.alias === r.alias);
+    if (q0) { const done = (q0.done || 0) + 1; C.upsert('queue', x => x.id, { ...q0, done, status: done >= needOf(q0) ? 'done' : 'running', updatedAt: new Date().toISOString() }); }
+  }
   const q = C.find('queue', x => x.alias === r.alias);
   if (q && r.ev === 'created') {
     const done = (q.done || 0) + 1;

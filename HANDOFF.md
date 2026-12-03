@@ -79,6 +79,17 @@ lock → dọn %TEMP%\yar*/cdp-* → sheet-pull (Đơn + Tài khoản + Kết qu
 
 Chọn account: account **sẵn sàng trước** (dùng ít lần trước, profile nhiều review trước) → account **chưa check** (login + chấm hạng luôn trong session). **Đơn để trống `Ưu tiên` chỉ dùng account thường; chỉ đơn ghi `VIP` mới lấy VIP.** Hết account đúng nhóm → `no_account`, không lấy đại nhóm khác.
 
+Trước khi đăng, tool kiểm tra account đã review đúng map đó chưa (nguồn: dữ liệu máy, rồi trang profile của account sau khi login):
+
+| Tình huống | Xử lý |
+|---|---|
+| Chưa có review | đăng bình thường |
+| Có review, `recommended` | giữ nguyên, job `already`; nếu review do tool khác/ngoài tạo thì tính vào đơn (`counted`) |
+| Có review, NR (`filtered`/`removed`) | sửa text (giữ 5 sao) qua trang edit → verify; lên `recommended` thì job `already` |
+| Sửa xong vẫn NR | xoá review cũ (ghi `deleted`) rồi `CreateReview` mới |
+
+Event để tra: `review_existing`, `review_delete_nr`, `post already` (kèm `note`).
+
 Verdict mỗi job: `done` (có encid) | `already` | `needs_email` | `failed` (+code) | `cancelled`. Không được để `queued` treo.
 
 ---

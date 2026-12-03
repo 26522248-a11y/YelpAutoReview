@@ -46,6 +46,16 @@ login -> `CreateReview` -> verify bucket -> push sheet.
 
 Theo dõi log: `data/events.jsonl` hoặc `node runner\cli.js report`.
 
+## Trước khi đăng (review cũ)
+
+Sau khi login, tool kiểm tra account đã có review cho đúng map chưa:
+
+- Chưa có → đăng bình thường.
+- Có và `recommended` → giữ nguyên, job `already` (không đăng thêm).
+- Có nhưng NR → sửa text (giữ 5 sao) qua trang edit, verify lại; vẫn NR thì xoá rồi đăng lại.
+
+Nguồn kiểm tra: dữ liệu máy (`reviews`) và trang profile của account sau khi login. Log: `review_existing`, `review_delete_nr`.
+
 ## Kết quả
 
 - `done` + `encid` + `state=recommended`: đăng thành công, review sống.
