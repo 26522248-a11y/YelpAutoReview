@@ -1,5 +1,7 @@
 # Measurements
 
+> Số đo lịch sử 19–23/11/2026 trên pipeline checker. Trạng thái hiện tại: `HANDOFF.md`.
+
 All rows observed on production `www.yelp.com`, 2026-11-19/23. Every rate here comes from a recorded run; design
 targets are marked as such. Runs before 2026-11-23 use the canonical `/login/newajax`; encoded-path runs are marked.
 

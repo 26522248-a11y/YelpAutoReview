@@ -1,4 +1,6 @@
-# Pipeline — thiết kế hiện tại (01/12/2026)
+# Pipeline — thiết kế hiện tại (cập nhật 03/12/2026)
+
+> Tài liệu thiết kế. Trạng thái vận hành + việc còn treo: `HANDOFF.md`. Luật vận hành: `SKILL.md`.
 
 Một câu: **mỗi account chỉ login 1 lần, trong đúng 1 IP, rồi đi thẳng login → profile → phân loại → review → verify**, và mọi job kết thúc bằng verdict.
 
@@ -6,22 +8,27 @@ Một câu: **mỗi account chỉ login 1 lần, trong đúng 1 IP, rồi đi th
 
 ```
 cycle
- ├─ sheet-pull                (đơn mới từ tab Đơn)
- ├─ plan                      queue pending/running → job {account, text, biz}
- │    pool = account valid  →  hết thì lấy 'new' (login luôn trong chunk)
- ├─ prefetchTexts             LLM sinh text còn thiếu (không mẫu, không lặp)
- └─ runJobs  (per chunk = 1 IP)
-      ├─ pool-gate proxy        200 + >100k ? dùng : 407/403/429 → dead cả run
-      ├─ relaunch Chrome        đổi IP = browser mới (không xoay upstream)
-      ├─ prepare /login/        >200k + #ajax-login + hcaptcha
-      ├─ arm + mint             widget của trang; rỗng → re-arm; rỗng 2 lần → bỏ IP
-      ├─ login                  sai pass → dead | link → needs_email | ok →
-      ├─ profile                chấm ngay: reviews/photos/friends/avatar/elite → class VIP|Thường
-      ├─ mint + CreateReview    cùng IP, cùng session
-      └─ verdict                done(encid) | already | needs_email | failed
+ ├─ lock + cleanTemp + maintain   backup AES, heartbeat, log/cache, runs
+ ├─ ingest inbox/*.txt            chủ thả account mới
+ ├─ sheet-pull                    Đơn + Tài khoản + Kết quả
+ ├─ tab Lệnh                     chạy ngay / tạm dừng tất cả / retry job lỗi
+ ├─ plan                          hạn mức ngày + giờ vàng + cooldown 24h
+ │    pool = valid → hết thì 'new' (login luôn trong chunk)
+ ├─ prefetchTexts                 LLM sinh text còn thiếu (không mẫu, không lặp)
+ └─ runJobs  (per chunk = 1 IP, perIp tự 2–3)
+      ├─ pool-gate proxy         200 + >100k; health-score/quarantine 403/407
+      ├─ relaunch Chrome         đổi IP = browser mới
+      ├─ warm-up acc mới         home + trang quán 15–25 s
+      ├─ prepare /login/         >200k + #ajax-login + hcaptcha
+      ├─ arm + mint              reset trước mỗi execute; rỗng 2 lần → bỏ IP
+      ├─ login                   sai pass → dead | link lần 1 → re-queue | ok →
+      ├─ profile                 reviews/photos/friends/avatar/elite → VIP|Thường
+      ├─ review cũ               recommended → already; NR → sửa/xoá rồi đăng
+      ├─ mint + CreateReview     cùng IP, cùng session
+      └─ verdict                 done(encid) | already | needs_email | failed
  ├─ retry queued 2 vòng (IP mới) → còn lại failed RETRY_EXHAUSTED
- ├─ verifyList                đọc lại review → recommended/filtered/removed
- └─ sheet-push                Tài khoản / Đơn / Kết quả / Tổng quan
+ ├─ verifyList                   recommended/filtered/removed
+ └─ sheet-push + notify          Tài khoản / Đơn / Kết quả / Tổng quan / CẦN BẠN
 ```
 
 ## Vì sao gọn hơn trước
@@ -57,6 +64,8 @@ cycle
 ```powershell
 node runner\cli.js cycle --dry     # xem plan
 node runner\cli.js cycle           # chạy, mỗi job in 1 dòng verdict
+node runner\cli.js alerts          # tool đang thiếu gì
+node runner\cli.js dashboard       # xem nhanh local
 node runner\cli.js report          # kiểm acceptance
 node runner\cli.js sheet-push      # đẩy sheet
 ```

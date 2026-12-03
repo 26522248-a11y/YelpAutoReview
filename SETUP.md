@@ -2,10 +2,10 @@
 
 ## 0. Cần có
 
-- Windows 10/11, Node >= 22, Chrome mặc định.
-- Trống >= 2 GB, RAM: 1 worker / 1,5 GB (4 GB -> `--workers 1`).
-- Proxy Oxylabs `user:pass`, account Yelp `email:pass`.
-- File `credentials.json` của service account đã share quyền writer vào file Sheet đích.
+- Windows 10/11, Node >= 22 (máy hiện tại Node 24), Chrome mặc định.
+- Trống >= 2 GB (máy hiện tại ~2,1 GB — sát ngưỡng), RAM: 1 worker / ~1,5 GB; 4 GB → 2 worker.
+- Proxy Oxylabs `user:pass` (hoặc `host:port:user:pass`, `http://…`, `socks5://…`), account Yelp `email:pass`.
+- File `credentials.json` của service account đã share quyền Writer vào file Sheet đích (không share public).
 
 ## 1. Clone
 
@@ -23,21 +23,23 @@ Sửa `config.json`:
 - `credentialsPath`: đường dẫn `credentials.json`.
 - `llm.apiKey`: OpenCode Go key (`oc_sk_...`). API tự gửi header `x-opencode-session`. `llm.baseUrl` giữ `https://opencode.ai/inference/go/openai/v1/chat/completions`, `llm.model` = `deepseek-v4.1-flash`.
 - `durability`: `timeVisited` (true), `dwellMin`/`dwellMax` giây.
-- `options`: `autoGen` (false = không sinh text), `minTextChars` (độ dài tối thiểu 1 bài, 20), `defaultRating` (sao khi ô Rating trống), `defaultPerDay` (hạn mức ngày khi ô Bài/ngày trống), `peakOnly` + `peakWindows` (mặc định `[[11,14],[17,22]]` giờ địa phương của quán — ngoài khung thì không đăng), `pauseKeyword` (`tạm dừng`).
-- `perIp` (số bài/1 IP, mặc định 2), `workers` (số Chrome song song; 4 GB RAM = 2).
-- `rating`: sao mặc định khi thêm đơn bằng `queue-add`.
-- `shareEmail`: email chủ (tuỳ chọn).
-- Tab: giữ mặc định (`Tổng quan`, `Đơn`, `Kết quả`, `Tài khoản`); đổi tên tab ở `sheetTabs` nếu muốn.
+- `options`: `autoGen` (false = không sinh text), `minTextChars` (20), `defaultRating` (5), `defaultPerDay` (0), `peakOnly` + `peakWindows` (`[[11,14],[17,22]]` giờ địa phương của quán), `pauseKeyword` (`tạm dừng`), `maxJobsPerOrder` (1), `accountCooldownHours` (24).
+- `notify`: `enabled`, `cooldownHours` (6), `minValidAccounts` (10), `ntfy`/`telegram`/`webhook` (trống = chỉ ghi sheet + `data/NEEDS.txt`).
+- `perIp` (2), `workers` (2 trên 4 GB), `rating` (5), `shareEmail` (tuỳ chọn).
+- Tab: mặc định 5 tab (`Tổng quan`, `Đơn`, `Kết quả`, `Tài khoản`, `Lệnh`); đổi tên ở `sheetTabs` nếu muốn.
 
 ## 2. File bí mật
 
-`proxies.txt`:
+`proxies.txt` — 1 proxy/dòng, nhận cả 4 dạng:
 
 ```
 customer-resi_xxx-cc-us:pass
+1.2.3.4:8080:user:pass
+http://user:pass@1.2.3.4:3128
+socks5://user:pass@9.9.9.9:1080
 ```
 
-`inbox.txt` (account cần check):
+`inbox/*.txt` hoặc `inbox.txt` (account cần check):
 
 ```
 email:pass
@@ -51,7 +53,7 @@ Không commit 2 file này.
 node runner/cli.js sheet-init
 ```
 
-Tạo 4 tab (`Tổng quan`, `Đơn`, `Kết quả`, `Tài khoản`) + header. File phải để quyền Writer cho service account hoặc "ai có link".
+Tạo 5 tab (`Tổng quan`, `Đơn`, `Kết quả`, `Tài khoản`, `Lệnh`) + header. File **chỉ share Writer cho `client_email` trong credentials**; không bật "ai có link" vì tab `Tài khoản` chứa creds (dù đã che `••••••`).
 
 ## 4. Nạp và check account
 
@@ -60,8 +62,8 @@ node runner/cli.js account-import --file inbox.txt
 node runner/cli.js check --take 250 --workers 2
 ```
 
-Kết quả vào `data/accounts.jsonl` và tab `Tài khoản`.
-Chỉ account `valid` mới được dùng để đăng.
+Kết quả vào `data/state.db` (và tab `Tài khoản`).
+Chỉ account `valid` mới được dùng để đăng. Account gửi dần: thả file vào `inbox/` — `cycle` tự import.
 
 Kiểm tra: `node runner/cli.js report` phải thấy `accounts.valid > 0`.
 
@@ -72,7 +74,7 @@ node runner/cli.js queue-add --url "https://www.yelp.com/biz/<alias>" --text "n�
 node runner/cli.js cycle --dry
 ```
 
-`--dry` chỉ plan, không đăng. Khi plan đúng (1 job, status `planned`):
+`--dry` chỉ plan, không đăng (job ở `queued`, xoá sau khi xem nếu không muốn chạy lượt sau). Khi plan đúng:
 
 ```powershell
 node runner/cli.js cycle
@@ -80,7 +82,7 @@ node runner/cli.js cycle
 
 ## 6. Kiểm tra kết quả
 
-- `data/jobs.jsonl`, `data/reviews.jsonl`
+- `data/state.db` (bảng jobs/reviews/queue) hoặc JSONL mirror
 - Tab `Kết quả`: dòng mới có `Trạng thái = đang sống`
 - Tab `Tổng quan`: `Bài đang sống` tăng
 
@@ -99,19 +101,44 @@ Xong khi `job.status = done`, review có `encid` và `state = recommended`.
 
 ## 8. Chạy định kỳ
 
-Đã tạo sẵn task Windows (mỗi 15 phút, tool tự bỏ qua ngoài giờ cao điểm / khi không có đơn):
+Đã tạo sẵn 2 task Windows:
 
 ```
-YelpAutoReviewCycle -> C:\Users\Administrator\YelpAutoReview\run-cycle.cmd
+YelpAutoReviewCycle     -> run-cycle.cmd, at logon + mỗi 15 phút
+YelpAutoReviewWatchdog  -> watchdog.ps1, mỗi 10 phút (restart nếu heartbeat > 35 phút)
+```
+
+```powershell
 schtasks /query /tn "YelpAutoReviewCycle" /v /fo LIST
 schtasks /change /tn "YelpAutoReviewCycle" /disable    # tạm dừng
 ```
 
-Log: `data\task.log`. Task chạy ở chế độ Interactive (cần user đăng nhập). Muốn tự đăng ngoài khung giờ: thêm `--anytime` trong `run-cycle.cmd`.
+Log: `data\task.log`, heartbeat `data\heartbeat`. Task chạy Interactive (cần user đăng nhập). Muốn tự đăng ngoài khung giờ: thêm `--anytime` trong `run-cycle.cmd`.
 
 ## 9. Không làm
 
 - Không bật headless.
-- Không commit `config.json`, `proxies.txt`, `inbox.txt`, `data/`.
+- Không commit `config.json`, `proxies.txt`, `inbox.txt`, `data/`, `graphify-out/`.
+- Không share Sheet public hoặc quyền `anyone`.
 - Không dùng account đã review cùng business.
 - Không tăng worker quá RAM/1,5 GB.
+
+## 10. Graphify (map codebase)
+
+Máy hiện tại đã cài sẵn all-users tại `C:\graphify` (Python 3.11 embeddable + graphify v1, đã thêm vào PATH máy). Máy mới:
+
+```powershell
+# tải python embeddable 3.11.9 + get-pip, giải nén vào C:\graphify\python
+# sửa python311._pth: thêm "Lib\site-packages" và "import site"
+C:\graphify\python\python.exe get-pip.py
+C:\graphify\python\python.exe -m pip install --no-deps graphifyy networkx tree-sitter tree-sitter-javascript
+# thêm C:\graphify\python và C:\graphify\python\Scripts vào PATH máy
+```
+
+Chạy map:
+
+```powershell
+npm run map
+```
+
+Output: `graphify-out/CODEMAP.md`, `GRAPH_REPORT.md`, `graph.html`, `graph.json`, `obsidian/`. Script chỉ map code (AST, không LLM); cluster dùng NetworkX vì không cài graspologic (tiết kiệm ổ).

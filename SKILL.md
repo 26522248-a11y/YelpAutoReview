@@ -20,13 +20,19 @@ Agent nhận đơn từ chủ qua chat hoặc Sheet, chạy pipeline, báo kết
 ## Trước khi chạy
 
 ```powershell
-node runner/cli.js doctor
+node runner/cli.js doctor     # state_db, sheet, heartbeat, backups, proxy_formats
+node runner/cli.js sync       # phải ok:true, diff 0/0/0
+npm test                      # 5/5
 ```
 
 - Account dùng được phải >= số bài cần đăng: đơn trống `Ưu tiên` chỉ dùng account **thường**, đơn `VIP` chỉ dùng **VIP**. Thiếu thì `check` thêm.
+- Account nghỉ 24h sau mỗi review (`options.accountCooldownHours`); account bị lọc/xoá 2 lần/30 ngày bị loại.
 - Ngoài `options.peakWindows` tool không đăng (`chờ giờ vàng`); muốn đăng ngay dùng `cycle --anytime`.
-- `proxies.txt` phải có proxy sống.
+- `proxies.txt` phải có proxy sống; proxy bị 403/407/3 lần fail bị quarantine 1h (`proxyHealth`).
 - Sheet phải có `spreadsheetId` trong `config.json`.
+- Muốn xem tool đang thiếu gì: `node runner\cli.js alerts`.
+- Dashboard: `node runner\cli.js dashboard --port 8787` → mở URL kèm token in ra.
+- Map code: `npm run map` → `graphify-out/CODEMAP.md` + `graph.html`.
 
 ## Đơn
 
@@ -36,7 +42,7 @@ node runner/cli.js cycle
 node runner/cli.js alerts   # tool đang thiếu gì (account/proxy/mail/đĩa) + đẩy kênh ngoài
 ```
 
-Account gửi dần: thả file `email:pass` vào `inbox/*.txt`, `cycle` tự import rồi chuyển vào `inbox/done/`. `proxies.txt` nhận `user:pass`, `host:port:user:pass`, `http://…`, `socks5://…`. Account nghỉ 24h sau mỗi review (`options.accountCooldownHours`); account bị lọc/xoá 2 lần/30 ngày bị loại khỏi pool.
+Account gửi dần: thả file `email:pass` vào `inbox/*.txt`, `cycle` tự import rồi chuyển vào `inbox/done/`. `proxies.txt` nhận `user:pass`, `host:port:user:pass`, `http://…`, `socks5://…`. Account nghỉ 24h sau mỗi review (`options.accountCooldownHours`); account bị lọc/xoá 2 lần/30 ngày bị loại khỏi pool. Account chưa từng login được warm-up 15–25 s trước khi vào form.
 
 Bỏ `--text` để DeepSeek V4.1 Flash tự sinh. Tuyệt đối không dùng văn mẫu, không copy review cũ.
 Nếu chủ đưa text thì vẫn dùng text đó (`--text`), nhưng phải cụ thể: dịch vụ, thời điểm, nhân viên, một điểm trừ nhỏ, 5–7 câu.
@@ -44,10 +50,9 @@ Mỗi bài một account khác nhau. `--no-gen` chỉ dùng khi mọi map đã c
 
 ## Chu kỳ
 
-`cycle` tự: pull sheet (Đơn + Tài khoản + Kết quả) -> kiểm `Bài/ngày` + khung giờ cao điểm -> resolve encid -> chọn account chưa review biz (sẵn sàng trước, chưa check sau) -> gate IP ->
-login -> `CreateReview` -> verify bucket -> push sheet.
+`cycle` tự: maintain (backup/heartbeat/log/cache) -> ingest `inbox/*.txt` -> pull sheet (Đơn + Tài khoản + Kết quả) -> chạy tab `Lệnh` -> kiểm `Bài/ngày` + khung giờ cao điểm -> resolve encid -> chọn account chưa review biz (sẵn sàng trước, chưa check sau, cooldown 24h) -> gate proxy -> mở Chrome -> warm-up acc mới -> login -> `CreateReview` -> verify bucket -> push sheet + notify.
 
-Theo dõi log: `data/events.jsonl` hoặc `node runner\cli.js report`.
+Theo dõi log: `node runner\cli.js report` hoặc `data/task.log`; event nằm trong `data/state.db` (store `events`).
 
 ## Trước khi đăng (review cũ)
 
@@ -63,7 +68,7 @@ Nguồn kiểm tra: dữ liệu máy (`reviews`) và trang profile của account
 
 - `done` + `encid` + `state=recommended`: đăng thành công, review sống.
 - `already`: account đã review biz, không phải lỗi.
-- `needs_email`: account bị Yelp đòi xác nhận email.
+- `needs_email`: account bị Yelp đòi xác nhận email **sau khi link lặp lại trên exit thứ 2**. Link lần đầu chỉ là IP bẩn, không kết luận account.
 - `failed` + `code`: xem bảng lỗi trong `SETUP.md`.
 
 Sau khi chạy, báo: số đơn, số `done`, số `recommended`, encid, account, IP. Không báo xong nếu còn job chưa có verdict.
@@ -112,6 +117,9 @@ Tuỳ biến (`config.json`):
 | `options.minTextChars` | 20 | Bài ngắn hơn sẽ bị bỏ qua/viết lại. |
 | `options.defaultRating` | 5 | Sao khi ô Rating trống. |
 | `options.defaultPerDay` | 0 | Hạn mức mặc định mỗi ngày khi cột `Bài/ngày` trống (0 = không giới hạn). |
+| `options.maxJobsPerOrder` | 1 | Số job tối đa/đơn/lượt `cycle`; `--burst` để đăng dồn. |
+| `options.accountCooldownHours` | 24 | Account không đăng lại trong N giờ. |
+| `notify.enabled` / `cooldownHours` | true / 6 | Nhắc việc thiếu qua sheet + `data/NEEDS.txt` + ntfy/Telegram/webhook. |
 | `options.peakOnly` | true | Chỉ đăng trong khung giờ cao điểm của Yelp. |
 | `options.peakWindows` | `[[11,14],[17,22]]` | Khung giờ cao điểm, tính theo **giờ địa phương của quán** (lunch 11–14, tối 17–22). |
 | `options.pauseKeyword` | `tạm dừng` | Chữ ở cột Trạng thái để bỏ qua đơn. |
@@ -125,10 +133,26 @@ Mỗi ô header có ghi chú (di chuột vào ô là thấy giải thích).
 
 ## Lưu trữ
 
-Trạng thái nằm trong **SQLite** `data/state.db` (bảng `records`: accounts/queue/jobs/reviews/events; bảng `meta`). JSONL chỉ là mirror, tự ghi lại khi thoát lệnh — không sửa tay.
+Trạng thái nằm trong **SQLite** `data/state.db` (bảng `records`: accounts/queue/jobs/reviews/events/proxyHealth; bảng `meta`). JSONL chỉ là mirror, tự ghi lại khi thoát lệnh — không sửa tay.
 
 - `node runner\cli.js sync` — sheet → máy → sheet, in `diff` 3 tab, `ok: true` khi khớp.
 - `node runner\cli.js db` — số bản ghi + integrity. `db --rebuild` ghi lại JSONL từ DB.
+- Backup mã hoá AES ở `data/backups/*.enc`; `restore --file ...` để phục hồi. Khoá `data/.backup-key` phải copy riêng.
+- `secure-on` / `secure-off` che `config.json` + `proxies.txt` bằng DPAPI (opt-in).
+
+## Cấu trúc code
+
+| File | Việc |
+|---|---|
+| `runner/cli.js` | router + cycle + runJobs + report/doctor |
+| `lib/model.js` | helper thuần: hạn mức, giờ vàng, trạng thái, worker |
+| `lib/sheet.js` | push/pull Sheet, linkify, dashboard |
+| `lib/core.js` | store, proxy/tunnel, Yelp HTTP, Sheets API |
+| `lib/browser.js` | Chrome + login + review |
+| `lib/db.js` / `lib/vault.js` / `lib/secure.js` | SQLite / backup AES / DPAPI |
+| `runner/batch-fast.js` | checker login nhanh |
+| `runner/dashboard.js` | dashboard local |
+| `scripts/graphify-map.py` | map AST → `graphify-out/` |
 
 ## Sheet là chuẩn
 
@@ -166,13 +190,13 @@ Map có `Ưu tiên = VIP` chỉ nhận VIP; `Thường` chỉ nhận Thường; 
 2. 1 account = 1 review/business.
 3. 403/429: bỏ IP, không retry ngay trên IP đó.
 4. Mint rỗng 2 lần: bỏ IP.
-5. `link`: retry 1 lần trên IP khác rồi `needs_email`. Gặp magic link khi login: đổi IP login lại, không giữ nguyên IP.
-6. Health-gate proxy trước mỗi chunk; 407 (quota Oxylabs) hoặc 403/429 → bỏ account proxy đó cho cả lần chạy.
+5. `link` lần 1 = IP bẩn, re-queue trên exit khác; chỉ `needs_email` khi lặp lại lần 2. Account `valid` không bị hạ.
+6. Health-gate proxy trước mỗi chunk; 407 (quota Oxylabs) hoặc 403/429 → quarantine proxy đó 1h.
 7. Đổi IP = relaunch Chrome, không xoay upstream trong browser đang sống.
 8. Token rỗng: re-arm widget rồi mint lại; 2 lần liên tiếp → bỏ chunk, đổi IP, không POST token rỗng.
-6. Không chạy 2 `cycle` cùng lúc (có lock file).
-7. Không headless.
-8. Không commit `config.json`, `proxies.txt`, `inbox.txt`, `data/`.
+9. Không chạy 2 `cycle` cùng lúc (có lock file).
+10. Không headless.
+11. Không commit `config.json`, `proxies.txt`, `inbox.txt`, `data/`, `graphify-out/`.
 
 ## Acceptance
 

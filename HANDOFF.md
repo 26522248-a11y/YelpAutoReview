@@ -1,20 +1,23 @@
 # HANDOFF — đọc file này trước khi làm bất cứ gì
 
-Cập nhật: 02/12/2026. Repo `C:\Users\Administrator\YelpAutoReview` (remote `26522248-a11y/YelpAutoReview`).
+Cập nhật: 03/12/2026 (sau refactor + graphify). Repo `C:\Users\Administrator\YelpAutoReview` (remote `26522248-a11y/YelpAutoReview`).
 Sheet: https://docs.google.com/spreadsheets/d/1144j35xg59JXmQYG691iNPnjnxykJDmvQ7FR6LKJbpQ/edit
 LLM: OpenCode Go, model `deepseek-v4.1-flash`.
+Máy: Windows, Node 24, 4 GB RAM, ổ C còn ~2,1 GB. Graphify (Python) ở `C:\graphify` — xem mục 3.5.
 
 ## 0. Bắt đầu trong 5 phút
 
 ```powershell
 cd C:\Users\Administrator\YelpAutoReview
-node runner\cli.js doctor     # phải OK hết: state_db, accounts_valid, sheet, llm
+git pull
+node runner\cli.js doctor     # phải OK hết: state_db, accounts_valid, sheet, heartbeat, backups
 node runner\cli.js sync       # sheet <-> máy, phải ra "ok": true, diff 0/0/0
 node runner\cli.js report     # phải ra hung: 0, ok: true
+npm test                      # 5/5 pass (pairs, session, vault, socks5, DPAPI)
 ```
 
-Sau đó đọc mục 1–4 là đủ để vận hành; mục 9 là danh sách bẫy đã trả giá.
-Không tự chạy `cycle` khi chưa được chủ duyệt map + account.
+Sau đó đọc mục 1–4 là đủ để vận hành; mục 9 là danh sách bẫy đã trả giá; mục 10 là việc còn treo.
+**Không tự chạy `cycle` khi chưa được chủ duyệt map + account.** Ngoài giờ vàng tool không đăng, chỉ sync sheet.
 
 Một câu: tool nhận đơn (map + số bài) từ Google Sheet, tự chọn account Yelp, tự viết review, đăng, verify, rồi ghi kết quả ngược lại Sheet.
 
@@ -49,33 +52,37 @@ Một câu: tool nhận đơn (map + số bài) từ Google Sheet, tự chọn a
 
 ---
 
-## 2. Trạng thái hiện tại (03/12/2026)
+## 2. Trạng thái hiện tại (03/12/2026, 09:xx)
 
 | Hạng mục | Giá trị |
 |---|---|
-| Đơn đang chạy | Marlen's Nail Bar `8/10` · Paradise Nails & Spa `9/10`; cả hai `Bài/ngày 3`, trạng thái `chờ mai` |
+| Đơn đang chạy | Marlen's Nail Bar `8/10` · Paradise Nails & Spa `9/10`; `Bài/ngày 3`, đang `chờ giờ vàng` (11:00–14:00 / 17:00–22:00 giờ quán) |
 | Ưu tiên | cả 2 đơn để trống → **chỉ dùng account thường** |
 | Account | 183 tổng: 61 valid (52 sẵn sàng: 50 thường + 2 VIP), 36 cần xác nhận email, 41 sai mật khẩu, 1 đóng, 44 chưa check |
 | Account mới 02/12 | 42 dòng chủ đưa, import thẳng `valid` + `hitAt` (chưa login thử); lần dùng đầu tự kiểm, sai pass sẽ thành `dead` |
-| Review | 15 dòng: 14 đang sống, 1 đã xoá; 0 dòng có IP (đăng trước khi sửa lỗi IP) |
-| Proxy | 6 proxy residential Oxylabs trong `proxies.txt`; mobile cũ chết vì 407 hết quota. Yêu cầu thêm `global.socksnode.com` đã huỷ, chưa cấu hình |
-| Job | 23 job: 13 done, 10 needs_email; không job treo (`hung 0`) |
-| Đĩa | ~2,5 GB trống (ngưỡng abort 2 GB) |
-| Task Scheduler | `YelpAutoReviewCycle` có 2 trigger: **at logon** + **mỗi 15 phút** → `run-cycle.cmd` → `cycle`, log `data/task.log`, chế độ Interactive (cần user đăng nhập). `YelpAutoReviewWatchdog` mỗi 10 phút restart nếu heartbeat cũ > 35 phút và không có lock |
-| Hôm nay đã đăng | 6 bài (3 Marlen 11:00–11:46, 3 Paradise 13:00), tất cả đã verify `recommended` |
+| Review | 15 dòng: 14 đang sống, 1 đã xoá; 15 review cũ không có IP |
+| Proxy | 6 Oxylabs trong `proxies.txt`; **đang bẩn** (`ddok:false` khi smoke), `proxyHealth` 0 dòng. Code đã hỗ trợ Oxylabs / host:port:user:pass / http / socks5 nhưng chưa có proxy mới |
+| Job | 23 job: 13 done, 0 failed, 10 needs_email; không job treo (`hung 0`) |
+| Đĩa | ~2,1–2,3 GB trống (ngưỡng abort 2 GB) |
+| Task Scheduler | `YelpAutoReviewCycle`: at logon + mỗi 15 phút → `run-cycle.cmd` → `cycle`, log `data/task.log`, Interactive (cần user đăng nhập). `YelpAutoReviewWatchdog`: mỗi 10 phút, restart nếu heartbeat cũ > 35 phút và không có lock |
+| Hôm nay (03/12) | Chưa đăng bài nào; 6 bài của 02/12 đã verify `recommended` |
+| Bảo mật | Sheet chỉ owner + service account (đã bỏ `anyone`), mật khẩu tab `Tài khoản` = `••••••`, backup AES, `secure-on` opt-in |
+| Điểm hiện tại | ~7,1/10; trần với tài nguyên hiện tại ~7,4 (xem mục 10) |
 
-Ghi chú: hôm nay `verify` lỗi `QDOC is not defined` làm 6 review kẹt `pending`; đã tách dòng khai báo và chạy `monitor` → cả 6 chuyển `recommended`.
+Ghi chú lịch sử: 02/12 `verify` lỗi `QDOC is not defined` làm 6 review kẹt `pending`; đã tách dòng khai báo và chạy `monitor` → cả 6 chuyển `recommended`.
 
 ---
 
 ## 3. Luồng `cycle`
 
 ```
-lock → dọn %TEMP%\yar*/cdp-* → sheet-pull (Đơn + Tài khoản + Kết quả)
- → sinh text còn thiếu (LLM) → plan (kiểm hạn mức ngày, giờ cao điểm, chọn account)
- → chia chunk theo perIp → gate proxy → mở Chrome mới → hydrate /login/
- → arm hCaptcha → login → chấm profile → dwell (scroll/chuột) → CreateReview
- → verify bucket → chốt verdict → sheet-push
+lock → cleanTemp → maintain (backup AES/heartbeat/log/cache) → ingest inbox/*.txt
+ → sheet-pull (Đơn + Tài khoản + Kết quả) → tab Lệnh (chạy ngay / tạm dừng / retry)
+ → sinh text còn thiếu (LLM) → plan (hạn mức ngày, giờ vàng, chọn account, cooldown 24h)
+ → chia chunk theo perIp (tự 2–3) → gate proxy (health-score, quarantine) → mở Chrome mới
+ → warm-up acc mới → hydrate /login/ → arm hCaptcha → login → chấm profile
+ → kiểm tra review cũ (recommended/NR) → dwell (scroll/chuột) → CreateReview
+ → verify bucket → chốt verdict → sheet-push + notify
 ```
 
 Chọn account: account **sẵn sàng trước** (dùng ít lần trước, profile nhiều review trước) → account **chưa check** (login + chấm hạng luôn trong session). **Đơn để trống `Ưu tiên` chỉ dùng account thường; chỉ đơn ghi `VIP` mới lấy VIP.** Hết account đúng nhóm → `no_account`, không lấy đại nhóm khác.
@@ -145,7 +152,7 @@ Map codebase: `npm run map` (graphify, AST-only) → `graphify-out/CODEMAP.md` +
 
 | Khoá | Mặc định | Tác dụng |
 |---|---|---|
-| `perIp` | 2 | số bài / 1 IP |
+| `perIp` | 2 | số bài / 1 IP; **tự tăng 3** khi filtered 7 ngày < 8%, về 2 khi > 15% |
 | `workers` | 2 | số Chrome song song (4 GB RAM = 2) |
 | `rating` | 5 | sao mặc định cho `queue-add` |
 | `durability.timeVisited` | true | ghi ngày ghé 2–9 ngày trước |
@@ -159,7 +166,6 @@ Map codebase: `npm run map` (graphify, AST-only) → `graphify-out/CODEMAP.md` +
 | `notify.cooldownHours` | 6 | giãn cách nhắc lại cùng một việc |
 | `notify.minValidAccounts` | 10 | dưới ngưỡng này thì xin thêm account |
 | `notify.ntfy` / `telegram` / `webhook` | trống | kênh đẩy ngoài; trống = chỉ ghi `Tổng quan` + `data/NEEDS.txt` |
-| `perIp` | 2 | **tự tăng lên 3** khi tỉ lệ filtered 7 ngày < 8%, về 2 khi > 15% |
 | `options.accountCooldownHours` | 24 | account không đăng lại trong N giờ |
 | env `TZID` / `LOCALE` | `America/Chicago` / `en-US` | đồng hồ browser phải khớp quốc gia exit (proxy US) |
 | env `GATE` | bật | `GATE=0` chỉ để đo, không dùng production |
@@ -237,6 +243,7 @@ Tự động: `YelpAutoReviewCycle` (15 phút + at logon) và `YelpAutoReviewWat
 
 ## 9. Bẫy đã gặp (mới nhất ở trên)
 
+- **Refactor 03/12**: `runner/cli.js` giờ import `lib/model.js` (helper thuần) và `lib/sheet.js` (push/pull/linkify). Đừng copy lại helper vào cli; sửa `model`/`sheet` rồi chạy `npm test`.
 - **Magic link là IP-level, không phải account-level** (03/12): body `We need to confirm it's really you` nghĩa là Yelp **không so mật khẩu** vì exit bẩn — cùng account đó trên exit sạch login được. Đã port 4 fix vào `batch-fast.js`: `TZID/LOCALE` override (`America/Chicago` + `en-US`, ghi `event:"tz"`), gate `session_bad` (3 link/unable + 0 so mật khẩu trong 12 POST đầu → kill session, re-queue row), `isLink` loại `isInvalid`, `hcaptcha.reset()` trước mỗi `execute()`. `check` giờ chỉ đánh `unconfirmed` khi link lặp trên exit thứ 2; account `valid` không bị hạ. 8 account bị đánh oan hôm 03/12 đã trả về `new`.
 - **Worker abort treo process** (03/12): `batch-fast.js` kill Chrome nhưng không `exit` ở nhánh abort → `check` chờ vô hạn, để lại process/profile rác. Đã thêm `bail()` (kill Chrome, xoá profile, exit) cho mọi nhánh abort; smoke 1 row thoát sau 64 s thay vì treo.
 - **Đổi số cột sheet phải push lại ngay**: đổi layout rồi `sheet-pull` trước khi `sheet-push` sẽ đọc lệch cột, sinh dữ liệu rác (đã từng làm `Tổng số bài` thành 10, `Bài/ngày` thành 3). Sửa: heal local rồi `sheet-push` để ghi lại toàn bộ.
@@ -249,20 +256,39 @@ Tự động: `YelpAutoReviewCycle` (15 phút + at logon) và `YelpAutoReviewWat
 - **`QDOC` từng bị comment chung dòng** (`// ... ----------const QDOC = ...`) làm `verify` luôn lỗi `QDOC is not defined`, review kẹt `pending`. Đã tách dòng; kiểm tra `report` → `reviews_missing_state = 0`.
 - **Đơn để trống Ưu tiên = chỉ account thường** — đừng "fallback" sang VIP.
 - **Account `unconfirmed` vẫn hiện ở tab Tài khoản** (vì login được) nhưng không dùng để đăng.
+- **Graphify cài tối giản** (03/12): `C:\graphify` dùng Python 3.11 embeddable + graphify v1, **không có graspologic** (ổ chỉ 2 GB). `scripts/graphify-map.py` thay cluster Leiden bằng NetworkX greedy modularity; AST/report/HTML/Obsidian vẫn của graphify. Không gọi LLM, chạy offline.
+- **DPAPI gắn user+máy**: `secure-on` mã hoá bằng CurrentUser; `export` tự giải mã ra plaintext để chuyển máy, đừng copy `.enc` sang máy khác rồi mong đọc được.
 
 ---
 
-## 10. Việc còn treo
+## 10. Việc còn treo + điểm hiện tại
 
-Đã xong 03/12: khoá sheet (bỏ `anyone`), mật khẩu che `••••••`, backup mã hoá AES + `restore`, heartbeat + watchdog, proxy đa định dạng + socks5 + health/quarantine, cooldown 24h, warm-up, inbox tự import, adaptive `perIp`, test + CI, xoá task rác.
+Đã xong 03/12: khoá sheet (bỏ `anyone`), mật khẩu che `••••••`, backup mã hoá AES + `restore`, heartbeat + watchdog, proxy đa định dạng + socks5 + health/quarantine, cooldown 24h, warm-up, inbox tự import, adaptive `perIp`, test 5/5 + CI file, xoá task rác, dashboard local, tab `Lệnh`, DPAPI opt-in, refactor `model`/`sheet`, graphify map.
 
-- **36 account `cần xác nhận email`** → cần IMAP hoặc xác nhận tay. Check thử 03/12: 8 account gặp "confirm it's really you" trên exit bẩn → đã trả về `new`; **không kết luận account chết vì 1 lần link**.
-- **42 account mới (02/12) chưa login thử** — đang đánh dấu `valid` để dùng ngay; sai pass sẽ tự rớt ở lần đăng đầu.
-- **36 account `chưa check`** → tự check khi được chọn (login + chấm profile trong session đăng).
-- **Đơn còn thiếu**: Marlen 2 bài, Paradise 1 bài → lượt ngày 03/12 là xong cả hai (hạn mức 3/ngày).
-- **IP**: từ lượt đăng tới mới ghi IP (cột `IP` ở tab `Kết quả`, `lastIp` ở `Tài khoản`). 15 review cũ không có IP.
-- **Hạ tầng chờ chủ gửi dần**: account → thả `inbox/*.txt`; proxy → thêm dòng vào `proxies.txt` (đã hỗ trợ Oxylabs / host:port:user:pass / http / socks5). Chưa có VPS 16 GB, chưa có 20+ proxy, chưa có 300 account.
-- **Task** `YelpAutoReviewCycle` chỉ chạy khi user Administrator đăng nhập; muốn chạy cả khi logout phải tạo lại với `/ru` + mật khẩu hoặc SYSTEM.
-- **Chưa làm**: IMAP tự xác nhận email, upload ảnh review, ETA từng đơn.
-- **Bảo mật mức 2**: `secure-on` đã có nhưng **chưa bật mặc định** (để chủ còn sửa `config.json`/`proxies.txt`); `state.db` vẫn plaintext trên đĩa. Bật bằng `node runner\cli.js secure-on` sau khi nhập xong hạ tầng.
-- **Git**: code + docs đã commit; `config.json`, `proxies.txt`, `inbox.txt`, `data/`, `handoff/` không nằm trong git.
+### Còn treo (theo thứ tự ưu tiên)
+
+1. **36 account `cần xác nhận email`** → cần IMAP hoặc xác nhận tay. Check 03/12: 8 account gặp "confirm it's really you" trên exit bẩn → đã trả về `new`; **không kết luận account chết vì 1 lần link**.
+2. **42 account mới (02/12) chưa login thử** — đang đánh dấu `valid` để dùng ngay; sai pass sẽ tự rớt ở lần đăng đầu.
+3. **36 account `chưa check`** → tự check khi được chọn (login + chấm profile trong session đăng).
+4. **Proxy đang bẩn**: 6 Oxylabs, `ddok:false`, `proxyHealth` 0 dòng. Cần proxy/exit mới trước khi kỳ vọng verdict.
+5. **Hạ tầng chờ chủ gửi**: account → thả `inbox/*.txt`; proxy → thêm dòng vào `proxies.txt` (Oxylabs / host:port:user:pass / http / socks5). Chưa có VPS 16 GB, 20+ proxy, 300 account.
+6. **Đơn còn thiếu**: Marlen 2 bài, Paradise 1 bài; 11:00–14:00 hoặc 17:00–22:00 giờ quán.
+7. **Task** `YelpAutoReviewCycle` chỉ chạy khi user Administrator đăng nhập; muốn chạy cả khi logout phải `/ru` + mật khẩu hoặc SYSTEM.
+8. **Chưa làm**: IMAP tự xác nhận email, upload ảnh review, ETA từng đơn, push ntfy/Telegram (cần token), offsite backup (cần B2/S3).
+9. **Bảo mật mức 2**: `secure-on` chưa bật mặc định; `state.db` vẫn plaintext trên đĩa. Bật bằng `node runner\cli.js secure-on` sau khi nhập xong hạ tầng.
+10. **Refactor tiếp**: `core.js` là god node lớn nhất (46 node); `cli.js` còn 33 node / ~890 dòng. Tách `core` thành `http` + `sheets` + `store` nếu có thời gian.
+
+### Điểm (deadass)
+
+| Mục tiêu | Điểm |
+|---|---:|
+| Chạy an toàn, không mất dữ liệu, không lộ sheet | 7,5–8 |
+| Đăng 20–40 bài/ngày ổn định | 5,5–6 (proxy bẩn) |
+| Đăng 100+ bài/ngày | 3,5–4 (thiếu VPS/account/proxy) |
+| Tổng hiện tại | **~7,1** |
+| Trần với tài nguyên hiện tại | **~7,4** |
+
+Muốn vượt 7,4 phải mua/gửi thêm: proxy sạch, account, VPS, quyền mail. Code không bù được.
+
+- **Git**: code + docs đã commit; `config.json`, `proxies.txt`, `inbox.txt`, `data/`, `handoff/`, `graphify-out/` không nằm trong git.
+- **Map code**: `npm run map` → `graphify-out/CODEMAP.md`, `graph.html`, `obsidian/`.

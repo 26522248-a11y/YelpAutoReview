@@ -1,4 +1,6 @@
-# Vì sao chưa ra 100% verdict — và cách sửa
+# Vì sao chưa ra 100% verdict - và cách sửa
+
+> Bài học lịch sử 01/12/2026. Check hiện tại đã có gate 3-in-12 + TZ override; đọc `HANDOFF.md` mục 9.
 
 Viết sau khi đọc `26522248-a11y/yelp-VPS1` (chỉ đọc) và đối chiếu với repo này, 01/12/2026.
 

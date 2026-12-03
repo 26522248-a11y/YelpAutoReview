@@ -10,7 +10,7 @@ stuffing account  ->  đơn của chủ  ->  đăng review  ->  verify  ->  moni
 
 - `runner/batch-fast.js`: checker account (250 dòng/IP, encoded endpoint), gọi trực tiếp từ CLI, không PowerShell.
 - `runner/cli.js`: điều phối toàn bộ; account chỉ được dùng khi đã `valid`.
-- `lib/`: HTTP qua proxy, CDP/Chrome, GraphQL Yelp, Google Sheets, store JSONL.
+- `lib/`: HTTP qua proxy, CDP/Chrome, GraphQL Yelp, Google Sheets, SQLite (`data/state.db`) + mirror JSONL.
 - Google Sheet là bảng điều khiển: chủ thêm đơn vào `Đơn`, xem `Kết quả` / `Tổng quan`.
 
 Nội dung review do **DeepSeek V4.1 Flash** sinh qua OpenCode Go (`opencode.ai/inference/go`), mỗi bài một văn phong khác, không dùng mẫu.
@@ -35,7 +35,7 @@ copy config.example.json config.json
 node runner/cli.js doctor
 ```
 
-`proxies.txt` (`user:pass` mỗi dòng) và `inbox.txt` (`email:pass` mỗi dòng) là file bí mật, không có trong git.
+`proxies.txt` (Oxylabs `user:pass`, `host:port:user:pass`, `http://…`, `socks5://…`) và `inbox.txt`/`inbox/*.txt` (`email:pass` mỗi dòng) là file bí mật, không có trong git.
 
 ## Lệnh
 
@@ -101,14 +101,15 @@ Trạng thái review: `pending -> recommended | filtered | removed | deleted`.
 
 ## Google Sheet
 
-File: `1144j35xg59JXmQYG691iNPnjnxykJDmvQ7FR6LKJbpQ` (public writer, service account có quyền).
+File: `1144j35xg59JXmQYG691iNPnjnxykJDmvQ7FR6LKJbpQ` (chỉ owner + service account; đã bỏ quyền `anyone`). Mật khẩu tab `Tài khoản` hiển thị `••••••`; lấy thật bằng `account-pass --email`.
 
 - `Đơn` (chủ nhập): `Link map`, `Tên quán`, `Tổng số bài`, `Đã đăng`, `Bài/ngày`, `Hôm nay`, `Ưu tiên`, `Rating`, `Nội dung`, `Trạng thái`, `Ghi chú`. `Tổng số bài` là tổng cả đời; `Bài/ngày` là hạn mức mỗi ngày (trống/0 = không giới hạn). Các ô `Bài/ngày`, `Ưu tiên`, `Rating`, `Trạng thái` là **dropdown** để chọn nhanh. Tool điền `Tên quán`, `Đã đăng`, `Hôm nay`, `Trạng thái` (`chờ` → `đang đăng` → `xong` / `chờ mai` / `chờ giờ vàng`); chọn `tạm dừng` để bỏ qua.
 - `Kết quả`: quán, account, rating, trạng thái (`đang sống`/`bị lọc`/`bị xoá`/`đã xoá`), link review `hrid`, ngày đăng.
-- `Tài khoản`: account, mật khẩu, tên profile, nhóm (VIP/Thường), review, ảnh, bạn bè, trạng thái, số bài đã đăng. **Chỉ chứa account login được** (sẵn sàng / đã đăng / cần xác nhận email). Đây cũng là nguồn creds: `cycle` tự nạp lại account từ tab này; dòng chưa có trạng thái sẽ được check khi dùng.
+- `Tài khoản`: account, mật khẩu (`••••••`), tên profile, nhóm (VIP/Thường), review, ảnh, bạn bè, trạng thái, số bài đã đăng. **Chỉ chứa account login được** (sẵn sàng / đã đăng / cần xác nhận email). Đây cũng là nguồn creds: `cycle` tự nạp lại account từ tab này; dòng chưa có trạng thái sẽ được check khi dùng.
+- `Lệnh`: chọn `chạy ngay` / `tạm dừng tất cả` / `chạy lại job lỗi`; lượt `cycle` kế tiếp chạy và ghi `ok` + thời gian.
 - Đơn mặc định (Ưu tiên trống) chỉ dùng account **thường**; chỉ đơn ghi `VIP` mới dùng account VIP.
 - `Tổng quan`: bảng `Mục | Số lượng | Ý nghĩa` — account sẵn sàng (và VIP), đã đăng bài, chưa kiểm tra, cần xác nhận email, sai mật khẩu/đóng; đơn đang chờ/tạm dừng; bài đang sống/bị lọc–xoá.
-- `Tài khoản` xếp thứ tự: sẵn sàng (VIP trước, nhiều review trước) → đã đăng N bài → chưa kiểm tra → cần xác nhận email → sai mật khẩu/đóng. Màu: VIP tím, sẵn sàng xanh lá, đã đăng xanh dương, cần xác nhận vàng, lỗi đỏ. Mọi ô header đều có ghi chú giải thích.
+- `Tài khoản` xếp thứ tự: sẵn sàng (VIP trước, nhiều review trước) → đã đăng N bài → cần xác nhận email. Màu: VIP tím, sẵn sàng xanh lá, đã đăng xanh dương, cần xác nhận vàng, lỗi đỏ. Mọi ô header đều có ghi chú giải thích.
 
 Bảng được định dạng sẵn: header xanh đậm chữ trắng, khoá dòng 1, kẻ sọc, bộ lọc, màu theo trạng thái, độ rộng cột cố định. Chạy `node runner\cli.js sheet-init` để dựng lại format; `sheet-push` chỉ ghi dữ liệu.
 
@@ -149,7 +150,7 @@ Tool không hẹn giờ. `cycle` chạy là đăng ngay các bài còn thiếu, 
 - 1 account = 1 review/business (Yelp trả `CANNOT_CREATE_REVIEW_UPDATE`).
 - Token captcha phải mint và dùng cùng IP; mỗi chunk buộc `-sessid-`.
 - 403/429 -> bỏ IP ngay. Gate 000/407 -> đổi proxy.
-- `link` (Yelp đòi xác nhận) -> `needs_email`, không retry mù.
-- Account bị gate sau ~4 lần login/20 phút; đừng xoay một account qua nhiều IP.
+- `link` lần 1 = IP bẩn, re-queue trên exit khác; chỉ `needs_email` khi link lặp lại lần 2. Account `valid` không bị hạ.
+- Account nghỉ 24h sau mỗi review; account bị lọc/xoá 2 lần/30 ngày bị loại; acc mới được warm-up trước khi đăng.
 
 Chi tiết vận hành: `SKILL.md`. Cài máy mới: `SETUP.md`.

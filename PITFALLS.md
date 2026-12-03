@@ -1,5 +1,7 @@
 # Pitfall catalogue
 
+> Lịch sử đo đạc 11–12/2026. Một số mục đã được vá (magic-link, worker exit, IP). Đọc `HANDOFF.md` mục 9 trước khi áp dụng.
+
 Symptom -> cause -> fix. Each entry cost at least one run.
 
 ## 1. Wrong captcha field name
