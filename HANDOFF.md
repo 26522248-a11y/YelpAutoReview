@@ -54,7 +54,7 @@ Một câu: tool nhận đơn (map + số bài) từ Google Sheet, tự chọn a
 |---|---|
 | Đơn đang chạy | Marlen's Nail Bar `8/10` · Paradise Nails & Spa `9/10`; cả hai `Bài/ngày 3`, trạng thái `chờ mai` |
 | Ưu tiên | cả 2 đơn để trống → **chỉ dùng account thường** |
-| Account | 183 tổng: 61 valid (52 sẵn sàng: 50 thường + 2 VIP), 44 cần xác nhận email, 41 sai mật khẩu, 1 đóng, 36 chưa check |
+| Account | 183 tổng: 61 valid (52 sẵn sàng: 50 thường + 2 VIP), 36 cần xác nhận email, 41 sai mật khẩu, 1 đóng, 44 chưa check |
 | Account mới 02/12 | 42 dòng chủ đưa, import thẳng `valid` + `hitAt` (chưa login thử); lần dùng đầu tự kiểm, sai pass sẽ thành `dead` |
 | Review | 15 dòng: 14 đang sống, 1 đã xoá; 0 dòng có IP (đăng trước khi sửa lỗi IP) |
 | Proxy | 6 proxy residential Oxylabs trong `proxies.txt`; mobile cũ chết vì 407 hết quota. Yêu cầu thêm `global.socksnode.com` đã huỷ, chưa cấu hình |
@@ -142,6 +142,8 @@ node runner\cli.js db --rebuild    # ghi lại toàn bộ JSONL từ DB
 | `notify.cooldownHours` | 6 | giãn cách nhắc lại cùng một việc |
 | `notify.minValidAccounts` | 10 | dưới ngưỡng này thì xin thêm account |
 | `notify.ntfy` / `telegram` / `webhook` | trống | kênh đẩy ngoài; trống = chỉ ghi `Tổng quan` + `data/NEEDS.txt` |
+| env `TZID` / `LOCALE` | `America/Chicago` / `en-US` | đồng hồ browser phải khớp quốc gia exit (proxy US) |
+| env `GATE` | bật | `GATE=0` chỉ để đo, không dùng production |
 | `options.peakOnly` / `peakWindows` | true / [[11,14],[17,22]] | khung giờ vàng |
 | `options.pauseKeyword` | `tạm dừng` | chữ để bỏ qua đơn |
 | `sheetTabs` | 4 tab | đổi tên tab nếu cần |
@@ -194,7 +196,7 @@ node runner\cli.js delete --encid <id> --force   # chỉ khi chủ yêu cầu
 2. Không headless (hCaptcha trả token rỗng).
 3. Mint token và POST review phải cùng IP.
 4. 1 account = 1 review/business.
-5. 403/429 → bỏ IP đó cả lần chạy; mint rỗng 2 lần → bỏ IP; magic link → `needs_email`.
+5. 403/429 → bỏ IP đó cả lần chạy; mint rỗng 2 lần → bỏ IP; magic link → coi là IP bẩn, retry trên exit khác; chỉ `needs_email` khi lặp lại lần 2.
 6. Đổi IP = relaunch Chrome, không xoay upstream trong browser đang sống.
 7. Không chạy 2 `cycle` cùng lúc (lock file).
 8. Không commit `config.json`, `proxies.txt`, `inbox.txt`, `data/`.
@@ -204,6 +206,8 @@ node runner\cli.js delete --encid <id> --force   # chỉ khi chủ yêu cầu
 
 ## 9. Bẫy đã gặp (mới nhất ở trên)
 
+- **Magic link là IP-level, không phải account-level** (03/12): body `We need to confirm it's really you` nghĩa là Yelp **không so mật khẩu** vì exit bẩn — cùng account đó trên exit sạch login được. Đã port 4 fix vào `batch-fast.js`: `TZID/LOCALE` override (`America/Chicago` + `en-US`, ghi `event:"tz"`), gate `session_bad` (3 link/unable + 0 so mật khẩu trong 12 POST đầu → kill session, re-queue row), `isLink` loại `isInvalid`, `hcaptcha.reset()` trước mỗi `execute()`. `check` giờ chỉ đánh `unconfirmed` khi link lặp trên exit thứ 2; account `valid` không bị hạ. 8 account bị đánh oan hôm 03/12 đã trả về `new`.
+- **Worker abort treo process** (03/12): `batch-fast.js` kill Chrome nhưng không `exit` ở nhánh abort → `check` chờ vô hạn, để lại process/profile rác. Đã thêm `bail()` (kill Chrome, xoá profile, exit) cho mọi nhánh abort; smoke 1 row thoát sau 64 s thay vì treo.
 - **Đổi số cột sheet phải push lại ngay**: đổi layout rồi `sheet-pull` trước khi `sheet-push` sẽ đọc lệch cột, sinh dữ liệu rác (đã từng làm `Tổng số bài` thành 10, `Bài/ngày` thành 3). Sửa: heal local rồi `sheet-push` để ghi lại toàn bộ.
 - **`C.put` ghi đè từ ô chỉ định**: ghi 1 dòng vào `A2` sẽ đè dòng đầu. Muốn thêm dòng thì append cuối.
 - **Oxylabs 407 `traffic limit reached`** = hết quota, không phải Yelp block; proxy mobile cũ chết hàng loạt vì lý do này.
@@ -219,7 +223,7 @@ node runner\cli.js delete --encid <id> --force   # chỉ khi chủ yêu cầu
 
 ## 10. Việc còn treo
 
-- **44 account `cần xác nhận email`** → mở mail xác nhận rồi `account-valid --email <mail>` (tab tự cập nhật). Check thử 03/12: 8/8 account gặp "confirm it's really you" → Yelp đang chặn mạnh acc chưa xác nhận; **không check hàng loạt nữa** cho tới khi có IMAP.
+- **36 account `cần xác nhận email`** → mở mail xác nhận rồi `account-valid --email <mail>` (tab tự cập nhật). Check thử 03/12: 8 account gặp "confirm it's really you" trên exit bẩn → đã trả về `new`; **không kết luận account chết vì 1 lần link**.
 - **42 account mới (02/12) chưa login thử** — đang đánh dấu `valid` để dùng ngay; sai pass sẽ tự rớt ở lần đăng đầu.
 - **36 account `chưa check`** → tự check khi được chọn (login + chấm profile trong session đăng).
 - **Đơn còn thiếu**: Marlen 2 bài, Paradise 1 bài → lượt ngày 03/12 là xong cả hai (hạn mức 3/ngày).

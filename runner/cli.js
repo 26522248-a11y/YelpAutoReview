@@ -415,6 +415,17 @@ function maintain() {
       out.push('db');
     }
   } catch (e) {}
+  // Evidence check cũ (mỗi lần 1 thư mục, chứa credential): giữ 10 lần gần nhất.
+  try {
+    const rd = path.join(ROOT, 'runs');
+    if (fs.existsSync(rd)) {
+      const ds = fs.readdirSync(rd, { withFileTypes: true }).filter(e => e.isDirectory() && /^check-/.test(e.name))
+        .map(e => ({ n: e.name, t: fs.statSync(path.join(rd, e.name)).mtimeMs })).sort((a, b) => b.t - a.t);
+      const drop = ds.slice(10);
+      for (const d of drop) fs.rmSync(path.join(rd, d.n), { recursive: true, force: true });
+      if (drop.length) out.push('runs ' + drop.length);
+    }
+  } catch (e) {}
   if (out.length) say('maint', out.join(' '));
 }
 function importAccounts(f) {
@@ -438,12 +449,12 @@ async function runCheck(c, f, take, workers, recheck) {
   const dead = new Set();
   const pickPx = () => { for (let k = 0; k < px.length * 3; k++) { const i = pi++ % px.length; if (!dead.has(i)) return { p: px[i], i }; } return null; };
   const seenEmails = new Set();
-  const handle = out => {
+  const handle = (out, final) => {
     const links = [];
     if (!fs.existsSync(out)) return links;
     for (const l of fs.readFileSync(out, 'utf8').split(/\r?\n/).filter(Boolean)) {
       let o; try { o = JSON.parse(l); } catch (e) { continue; }
-      if (!o.email) continue;
+      if (!o.email) { if (o.event === 'abort' && /dd|hydrate|lanes/.test(String(o.why || ''))) log('check', 'exit_bad', { why: o.why }); continue; }
       seenEmails.add(o.email);
       const a = C.find('accounts', x => x.email === o.email); if (!a) continue;
       if (o.success && (o.zssLen >= 20 || o.profileStatus === 200)) {
@@ -454,20 +465,25 @@ async function runCheck(c, f, take, workers, recheck) {
       }
       else if (o.closed) { bad++; C.upsert('accounts', x => x.email, { ...a, state: 'closed' }); }
       else if (/or password you ent/.test(o.body || '')) { bad++; C.upsert('accounts', x => x.email, { ...a, state: 'dead' }); }
-      else if (o.link || o.validated) { C.upsert('accounts', x => x.email, { ...a, state: 'unconfirmed' }); links.push(o.email + ':' + o.pass); }
+      else if (o.link) {
+        // Magic link là IP-level (exit bẩn), không phải verdict account. Chỉ kết luận
+        // 'cần xác nhận email' khi link lặp lại trên exit khác; account valid giữ nguyên.
+        if (final) C.upsert('accounts', x => x.email, { ...a, state: a.state === 'valid' ? 'valid' : 'unconfirmed', note: 'Yelp đòi xác nhận email trên 2 exit khác nhau' });
+        links.push(o.email + ':' + o.pass);
+      }
     }
     return links;
   };
-  const batch = async (ch, at) => {
+  const batch = async (ch, at, final) => {
     const slot = pickPx(); if (!slot) throw new Error('pool chết: toàn bộ proxy 407/403');
     const p = slot.p;
     const sess = C.session(p), list = path.join(dir, 'c' + Math.random().toString(36).slice(2, 6) + '.txt'), out = list + '.jsonl';
     fs.writeFileSync(list, ch.join('\n') + '\n');
     const g = await C.gate(sess); if (!g.ok) { log('check', 'gate_fail', g.code); if (/40[37]|429/.test(String(g.err || '') + String(g.code))) dead.add(slot.i); return null; }
-    const env = { ...process.env, LIST: list, OUT: out, PU_BASE: p.u, PW: p.p, BID: String(at), BUDGET: '250' };
+    const env = { ...process.env, LIST: list, OUT: out, PU_BASE: p.u, PW: p.p, BID: String(at), BUDGET: '250', TZID: process.env.TZID || 'America/Chicago', LOCALE: process.env.LOCALE || 'en-US' };
     await new Promise(r => spawn(process.execPath, [path.join(__dirname, 'batch-fast.js')], { env, stdio: 'inherit' }).on('exit', r));
     if (!fs.existsSync(out)) { log('check', 'no_out', { list }); return null; }
-    return handle(out);
+    return handle(out, !!final);
   };
   const one = async ch => {
     for (let at = 0; at < 3; at++) { const r = await batch(ch, at); if (r) return r; }
@@ -481,7 +497,7 @@ async function runCheck(c, f, take, workers, recheck) {
     log('check', 'link_retry', { n: retry.length });
     for (let i = 0; i < retry.length; i += 250) {
       const ch = retry.slice(i, i + 250);
-      for (let at = 0; at < 2; at++) { const r = await batch(ch, 3 + at); if (r) break; }
+      for (let at = 0; at < 2; at++) { const r = await batch(ch, 3 + at, true); if (r) break; }
     }
   }
   // Vòng bù: row không có record nào (route noise / chunk chết / gate fail) không được bỏ.
@@ -627,6 +643,7 @@ function apply(r) {
   else if (r.ev === 'needs_email') status = 'needs_email';
   else if (r.ev === 'already') status = 'already';
   else if (r.ev === 'create_error') status = 'failed';
+  else if (r.ev === 'noise') status = 'queued';
   else status = attempts >= 3 ? 'failed' : 'queued';
   if (r.ev === 'login_fail' && r.state === 'badpass') status = 'failed';
   const note = (attempts > 1 ? '#' + attempts + ' ' : '') + (r.note || '');
@@ -634,7 +651,8 @@ function apply(r) {
   say('job', (r.alias || '').slice(0, 30), r.email, '->', status, r.encid || r.code || (r.note || '').slice(0, 20));
   const a = C.find('accounts', x => x.email === r.email);
   if (a) {
-    const st0 = r.ev === 'needs_email' ? 'unconfirmed' : r.ev === 'login_fail' && r.state === 'badpass' ? 'dead' : null;
+    const repeated = (j.attempts || 0) >= 1;
+    const st0 = r.ev === 'needs_email' ? (repeated ? 'unconfirmed' : null) : r.ev === 'login_fail' && r.state === 'badpass' ? 'dead' : null;
     const st = st0 || (r.prof && r.prof.s === 200 ? 'valid' : a.state);
     const patch = { ...a, state: st, loginCount: (a.loginCount || 0) + 1, lastLoginAt: new Date().toISOString(), lastIp: r.ip || a.lastIp, lastMap: r.alias || a.lastMap, lastMapName: C.find('queue', q => q.alias === r.alias)?.name || a.lastMapName, lastReviewAt: r.ev === 'created' ? new Date().toISOString() : a.lastReviewAt, reviewCount: (a.reviewCount || 0) + (r.ev === 'created' ? 1 : 0) };
     if (r.prof && r.prof.s === 200) {
