@@ -16,6 +16,7 @@ desktop.ini
 .DS_Store
 
 inbox.txt
+inbox/
 seed.txt
 
 handoff/

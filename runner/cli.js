@@ -12,6 +12,7 @@ const N = require('../lib/notify');
 const ROOT = path.join(__dirname, '..');
 const CACHE = path.join(ROOT, 'targets.json');
 const LOCK = path.join(C.DIR, 'lock');
+let COOL_HOURS = 24;
 
 // 4 tab. Chỉ tab "Đơn" là chủ nhập; 3 tab còn lại tool tự ghi.
 const HEAD = {
@@ -96,7 +97,22 @@ function lock() {
   fs.writeFileSync(LOCK, String(process.pid));
   process.on('exit', () => { try { fs.unlinkSync(LOCK); } catch (e) {} });
 }
-const proxies = () => { try { return C.pairs(path.join(ROOT, 'proxies.txt')); } catch (e) { return []; } };
+const proxies = () => {
+  let list = []; try { list = C.pairs(path.join(ROOT, 'proxies.txt')); } catch (e) { return []; }
+  const h = C.read('proxyHealth'), now = Date.now();
+  const key = p => p.host ? p.host + ':' + p.port : p.u;
+  const score = p => { const x = h.find(z => z.key === key(p)); return x ? (x.wins || 0) - (x.fails || 0) * 2 : 0; };
+  return list.map(p => ({ ...p, key: key(p) }))
+    .filter(p => { const x = h.find(z => z.key === p.key); return !(x && x.until > now); })
+    .sort((a, b) => score(b) - score(a));
+};
+function healthMark(px, ok, code) {
+  if (!px || !px.key) return;
+  const x = C.find('proxyHealth', z => z.key === px.key) || { key: px.key, wins: 0, fails: 0 };
+  const next = { ...x, wins: (x.wins || 0) + (ok ? 1 : 0), fails: (x.fails || 0) + (ok ? 0 : 1), lastAt: new Date().toISOString(), lastCode: String(code || '') };
+  if (/^(403|407)$/.test(String(code)) || next.fails >= 3) next.until = Date.now() + 3600e3;
+  C.upsert('proxyHealth', z => z.key, next);
+}
 function cache() { try { return JSON.parse(fs.readFileSync(CACHE, 'utf8')); } catch (e) { return {}; } }
 async function resolve(px, alias) {
   const c = cache()[alias];
@@ -212,7 +228,7 @@ async function sheetPush(c) {
   const mapName = a => C.find('queue', q => q.alias === a)?.name || a;
   const orderQ = q => q.status === 'pending' || q.status === 'running' ? 0 : q.status === 'off_peak' ? 1 : q.status === 'waiting' ? 2 : q.status === 'paused' ? 3 : 4;
   const rows = {
-    accounts: hits.map(a => [a.email, a.pass || '', a.profileName || a.stats?.name || '', a.class === 'vip' ? 'VIP' : 'Thường',
+    accounts: hits.map(a => [a.email, '••••••', a.profileName || a.stats?.name || '', a.class === 'vip' ? 'VIP' : 'Thường',
       a.stats?.reviews ?? '', a.stats?.photos ?? '', a.stats?.friends ?? '', statusText(a), a.reviewCount || 0]),
     maps: maps.slice().sort((a, b) => orderQ(a) - orderQ(b) || String(a.name || a.alias).localeCompare(String(b.name || b.alias))).map(q => {
       const need = needOf(q), done = q.done || 0, perDay = perDayOf(q), today = todayCount(q.alias);
@@ -274,6 +290,9 @@ async function sheetPullAccounts(c) {
     if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) continue;
     seen.add(email);
     const cur = C.find('accounts', x => x.email === email);
+    // Sheet chỉ hiện mật khẩu dạng ••••••; giá trị che không được ghi đè pass thật.
+    if (/^[•*·]+$/.test(pass) || (!pass && cur)) pass = cur.pass || '';
+    if (!cur && !pass) continue;
     const stText = String(r[7] || '').toLowerCase();
     const state = /xác nhận/.test(stText) ? 'unconfirmed' : /sẵn sàng|đã đăng|valid/.test(stText) ? 'valid' : '';
     const cls = /vip/i.test(String(r[3] || '')) ? 'vip' : (/th/i.test(String(r[3] || '')) ? 'normal' : '');
@@ -376,6 +395,9 @@ async function doctor(c) {
   add('config', fs.existsSync(path.join(ROOT, 'config.json')) || fs.existsSync(path.join(ROOT, 'config.example.json')), fs.existsSync(path.join(ROOT, 'config.json')) ? 'config.json' : 'config.example.json');
   add('credentials', fs.existsSync(c.credentialsPath), c.credentialsPath);
   add('proxies', fs.existsSync(path.join(ROOT, 'proxies.txt')), 'proxies.txt');
+  try { const p = C.pairs(path.join(ROOT, 'proxies.txt')); add('proxy_formats', p.length > 0, p.length + ' proxy (' + [...new Set(p.map(x => x.kind || 'oxylabs'))].join(',') + ')'); } catch (e) { add('proxy_formats', false, e.message); }
+  try { const hb = fs.readFileSync(path.join(C.DIR, 'heartbeat'), 'utf8'); const age = (Date.now() - new Date(hb).getTime()) / 60000; add('heartbeat', age < 45, Math.round(age) + ' phút'); } catch (e) { add('heartbeat', false, 'chưa có'); }
+  try { const n = fs.readdirSync(path.join(C.DIR, 'backups')).filter(f => /\.db\.enc$/.test(f)).length; add('backups', n > 0, n + ' bản mã hoá'); } catch (e) { add('backups', false, '0'); }
   add('accounts_valid', C.read('accounts').filter(a => a.state === 'valid').length > 0, String(C.read('accounts').filter(a => a.state === 'valid').length));
   add('llm', !!(c.llm && c.llm.apiKey && c.llm.model), c.llm ? c.llm.model : 'thiếu llm');
   try { add('geo_cache', true, Object.keys(JSON.parse(fs.readFileSync(path.join(C.DIR, 'geo.json'), 'utf8'))).length + ' map'); } catch (e) { add('geo_cache', true, '0 map'); }
@@ -407,12 +429,34 @@ function maintain() {
     }
   } catch (e) {}
   try {
+    const V = require('../lib/vault');
     const bk = path.join(C.DIR, 'backups');
-    const dest = path.join(bk, 'state-' + new Date().toISOString().slice(0, 10).replace(/-/g, '') + '.db');
-    if (!fs.existsSync(dest) && C.backup && C.backup(dest)) {
-      const old = fs.readdirSync(bk).filter(f => /^state-\d{8}\.db$/.test(f)).sort();
-      while (old.length > 7) { try { fs.unlinkSync(path.join(bk, old.shift())); } catch (e) {} }
-      out.push('db');
+    fs.mkdirSync(bk, { recursive: true });
+    // Chuyển backup plaintext cũ sang .enc rồi xoá bản rõ.
+    for (const f of fs.readdirSync(bk).filter(x => /^state-\d{8}\.db$/.test(x))) {
+      const p = path.join(bk, f);
+      fs.writeFileSync(p + '.enc', V.encrypt(fs.readFileSync(p)));
+      fs.unlinkSync(p);
+    }
+    const day = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const enc = path.join(bk, 'state-' + day + '.db.enc');
+    if (!fs.existsSync(enc)) {
+      const tmp = path.join(bk, '.tmp-' + day + '.db');
+      if (C.backup(tmp)) { fs.writeFileSync(enc, V.encrypt(fs.readFileSync(tmp))); fs.unlinkSync(tmp); }
+      else { try { fs.unlinkSync(tmp); } catch (e) {} }
+    }
+    const old = fs.readdirSync(bk).filter(f => /^state-\d{8}\.db\.enc$/.test(f)).sort();
+    while (old.length > 7) { try { fs.unlinkSync(path.join(bk, old.shift())); } catch (e) {} }
+    out.push('db');
+  } catch (e) {}
+  try { fs.writeFileSync(path.join(C.DIR, 'heartbeat'), new Date().toISOString()); } catch (e) {}
+  try {
+    const day = new Date().toISOString().slice(0, 10);
+    if (new Date().getDay() === 1 && C.metaGet('last_integrity') !== day) {
+      C.metaSet('last_integrity', day);
+      const ok = C.integrityOk();
+      log('db', 'integrity', { ok });
+      if (ok === false) out.push('integrity FAIL');
     }
   } catch (e) {}
   // Evidence check cũ (mỗi lần 1 thư mục, chứa credential): giữ 10 lần gần nhất.
@@ -431,6 +475,21 @@ function maintain() {
 function importAccounts(f) {
   let n = 0;
   for (const a of C.accounts(f)) { const cur = C.find('accounts', x => x.email === a.email); if (cur) { if (cur.pass !== a.pass) C.upsert('accounts', x => x.email, { ...cur, pass: a.pass, state: 'new' }); continue; } C.upsert('accounts', x => x.email, { email: a.email, pass: a.pass, state: 'new', hits: 0, loginCount: 0, reviewCount: 0 }); n++; }
+  return n;
+}
+function ingestInbox() {
+  const dir = path.join(ROOT, 'inbox');
+  if (!fs.existsSync(dir)) return 0;
+  let n = 0;
+  for (const f of fs.readdirSync(dir).filter(x => /\.txt$/i.test(x))) {
+    const p = path.join(dir, f);
+    try {
+      n += importAccounts(p);
+      fs.mkdirSync(path.join(dir, 'done'), { recursive: true });
+      fs.renameSync(p, path.join(dir, 'done', Date.now() + '-' + f));
+    } catch (e) { log('accounts', 'inbox_fail', { f, err: e.message }); }
+  }
+  if (n) say('inbox', n);
   return n;
 }
 async function runCheck(c, f, take, workers, recheck) {
@@ -479,7 +538,7 @@ async function runCheck(c, f, take, workers, recheck) {
     const p = slot.p;
     const sess = C.session(p), list = path.join(dir, 'c' + Math.random().toString(36).slice(2, 6) + '.txt'), out = list + '.jsonl';
     fs.writeFileSync(list, ch.join('\n') + '\n');
-    const g = await C.gate(sess); if (!g.ok) { log('check', 'gate_fail', g.code); if (/40[37]|429/.test(String(g.err || '') + String(g.code))) dead.add(slot.i); return null; }
+    const g = await C.gate(sess); healthMark(p, g.ok, g.code); if (!g.ok) { log('check', 'gate_fail', g.code); if (/40[37]|429/.test(String(g.err || '') + String(g.code))) dead.add(slot.i); return null; }
     const env = { ...process.env, LIST: list, OUT: out, PU_BASE: p.u, PW: p.p, BID: String(at), BUDGET: '250', TZID: process.env.TZID || 'America/Chicago', LOCALE: process.env.LOCALE || 'en-US' };
     await new Promise(r => spawn(process.execPath, [path.join(__dirname, 'batch-fast.js')], { env, stdio: 'inherit' }).on('exit', r));
     if (!fs.existsSync(out)) { log('check', 'no_out', { list }); return null; }
@@ -535,7 +594,12 @@ function freeAccounts(alias) {
     ...C.read('reviews').filter(r => r.alias === alias && r.state !== 'deleted').map(r => r.email),
     ...C.read('jobs').filter(j => j.alias === alias && ['done', 'already', 'queued'].includes(j.status)).map(j => j.email),
   ]);
-  const pool = C.read('accounts').filter(a => a.pass && !used.has(a.email));
+  // Cooldown 24h/account + nghỉ account đã bị lọc/xoá 2 lần trong 30 ngày.
+  const now = Date.now(), coolCut = now - COOL_HOURS * 3600e3, badCut = now - 30 * 864e5;
+  const recent = new Set(C.read('accounts').filter(a => a.lastReviewAt && new Date(a.lastReviewAt).getTime() > coolCut).map(a => a.email));
+  const badN = {};
+  for (const r of C.read('reviews')) if (['filtered', 'removed', 'deleted'].includes(r.state) && r.postedAt && new Date(r.postedAt).getTime() > badCut) badN[r.email] = (badN[r.email] || 0) + 1;
+  const pool = C.read('accounts').filter(a => a.pass && !used.has(a.email) && !recent.has(a.email) && (badN[a.email] || 0) < 2);
   // valid trước; hết thì lấy 'new' (chưa từng login) — login + chấm profile + review trong cùng 1 session.
   const valid = pool.filter(a => a.state === 'valid');
   const fresh = pool.filter(a => a.state === 'new');
@@ -677,13 +741,22 @@ function apply(r) {
   }
   log('post', r.ev, { email: r.email, alias: r.alias, encid: r.encid, code: r.code });
 }
+function perIpNow(c) {
+  const base = Math.max(1, Number(c.perIp || 2));
+  const cut = Date.now() - 7 * 864e5;
+  const rev = C.read('reviews').filter(r => r.postedAt && new Date(r.postedAt).getTime() > cut);
+  if (rev.length < 8) return base;
+  const bad = rev.filter(r => ['filtered', 'removed', 'deleted'].includes(r.state)).length;
+  const rate = bad / rev.length;
+  return rate > 0.15 ? 2 : rate < 0.08 ? Math.min(3, base + 1) : base;
+}
 async function runJobs(c, jobs, mock) {
   if (mock) { for (const j of jobs) { await C.sleep(80); apply({ ...j, ev: 'created', encid: Buffer.from(j.jobId + Date.now()).toString('base64url').slice(0, 22), ip: 'mock' }); } return; }
   const px = proxies(); if (!px.length) throw new Error('proxies.txt rỗng');
   const chunks = [], last = new Map();
   for (const j of jobs) {
     let cur = last.get(j.alias);
-    if (!cur || cur.length >= c.perIp) { cur = []; chunks.push(cur); last.set(j.alias, cur); }
+    if (!cur || cur.length >= perIpNow(c)) { cur = []; chunks.push(cur); last.set(j.alias, cur); }
     cur.push(j);
   }
   const n = Math.max(1, Math.min(autoWorkers(c), chunks.length));
@@ -704,6 +777,7 @@ async function runJobs(c, jobs, mock) {
         const city = geo && !geo.cityFail ? GEO.slug(geo.city) : '';
         const pxS = C.session(slot.p, 1800, city);
         const g = await C.gate(pxS, city ? 10000 : 20000);
+        healthMark(slot.p, g.ok, g.code);
         if (!g.ok) {
           log('post', 'pool_skip', { code: g.code, err: g.err });
           if (/40[37]|429/.test(String(g.err || '') + String(g.code))) dead.add(slot.i);
@@ -716,7 +790,7 @@ async function runJobs(c, jobs, mock) {
           const r = await B.chunk({ ...ctx, sess }, pend, slot.p, Date.now() % 100000, { px: pxS, skipGate: true }).catch(e => ({ ok: false, out: [], why: e.message }));
           got.push(...r.out);
           pend = pend.filter(j => !got.some(x => x.jobId === j.jobId));
-          if (!r.ok) { fails++; lastWhy = r.why; log('post', 'chunk_fail', r.why); if (r.why === 'block') dead.add(slot.i); } else { fails = 0; lastWhy = ''; }
+          if (!r.ok) { fails++; lastWhy = r.why; log('post', 'chunk_fail', r.why); if (r.why === 'block') { dead.add(slot.i); healthMark(slot.p, false, '403'); } } else { fails = 0; lastWhy = ''; healthMark(slot.p, true, '200'); }
         } finally { sess.close(); }
         await C.sleep(1200);
       }
@@ -745,8 +819,10 @@ async function cycle(c, a) {
   lock();
   cleanTemp();
   maintain();
+  ingestInbox();
   const dry = !!a.dry;
   c.noGen = !!a['no-gen'] || c.options?.autoGen === false;
+  COOL_HOURS = Math.max(0, Number(c.options?.accountCooldownHours ?? 24));
   if (a.anytime) c.anytime = true;
   if (a.burst) c.options = { ...(c.options || {}), maxJobsPerOrder: 0 };
   try { for (const d of fs.readdirSync(os.tmpdir())) { if (/^(yar\\d|cdp-|cy\\d)/.test(d)) { const p = path.join(os.tmpdir(), d); if (Date.now() - fs.statSync(p).mtimeMs > 1800000) fs.rmSync(p, { recursive: true, force: true }); } } } catch (e) {}
@@ -897,6 +973,18 @@ async function dbCmd(c, a) {
       case 'resolve': { const al = a.alias || (a.url || a._[1] || '').match(/\/biz\/([A-Za-z0-9_-]+)/)?.[1]; if (!al) throw new Error('cần --alias'); return say(JSON.stringify(await resolve(proxies()[0], al))); }
       case 'account-import': { const f = a.file || a._[1]; if (!f || !fs.existsSync(f)) throw new Error('không thấy file account'); say('imported', importAccounts(f)); return await sheetPush(c).catch(() => {}); }
       case 'account-valid': { lock(); const e = a.email || a._[1]; const x = C.find('accounts', z => z.email === e); if (!x) throw new Error('không thấy account'); C.upsert('accounts', z => z.email, { ...x, state: 'valid', hitAt: x.hitAt || new Date().toISOString() }); say('ok', e); return await sheetPush(c).catch(() => {}); }
+      case 'account-pass': { const e = a.email || a._[1]; const x = C.find('accounts', z => z.email === e); if (!x) throw new Error('không thấy account'); return say(x.email + ':' + x.pass); }
+      case 'restore': {
+        const f = a.file || a._[1];
+        if (!f || !fs.existsSync(f)) throw new Error('cần --file <state-YYYYMMDD.db.enc>');
+        if (fs.existsSync(LOCK)) throw new Error('tool đang chạy — dừng cycle rồi restore');
+        const V = require('../lib/vault');
+        const buf = V.decrypt(fs.readFileSync(f));
+        C.DB.close();
+        for (const s of ['', '-wal', '-shm']) { try { fs.unlinkSync(path.join(C.DIR, 'state.db' + s)); } catch (e) {} }
+        fs.writeFileSync(path.join(C.DIR, 'state.db'), buf);
+        return say('restored', path.basename(String(f)), buf.length, 'bytes');
+      }
       case 'check': { const f = a.file ? path.resolve(a.file) : path.join(ROOT, 'inbox.txt'); if (!fs.existsSync(f)) throw new Error('không thấy ' + f); lock(); cleanTemp(); importAccounts(f); return say(JSON.stringify(await runCheck(c, f, Number(a.take || 250), Number(a.workers || 2), !!a.recheck))); }
       case 'queue-add': {
         lock();

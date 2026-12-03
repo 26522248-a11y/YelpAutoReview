@@ -28,7 +28,8 @@
     "peakOnly": true,
     "peakWindows": [[11, 14], [17, 22]],
     "pauseKeyword": "tạm dừng",
-    "maxJobsPerOrder": 1
+    "maxJobsPerOrder": 1,
+    "accountCooldownHours": 24
   },
   "notify": {
     "enabled": true,

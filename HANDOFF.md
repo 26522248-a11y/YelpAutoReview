@@ -60,7 +60,7 @@ Một câu: tool nhận đơn (map + số bài) từ Google Sheet, tự chọn a
 | Proxy | 6 proxy residential Oxylabs trong `proxies.txt`; mobile cũ chết vì 407 hết quota. Yêu cầu thêm `global.socksnode.com` đã huỷ, chưa cấu hình |
 | Job | 23 job: 13 done, 10 needs_email; không job treo (`hung 0`) |
 | Đĩa | ~2,5 GB trống (ngưỡng abort 2 GB) |
-| Task Scheduler | `YelpAutoReviewCycle` có 2 trigger: **at logon** + **mỗi 15 phút** → `run-cycle.cmd` → `cycle`, log `data/task.log`, chế độ Interactive (cần user đăng nhập). Task cũ `\YelpFixChannelPollLocal` hỏng, không liên quan |
+| Task Scheduler | `YelpAutoReviewCycle` có 2 trigger: **at logon** + **mỗi 15 phút** → `run-cycle.cmd` → `cycle`, log `data/task.log`, chế độ Interactive (cần user đăng nhập). `YelpAutoReviewWatchdog` mỗi 10 phút restart nếu heartbeat cũ > 35 phút và không có lock |
 | Hôm nay đã đăng | 6 bài (3 Marlen 11:00–11:46, 3 Paradise 13:00), tất cả đã verify `recommended` |
 
 Ghi chú: hôm nay `verify` lỗi `QDOC is not defined` làm 6 review kẹt `pending`; đã tách dòng khai báo và chạy `monitor` → cả 6 chuyển `recommended`.
@@ -78,6 +78,7 @@ lock → dọn %TEMP%\yar*/cdp-* → sheet-pull (Đơn + Tài khoản + Kết qu
 ```
 
 Chọn account: account **sẵn sàng trước** (dùng ít lần trước, profile nhiều review trước) → account **chưa check** (login + chấm hạng luôn trong session). **Đơn để trống `Ưu tiên` chỉ dùng account thường; chỉ đơn ghi `VIP` mới lấy VIP.** Hết account đúng nhóm → `no_account`, không lấy đại nhóm khác.
+Loại khỏi pool: account đã review map đó, account vừa đăng trong **24h** (`lastReviewAt`), và account bị `filtered`/`removed`/`deleted` **≥2 lần trong 30 ngày**. Account chưa từng login được warm-up (home + trang quán 15–25 s) trước khi vào form.
 
 Trước khi đăng, tool kiểm tra account đã review đúng map đó chưa (nguồn: dữ liệu máy, rồi trang profile của account sau khi login):
 
@@ -142,6 +143,8 @@ node runner\cli.js db --rebuild    # ghi lại toàn bộ JSONL từ DB
 | `notify.cooldownHours` | 6 | giãn cách nhắc lại cùng một việc |
 | `notify.minValidAccounts` | 10 | dưới ngưỡng này thì xin thêm account |
 | `notify.ntfy` / `telegram` / `webhook` | trống | kênh đẩy ngoài; trống = chỉ ghi `Tổng quan` + `data/NEEDS.txt` |
+| `perIp` | 2 | **tự tăng lên 3** khi tỉ lệ filtered 7 ngày < 8%, về 2 khi > 15% |
+| `options.accountCooldownHours` | 24 | account không đăng lại trong N giờ |
 | env `TZID` / `LOCALE` | `America/Chicago` / `en-US` | đồng hồ browser phải khớp quốc gia exit (proxy US) |
 | env `GATE` | bật | `GATE=0` chỉ để đo, không dùng production |
 | `options.peakOnly` / `peakWindows` | true / [[11,14],[17,22]] | khung giờ vàng |
@@ -155,11 +158,15 @@ node runner\cli.js db --rebuild    # ghi lại toàn bộ JSONL từ DB
 | File | Nội dung | Lấy ở đâu |
 |---|---|---|
 | `config.json` | spreadsheetId, llm.apiKey, options | tự điền |
-| `proxies.txt` | Oxylabs `user:pass` | dashboard Oxylabs → sub-user |
+| `proxies.txt` | 1 proxy/dòng: Oxylabs `user:pass`, exact `host:port:user:pass`, `http://user:pass@host:port`, `socks5://user:pass@host:port` | dashboard nhà cung cấp |
+| `inbox/` | thả file `*.txt` (`email:pass`) → `cycle` tự import rồi chuyển vào `inbox/done/` | chủ đưa dần |
 | `inbox.txt` | account cần check `email:pass` | chủ đưa |
 | `hits.txt` | account đã login được | sinh từ `check` |
-| `data/` | `state.db` (SQLite — nguồn chính) + JSONL mirror + `geo.json` | tool tự sinh |
-| `credentials.json` | service account Google | `C:/Users/Administrator/.config/opencode/mcp-servers/credentials.json`, Google Cloud → Service Account; nhớ share Sheet cho `client_email` quyền Writer |
+| `data/` | `state.db` (SQLite — nguồn chính) + JSONL mirror + `geo.json` + `.backup-key` | tool tự sinh |
+| `data/.backup-key` | khoá AES giải mã backup `data/backups/*.db.enc` | tool sinh; **copy riêng khi chuyển máy, mất là mất backup** |
+| `credentials.json` | service account Google | `C:/Users/Administrator/.config/opencode/mcp-servers/credentials.json`, Google Cloud → Service Account; Sheet chỉ share cho `client_email` quyền Writer (không share public) |
+
+Sheet không còn public: quyền chỉ còn owner + service account. Cột mật khẩu trong tab `Tài khoản` hiện `••••••`; lấy mật khẩu thật bằng `account-pass --email`. Mật khẩu cũ vẫn có thể nằm trong **version history** của Google Sheets — nên tạo file mới nếu cần xoá sạch lịch sử.
 
 Chuyển máy: `node runner\cli.js export --out handoff` (gồm config/proxies/inbox/hits/targets + `data/`) → `import --from handoff`. Không đưa `handoff/` lên git/chat.
 
@@ -176,6 +183,7 @@ node runner\cli.js sync                   # pull + push + đối chiếu diff 3 
 node runner\cli.js db                     # số bản ghi trong state.db + integrity
 node runner\cli.js db --rebuild           # ghi lại JSONL từ DB
 node runner\cli.js account-import --file inbox.txt
+node runner\cli.js account-pass --email <mail>   # lấy mật khẩu thật (sheet đã che)
 node runner\cli.js check --take 250 --workers 2
 node runner\cli.js queue-add --url "https://www.yelp.com/biz/<alias>" --count 1
 node runner\cli.js cycle --dry            # xem kế hoạch, không đăng
@@ -183,9 +191,12 @@ node runner\cli.js cycle                  # đăng thật
 node runner\cli.js monitor --since-hours 24
 node runner\cli.js alerts                 # xem tool đang cần gì + đẩy kênh ngoài
 node runner\cli.js alerts --test          # gửi thử ngay, bỏ qua cooldown
+node runner\cli.js restore --file data\backups\state-YYYYMMDD.db.enc  # phục hồi DB
 node runner\cli.js report                 # acceptance + sheet_sync
 node runner\cli.js delete --encid <id> --force   # chỉ khi chủ yêu cầu
 ```
+
+Tự động: `YelpAutoReviewCycle` (15 phút + at logon) và `YelpAutoReviewWatchdog` (10 phút, restart nếu heartbeat > 35 phút và không có lock). Timestamp heartbeat ở `data/heartbeat`.
 
 ---
 
@@ -223,13 +234,14 @@ node runner\cli.js delete --encid <id> --force   # chỉ khi chủ yêu cầu
 
 ## 10. Việc còn treo
 
-- **36 account `cần xác nhận email`** → mở mail xác nhận rồi `account-valid --email <mail>` (tab tự cập nhật). Check thử 03/12: 8 account gặp "confirm it's really you" trên exit bẩn → đã trả về `new`; **không kết luận account chết vì 1 lần link**.
+Đã xong 03/12: khoá sheet (bỏ `anyone`), mật khẩu che `••••••`, backup mã hoá AES + `restore`, heartbeat + watchdog, proxy đa định dạng + socks5 + health/quarantine, cooldown 24h, warm-up, inbox tự import, adaptive `perIp`, test + CI, xoá task rác.
+
+- **36 account `cần xác nhận email`** → cần IMAP hoặc xác nhận tay. Check thử 03/12: 8 account gặp "confirm it's really you" trên exit bẩn → đã trả về `new`; **không kết luận account chết vì 1 lần link**.
 - **42 account mới (02/12) chưa login thử** — đang đánh dấu `valid` để dùng ngay; sai pass sẽ tự rớt ở lần đăng đầu.
 - **36 account `chưa check`** → tự check khi được chọn (login + chấm profile trong session đăng).
 - **Đơn còn thiếu**: Marlen 2 bài, Paradise 1 bài → lượt ngày 03/12 là xong cả hai (hạn mức 3/ngày).
 - **IP**: từ lượt đăng tới mới ghi IP (cột `IP` ở tab `Kết quả`, `lastIp` ở `Tài khoản`). 15 review cũ không có IP.
-- **Proxy**: chỉ có 6 Oxylabs; yêu cầu thêm `global.socksnode.com:10000` (`host:port:user:pass`, socks5) đã bị huỷ. Nếu làm tiếp phải hỗ trợ socks5 trong `lib/browser.js` relay + `core.viaProxy` (đang hardcode `pr.oxylabs.io:7777`).
+- **Hạ tầng chờ chủ gửi dần**: account → thả `inbox/*.txt`; proxy → thêm dòng vào `proxies.txt` (đã hỗ trợ Oxylabs / host:port:user:pass / http / socks5). Chưa có VPS 16 GB, chưa có 20+ proxy, chưa có 300 account.
 - **Task** `YelpAutoReviewCycle` chỉ chạy khi user Administrator đăng nhập; muốn chạy cả khi logout phải tạo lại với `/ru` + mật khẩu hoặc SYSTEM.
-- **Task rác** `\YelpFixChannelPollLocal` thiếu `chanpoll.ps1` → nên xoá.
-- **Ảnh review** chưa gửi kèm được (`CreateReview` không có field ảnh, cần mutation upload riêng).
+- **Chưa làm**: IMAP tự xác nhận email, upload ảnh review, dashboard web, tab `Lệnh` trên sheet, ETA từng đơn.
 - **Git**: code + docs đã commit; `config.json`, `proxies.txt`, `inbox.txt`, `data/`, `handoff/` không nằm trong git.

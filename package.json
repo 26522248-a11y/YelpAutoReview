@@ -6,7 +6,9 @@
   "main": "runner/cli.js",
   "scripts": {
     "doctor": "node runner/cli.js doctor",
-    "cycle": "node runner/cli.js cycle"
+    "cycle": "node runner/cli.js cycle",
+    "test": "node --test test/*.test.js",
+    "secret-check": "node scripts/secret-check.js"
   },
   "engines": { "node": ">=22" }
 }

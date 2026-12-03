@@ -36,6 +36,8 @@ node runner/cli.js cycle
 node runner/cli.js alerts   # tool đang thiếu gì (account/proxy/mail/đĩa) + đẩy kênh ngoài
 ```
 
+Account gửi dần: thả file `email:pass` vào `inbox/*.txt`, `cycle` tự import rồi chuyển vào `inbox/done/`. `proxies.txt` nhận `user:pass`, `host:port:user:pass`, `http://…`, `socks5://…`. Account nghỉ 24h sau mỗi review (`options.accountCooldownHours`); account bị lọc/xoá 2 lần/30 ngày bị loại khỏi pool.
+
 Bỏ `--text` để DeepSeek V4.1 Flash tự sinh. Tuyệt đối không dùng văn mẫu, không copy review cũ.
 Nếu chủ đưa text thì vẫn dùng text đó (`--text`), nhưng phải cụ thể: dịch vụ, thời điểm, nhân viên, một điểm trừ nhỏ, 5–7 câu.
 Mỗi bài một account khác nhau. `--no-gen` chỉ dùng khi mọi map đã có text sẵn.

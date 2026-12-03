@@ -45,6 +45,7 @@ node runner/cli.js doctor
 | `sheet-init` | tạo tab + header + share |
 | `account-import --file inbox.txt` | nạp account mới |
 | `account-valid --email <mail>` | đánh dấu valid sau khi xác nhận email |
+| `account-pass --email <mail>` | lấy mật khẩu thật (sheet chỉ hiện `••••••`) |
 | `check --take 250 --workers 2` | chạy checker, ghi `valid/dead/unconfirmed`; bỏ qua acc đang `valid` (thêm `--recheck` để check lại) |
 | `queue-add --url <biz> [--text "..."] [--count N]` | thêm đơn; bỏ `--text` để LLM tự sinh |
 | `cycle` | pull đơn pending -> plan -> đăng -> verify -> push sheet |
@@ -53,6 +54,7 @@ node runner/cli.js doctor
 | `delete --encid <id> --force` | login đúng account và xoá review (không hoàn tác) |
 | `sync` | pull + push + đối chiếu số dòng 3 tab (diff, ok) |
 | `db [--rebuild]` | xem SQLite `data/state.db` / ghi lại JSONL mirror |
+| `restore --file <backup.enc>` | phục hồi `state.db` từ backup mã hoá (dừng cycle trước) |
 | `report` | thống kê local |
 
 `cycle` là lệnh chính. Chạy định kỳ (Task Scheduler) hoặc sau mỗi lần chủ thêm đơn.
