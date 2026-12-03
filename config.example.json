@@ -2,17 +2,14 @@
   "spreadsheetId": "",
   "credentialsPath": "C:/Users/Administrator/.config/opencode/mcp-servers/credentials.json",
   "shareEmail": "",
-  "publicRead": true,
   "perIp": 6,
   "workers": 4,
   "rating": 5,
-  "defaultProxies": "./proxies.txt",
-  "defaultAccounts": "./hits.txt",
   "llm": {
     "baseUrl": "https://opencode.ai/inference/go/openai/v1/chat/completions",
     "apiKey": "oc_sk_...",
     "model": "deepseek-v4.1-flash",
-    "temperature": 1.0,
+    "temperature": 1,
     "maxTokens": 2400
   },
   "durability": {
@@ -26,7 +23,16 @@
     "defaultRating": 5,
     "defaultPerDay": 0,
     "peakOnly": true,
-    "peakWindows": [[11, 14], [17, 22]],
+    "peakWindows": [
+      [
+        11,
+        14
+      ],
+      [
+        17,
+        22
+      ]
+    ],
     "pauseKeyword": "tạm dừng",
     "maxJobsPerOrder": 1,
     "accountCooldownHours": 24
@@ -35,9 +41,18 @@
     "enabled": true,
     "cooldownHours": 6,
     "minValidAccounts": 10,
-    "ntfy": { "url": "https://ntfy.sh", "topic": "", "token": "" },
-    "telegram": { "token": "", "chatId": "" },
-    "webhook": { "url": "" }
+    "ntfy": {
+      "url": "https://ntfy.sh",
+      "topic": "",
+      "token": ""
+    },
+    "telegram": {
+      "token": "",
+      "chatId": ""
+    },
+    "webhook": {
+      "url": ""
+    }
   },
   "sheetTabs": {
     "dashboard": "Tổng quan",

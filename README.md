@@ -60,6 +60,16 @@ node runner/cli.js doctor
 | `report` | thống kê local |
 
 `cycle` là lệnh chính. Chạy định kỳ (Task Scheduler) hoặc sau mỗi lần chủ thêm đơn.
+
+## Code map
+
+Graphify cài all-users tại `C:\graphify` (Python 3.11 + graphify v1, đã thêm vào PATH máy). Chạy:
+
+```powershell
+npm run map
+```
+
+Kết quả trong `graphify-out/`: `CODEMAP.md`, `GRAPH_REPORT.md`, `graph.html`, `graph.json`, vault `obsidian/`. Script `scripts/graphify-map.py` chỉ map code (AST, không gọi LLM) nên chạy offline.
 ## Hiệu năng và ổn định
 
 - `--workers` tự tính theo RAM trống (~1,5 GB/worker), không cần chỉnh tay.

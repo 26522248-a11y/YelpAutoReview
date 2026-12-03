@@ -114,6 +114,21 @@ node runner\cli.js db --rebuild    # ghi lại toàn bộ JSONL từ DB
 
 `sync` trả `diff` cho 3 tab và `ok: true` khi khớp tuyệt đối; lệch thì exit code 2 để dễ chặn cron.
 
+### Cấu trúc code (sau refactor 03/12)
+
+| File | Việc |
+|---|---|
+| `runner/cli.js` | router lệnh + cycle + runJobs + report/doctor |
+| `lib/model.js` | helper thuần: hạn mức ngày, giờ vàng, trạng thái, chọn worker |
+| `lib/sheet.js` | đẩy/kéo Google Sheet, dashboard tab, linkify |
+| `lib/core.js` | store, proxy/tunnel, Yelp HTTP, Sheet API |
+| `lib/browser.js` | Chrome + login + review |
+| `lib/db.js` / `lib/vault.js` / `lib/secure.js` | SQLite, backup AES, DPAPI |
+| `runner/batch-fast.js` | checker login nhanh |
+| `runner/dashboard.js` | dashboard local |
+
+Map codebase: `npm run map` (graphify, AST-only) → `graphify-out/CODEMAP.md` + `graph.html` + `obsidian/`.
+
 
 ## 4. Thời gian đăng
 
@@ -196,6 +211,7 @@ node runner\cli.js restore --file data\backups\state-YYYYMMDD.db.enc  # phục h
 node runner\cli.js secure-on              # che config.json + proxies.txt bằng DPAPI (.enc)
 node runner\cli.js secure-off             # giải mã lại để sửa tay
 node runner\cli.js dashboard --port 8787  # dashboard local (token in ra khi start)
+npm run map                              # graphify: AST map → graphify-out/
 node runner\cli.js report                 # acceptance + sheet_sync
 node runner\cli.js delete --encid <id> --force   # chỉ khi chủ yêu cầu
 ```

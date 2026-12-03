@@ -7,7 +7,6 @@ data/
 runs/
 chunks/
 *.log
-chunks/
 node_modules/
 
 # os
@@ -21,3 +20,6 @@ seed.txt
 
 handoff/
 *.zip
+
+graphify-out/
+

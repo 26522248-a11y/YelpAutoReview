@@ -8,7 +8,10 @@
     "doctor": "node runner/cli.js doctor",
     "cycle": "node runner/cli.js cycle",
     "test": "node --test test/*.test.js",
-    "secret-check": "node scripts/secret-check.js"
+    "secret-check": "node scripts/secret-check.js",
+    "map": "python scripts/graphify-map.py"
   },
-  "engines": { "node": ">=22" }
+  "engines": {
+    "node": ">=22"
+  }
 }

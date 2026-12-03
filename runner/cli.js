@@ -7,6 +7,10 @@ const C = require('../lib/core');
 const B = require('../lib/browser');
 const G = require('../lib/gen');
 const GEO = require('../lib/geo');
+const M = require('../lib/model');
+const S = require('../lib/sheet');
+const { log, hitOf, needOf, perDayOf, dayKey, hourInTz, peakWindows, inPeak, peakText, todayCount, statusText, stateText, autoWorkers, perIpNow } = M;
+const { sheetPush, sheetPullAccounts, sheetPullReviews } = S;
 const N = require('../lib/notify');
 
 const ROOT = path.join(__dirname, '..');
@@ -90,22 +94,6 @@ function args(v) {
   return o;
 }
 const say = (...a) => console.log(...a);
-const log = (stage, status, detail) => { C.append('events', { stage, status, detail }); if (process.env.VERBOSE) say(status, stage, detail || ''); };
-const hitOf = a => a.hitAt || (a.state === 'valid' ? a.checkedAt : '');
-const needOf = q => Number(q.need || 1);
-const perDayOf = q => Math.max(0, Number(q.perDay || 0));
-const dayKey = t => { const d = new Date(t || Date.now()), p = n => String(n).padStart(2, '0'); return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()); };
-const hourInTz = tz => { try { return Number(new Date().toLocaleString('en-US', { timeZone: tz, hour: '2-digit', hourCycle: 'h23' }).slice(0, 2)); } catch (e) { return new Date().getHours(); } };
-const peakWindows = c => (Array.isArray(c.options?.peakWindows) && c.options.peakWindows.length ? c.options.peakWindows : [[11, 14], [18, 22]]);
-const inPeak = (c, alias) => { if (c.options?.peakOnly === false || c.anytime) return true; const tz = GEO.get(alias)?.tz; const h = hourInTz(tz); return peakWindows(c).some(([a, b]) => h >= a && h < b); };
-const peakText = c => peakWindows(c).map(([a, b]) => `${a}–${b}h`).join(', ');
-const todayCount = alias => C.read('reviews').filter(r => r.alias === alias && r.postedAt && dayKey(r.postedAt) === dayKey()).length;
-const statusText = a => a.state === 'dead' ? 'sai mật khẩu'
-  : a.state === 'closed' ? 'tài khoản đóng'
-  : a.state === 'unconfirmed' ? 'cần xác nhận email'
-  : a.state === 'valid' ? ((a.reviewCount || 0) > 0 ? 'đã đăng ' + a.reviewCount + ' bài' : 'sẵn sàng')
-  : 'chưa kiểm tra';
-const stateText = s => ({ recommended: 'đang sống', filtered: 'bị lọc', removed: 'bị xoá', deleted: 'đã xoá', pending: 'chờ duyệt' })[s] || s || '';
 
 function lock() {
   try { const p = parseInt(fs.readFileSync(LOCK, 'utf8'), 10); process.kill(p, 0); throw new Error('đang chạy pid ' + p); }
@@ -209,158 +197,6 @@ async function sheetInit(c) {
   if (notes.length) await C.batch(c, notes).catch(() => {});
   if (c.shareEmail) { const t = await C.auth(c).catch(() => ''); if (t) await fetch('https://www.googleapis.com/drive/v3/files/' + c.spreadsheetId + '/permissions?sendNotificationEmail=true', { method: 'POST', headers: { authorization: 'Bearer ' + t, 'content-type': 'application/json' }, body: JSON.stringify({ type: 'user', role: 'writer', emailAddress: c.shareEmail }) }).catch(() => {}); }
   say('sheet ok: https://docs.google.com/spreadsheets/d/' + c.spreadsheetId + '/edit');
-}
-// Biến cột link thành hyperlink bấm được (Đơn: Link map, Kết quả: Link review).
-async function linkify(c, rows) {
-  const t = c.sheetTabs;
-  if (!t.maps && !t.reviews) return;
-  const ids = await C.tabs(c).catch(() => []);
-  const req = [];
-  const add = (tabName, col, values) => {
-    const id = ids.find(x => x.title === tabName)?.sheetId; if (id == null) return;
-    values.forEach((url, i) => {
-      if (!/^https?:\/\//.test(String(url || ''))) return;
-      req.push({ updateCells: {
-        range: { sheetId: id, startRowIndex: i + 1, endRowIndex: i + 2, startColumnIndex: col, endColumnIndex: col + 1 },
-        rows: [{ values: [{ userEnteredValue: { stringValue: url }, hyperlink: url, userEnteredFormat: { textFormat: { foregroundColor: { red: 0.06, green: 0.35, blue: 0.72 }, underline: true } } }] }],
-        fields: 'hyperlink,userEnteredFormat.textFormat(foregroundColor,underline)',
-      } });
-    });
-  };
-  if (t.maps) add(t.maps, 0, (rows.maps || []).map(r => r[0]));
-  if (t.reviews) add(t.reviews, 4, (rows.reviews || []).map(r => r[4]));
-  for (let i = 0; i < req.length; i += 60) await C.batch(c, req.slice(i, i + 60)).catch(e => say('link lỗi:', e.message));
-}
-async function sheetPush(c) {
-  if (!c.spreadsheetId) return;
-  const t = c.sheetTabs, acc = C.read('accounts'), maps = C.read('queue'), revs = C.read('reviews'), qs = C.read('queue');
-  const tab = k => t[k] || null;
-  // Tab Tài khoản: chỉ account login được (sẵn sàng / đã đăng / cần xác nhận email). Không ghi sai pass, tài khoản đóng, chưa check.
-  const rank = a => { const s = statusText(a); return s === 'sẵn sàng' ? 0 : s.startsWith('đã đăng') ? 1 : 2; };
-  const hits = acc.filter(a => a.pass && (a.state === 'valid' || a.state === 'unconfirmed')).sort((x, y) =>
-    rank(x) - rank(y) ||
-    ((y.class === 'vip') - (x.class === 'vip')) ||
-    ((y.reviewCount || 0) - (x.reviewCount || 0)) ||
-    ((y.stats?.reviews || 0) - (x.stats?.reviews || 0)) ||
-    String(x.profileName || x.email).localeCompare(String(y.profileName || y.email)));
-  const mapName = a => C.find('queue', q => q.alias === a)?.name || a;
-  const orderQ = q => q.status === 'pending' || q.status === 'running' ? 0 : q.status === 'off_peak' ? 1 : q.status === 'waiting' ? 2 : q.status === 'paused' ? 3 : 4;
-  const rows = {
-    accounts: hits.map(a => [a.email, '••••••', a.profileName || a.stats?.name || '', a.class === 'vip' ? 'VIP' : 'Thường',
-      a.stats?.reviews ?? '', a.stats?.photos ?? '', a.stats?.friends ?? '', statusText(a), a.reviewCount || 0]),
-    maps: maps.slice().sort((a, b) => orderQ(a) - orderQ(b) || String(a.name || a.alias).localeCompare(String(b.name || b.alias))).map(q => {
-      const need = needOf(q), done = q.done || 0, perDay = perDayOf(q), today = todayCount(q.alias);
-      const st = q.status === 'paused' ? 'tạm dừng'
-        : q.status === 'done' || done >= need ? 'xong'
-        : perDay > 0 && today >= perDay ? 'chờ mai'
-        : q.status === 'off_peak' ? 'chờ giờ vàng'
-        : done ? 'đang đăng' : 'chờ';
-      return [q.url || '', q.name || '', need, done, perDay || '', today, q.priority || '', q.rating || 5, q.autoText ? 'tự động' : JSON.stringify(q.texts || []), st, st === 'xong' ? '' : (q.note || '')];
-    }),
-    reviews: revs.filter(r => !r.hidden).slice().sort((a, b) => String(b.postedAt || '').localeCompare(String(a.postedAt || ''))).map(r => [mapName(r.alias), r.email || '', r.rating || '', stateText(r.state),
-      r.encid ? 'https://www.yelp.com/biz/' + r.alias + '?hrid=' + r.encid : '', r.postedAt ? C.FULL(r.postedAt) : '', r.note || '', r.ip || '']),
-  };
-  for (const k of Object.keys(rows)) if (tab(k)) await C.clear(c, tab(k), 'A2:L5000');
-  const data = Object.entries(rows).filter(([k, v]) => v.length && tab(k)).map(([k, v]) => ({ range: "'" + tab(k) + "'!A2", values: v }));
-  if (data.length) await C.putMany(c, data);
-  await linkify(c, rows);
-  const alive = revs.filter(r => !r.hidden && r.state === 'recommended').length;
-  const ready = acc.filter(a => a.state === 'valid' && !(a.reviewCount || 0));
-  const needs = N.collect(c);
-  const needRows = needs.length
-    ? needs.map(x => ['⚠️ CẦN BẠN', x.level === 'high' ? 'gấp' : 'thông tin', x.text + ' → ' + x.ask])
-    : [['✅ KHÔNG CẦN GÌ', '', 'Đủ account/proxy/đĩa để chạy.']];
-  const dash = [
-    ...needRows,
-    ['', '', ''],
-    ['Tổng dòng tab Tài khoản', hits.length, 'Bằng đúng số dòng trong tab Tài khoản (chỉ account login được).'],
-    ['   sẵn sàng', ready.length, 'Đăng nhập được, chưa đăng bài nào — dùng được ngay.'],
-    ['      trong đó VIP', ready.filter(a => a.class === 'vip').length, 'Đơn Ưu tiên = VIP sẽ lấy nhóm này trước.'],
-    ['   đã đăng bài', acc.filter(a => a.state === 'valid' && (a.reviewCount || 0) > 0).length, 'Đã đăng ít nhất 1 bài; vẫn dùng được cho quán khác.'],
-    ['   cần xác nhận email', acc.filter(a => a.state === 'unconfirmed').length, 'Yelp đòi xác nhận email; mở mail xác nhận rồi báo lại.'],
-    ['Account chưa check (không hiện ở tab)', acc.filter(a => a.state === 'new').length, 'Chưa login lần nào; tool tự login, chấm hạng rồi mới ghi vào tab Tài khoản.'],
-    ['Account lỗi / bị xoá khỏi sheet (không hiện ở tab)', acc.filter(a => ['dead', 'closed', 'removed'].includes(a.state)).length, 'Sai mật khẩu, tài khoản đóng, hoặc bạn đã xoá dòng đó khỏi tab Tài khoản.'],
-    ['Đơn đang chờ', qs.filter(q => q.status === 'pending' || q.status === 'running').length, 'Đơn trong tab Đơn còn thiếu bài so với Tổng số bài.'],
-    ['Đơn chờ mai', qs.filter(q => q.status === 'waiting').length, 'Đơn đã đủ hạn mức Bài/ngày hôm nay; tool tự đăng tiếp vào lần chạy sau.'],
-    ['Đơn chờ giờ vàng', qs.filter(q => q.status === 'off_peak').length, 'Đơn đang ngoài khung giờ cao điểm của Yelp; tool chỉ đăng trong khung đã cấu hình.'],
-    ['Đơn tạm dừng', qs.filter(q => q.status === 'paused').length, 'Đơn có chữ tạm dừng ở cột Trạng thái — tool bỏ qua.'],
-    ['Bài đang sống', alive, 'Review đang hiển thị trên Yelp (khớp tab Kết quả).'],
-    ['Bài bị lọc / xoá', revs.filter(r => !r.hidden && ['filtered', 'removed', 'deleted'].includes(r.state)).length, 'Review bị Yelp ẩn, bị Yelp xoá, hoặc đã xoá theo yêu cầu.'],
-    ['Cập nhật lúc', C.FULL(), 'Lần cuối tool ghi sheet.'],
-  ];
-  if (tab('dashboard')) { await C.clear(c, tab('dashboard'), 'A2:C300'); await C.put(c, tab('dashboard'), 'A2', dash); }
-  if (tab('log')) {
-    let from = parseInt(C.metaGet('sheet_cursor') || '0', 10) || 0;
-    const ev = C.read('events');
-    if (ev.length > from) { await C.appendRows(c, tab('log'), ev.slice(from).map(e => [C.FULL(e.ts), e.stage || '', e.status || '', String(e.detail || '').slice(0, 300)])); C.metaSet('sheet_cursor', ev.length); }
-  }
-}
-// Nhập creds Yelp từ tab Tài khoản: dòng nào có email (và pass) thì đưa vào kho local.
-// Dòng chưa có trạng thái -> 'new' (chưa check) để cycle tự login, chấm profile rồi ghi lại sheet.
-async function sheetPullAccounts(c) {
-  if (!c.spreadsheetId || !c.sheetTabs.accounts) return 0;
-  let rows = []; try { rows = await C.values(c, c.sheetTabs.accounts, 'A2:I2000'); } catch (e) { return 0; }
-  let n = 0;
-  const seen = new Set();
-  for (const r of rows) {
-    let email = String(r[0] || '').trim(), pass = String(r[1] || '').trim();
-    if (!pass && email.includes(':')) { const i = email.indexOf(':'); pass = email.slice(i + 1).trim(); email = email.slice(0, i).trim(); }
-    if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) continue;
-    seen.add(email);
-    const cur = C.find('accounts', x => x.email === email);
-    // Sheet chỉ hiện mật khẩu dạng ••••••; giá trị che không được ghi đè pass thật.
-    if (/^[•*·]+$/.test(pass) || (!pass && cur)) pass = cur.pass || '';
-    if (!cur && !pass) continue;
-    const stText = String(r[7] || '').toLowerCase();
-    const state = /xác nhận/.test(stText) ? 'unconfirmed' : /sẵn sàng|đã đăng|valid/.test(stText) ? 'valid' : '';
-    const cls = /vip/i.test(String(r[3] || '')) ? 'vip' : (/th/i.test(String(r[3] || '')) ? 'normal' : '');
-    const nums = { reviews: Number(r[4]), photos: Number(r[5]), friends: Number(r[6]) };
-    const hasStats = [nums.reviews, nums.photos, nums.friends].every(x => Number.isFinite(x));
-    if (!cur) {
-      C.upsert('accounts', x => x.email, {
-        email, pass, state: state || 'new', class: cls || 'normal', hits: 0, loginCount: 0, reviewCount: 0, sheetSynced: true,
-        ...(hasStats ? { stats: { ...nums, name: String(r[2] || ''), avatar: false, elite: false }, profileName: String(r[2] || '') } : {}),
-      });
-      n++; continue;
-    }
-    const patch = { ...cur };
-    if (pass && pass !== cur.pass) Object.assign(patch, { pass, state: 'new', hitAt: '', stats: undefined, class: 'normal' });
-    if (state && state !== cur.state) patch.state = state;
-    if (cls) patch.class = cls;
-    if (hasStats && (!cur.stats || !cur.stats.reviews)) Object.assign(patch, { stats: { ...nums, name: String(r[2] || ''), avatar: false, elite: !!(cur.stats && cur.stats.elite) }, profileName: String(r[2] || '') || cur.profileName });
-    if (!patch.sheetSynced) patch.sheetSynced = true;
-    if (JSON.stringify(patch) !== JSON.stringify(cur)) { C.upsert('accounts', x => x.email, patch); n++; }
-  }
-  // Sheet là chuẩn: account từng nằm trên sheet mà nay bị xoá khỏi sheet thì ẩn khỏi kho dùng.
-  // Chỉ áp dụng khi đọc được dữ liệu (rows > 0) để tránh xoá oan khi API lỗi/trả rỗng.
-  if (rows.length) {
-    let gone = 0;
-    for (const a of C.read('accounts')) {
-      if (a.sheetSynced && a.state !== 'removed' && a.state !== 'new' && !seen.has(a.email)) {
-        C.upsert('accounts', x => x.email, { ...a, state: 'removed', sheetSynced: false });
-        gone++;
-      }
-    }
-    if (gone) log('accounts', 'sheet_removed', { n: gone });
-  }
-  if (n) log('accounts', 'sheet_pull', { n });
-  return n;
-}
-// Sheet là chuẩn cho tab Kết quả: dòng bị xoá trên sheet thì ẩn khỏi local, không đẩy lại.
-async function sheetPullReviews(c) {
-  if (!c.spreadsheetId || !c.sheetTabs.reviews) return 0;
-  let rows = []; try { rows = await C.values(c, c.sheetTabs.reviews, 'A2:H2000'); } catch (e) { return 0; }
-  if (!rows.length) return 0;
-  const seen = new Set();
-  for (const r of rows) { const m = String(r[4] || '').match(/hrid=([A-Za-z0-9_-]{10,})/); if (m) seen.add(m[1]); }
-  if (!seen.size) return 0;
-  let n = 0;
-  for (const r of C.read('reviews')) {
-    const hidden = !seen.has(r.encid);
-    if (!!r.hidden !== hidden) { C.upsert('reviews', x => x.encid, { ...r, hidden }); n++; }
-  }
-  if (n) log('reviews', 'sheet_sync', { n });
-  return n;
 }
 async function sheetPull(c) {
   if (!c.spreadsheetId) return 0;
@@ -759,15 +595,6 @@ function apply(r) {
   }
   log('post', r.ev, { email: r.email, alias: r.alias, encid: r.encid, code: r.code });
 }
-function perIpNow(c) {
-  const base = Math.max(1, Number(c.perIp || 2));
-  const cut = Date.now() - 7 * 864e5;
-  const rev = C.read('reviews').filter(r => r.postedAt && new Date(r.postedAt).getTime() > cut);
-  if (rev.length < 8) return base;
-  const bad = rev.filter(r => ['filtered', 'removed', 'deleted'].includes(r.state)).length;
-  const rate = bad / rev.length;
-  return rate > 0.15 ? 2 : rate < 0.08 ? Math.min(3, base + 1) : base;
-}
 async function runJobs(c, jobs, mock) {
   if (mock) { for (const j of jobs) { await C.sleep(80); apply({ ...j, ev: 'created', encid: Buffer.from(j.jobId + Date.now()).toString('base64url').slice(0, 22), ip: 'mock' }); } return; }
   const px = proxies(); if (!px.length) throw new Error('proxies.txt rỗng');
@@ -826,12 +653,6 @@ async function verifyList(list, mock) {
     } catch (e) { log('verify', 'error', e.message); }
   }
 }
-function autoWorkers(c) {
-  if (process.env.WORKERS) return +process.env.WORKERS;
-  const free = os.freemem() / 1e6;
-  return Math.max(1, Math.min(c.workers || 4, Math.floor(free / 1200)));
-}
-
 // ---------- cycle ----------
 // Tab Lệnh: chủ chọn 1 lệnh, cycle kế tiếp chạy rồi ghi kết quả.
 async function runCommands(c) {
