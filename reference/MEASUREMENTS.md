@@ -140,3 +140,20 @@ Magic noise 0-11 %; retry, never report as `link`. See `testpace/ENC-BYPASS.md` 
 The 300-row run shows the failure mode: after ~158 POSTs the page/csrf goes stale and the
 encoded path increasingly lands on the magic-link handler. `RELOAD_EVERY=100` rehydrates the
 page and keeps the tail clean (250-row run: 1 retry in 250, 0 unknown).
+
+## Magic-link rate (2026-12)
+
+Denominator = POSTs. `link` excludes `validated` (`require_link` is set even when the password was compared).
+
+| Configuration | Posts | Link | Rate |
+|---|---|---|---|
+| Mobile IPv6 exits, no gate, 250-row chunk | 65 | 60 | 92% |
+| Mobile IPv4 exit, no gate, 3 rows | 3 | 0 | 0% |
+| Gated exits, pilot chunk | 46 | 4 | 8.7% |
+| Gated exits, main chunk | 66 | 6 | 9.1% |
+| Gated exits, partial chunk | 23 | 5 | 21.7% |
+| All gated sessions combined | 135 | 15 | 11.1% |
+| Exact-username HTTP proxy (US, Denver clock), 10 rows | 10 | 0 | 0% |
+
+The 0% row is a single clean US exit with `TZID=America/Denver`; 3 of 10 rows were valid sessions, 7 were
+server-compared wrong passwords. The 21.7% row is a 23-POST partial sample and is not a stable estimate.

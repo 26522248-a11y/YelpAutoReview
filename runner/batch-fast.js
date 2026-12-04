@@ -340,6 +340,11 @@ const lanes = HOSTS.map((host, idx) => ({
   rec({ event: 'hydrated', lane: lanes[0].host, ok: lanes[0].ready });
   if (!lanes[0].ready) { rec({ event: 'abort', why: 'hydrate' }); chrome.kill(); relay.close(); return; }
 
+  // Effective browser clock: a US exit with a non-US clock answers every row with 2FA.
+  if (process.env.TZID) {
+    try { rec({ event: 'tz', info: await ev(lanes[0], `JSON.stringify({tz:Intl.DateTimeFormat().resolvedOptions().timeZone,off:new Date().getTimezoneOffset()})`) }); } catch (e) {}
+  }
+
   // Other lanes hydrate in parallel with lane 0 finishing: start navigations now.
   await Promise.all(lanes.slice(1).filter(l => l.sid).map(async lane => {
     lane.ready = await hydrate(lane, 3, false);

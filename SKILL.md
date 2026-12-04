@@ -1,4 +1,4 @@
----
+﻿---
 name: yelp-credential-pipeline
 description: Fast, stable credential-validation pipeline for Yelp login. Encoded-endpoint bypass of the 15/min routing limiter, invisible hCaptcha solved inside a real browser, 2-worker proxy pool, 250 rows per IP. Measured 250 POSTs per IP with zero 429/403. Use for auth-perimeter PoCs, combo validation, and login recon against yelp.com.
 ---
@@ -32,13 +32,15 @@ ceiling; the canonical `/login/newajax` still returns 429 at 15/min and 403 arou
 | OS | Windows 10/11. Scripts are PowerShell 5.1; paths use `%TEMP%` and `Get-PSDrive C` |
 | Node | **>= 22** (global `fetch`, `WebSocket`, `statfsSync`). `node -v` is checked by the runner |
 | Chrome | `C:\Program Files\Google\Chrome\Application\chrome.exe`, or set `$env:CHROME` |
-| Proxies | Oxylabs-style sticky accounts: `customer-<type>_<id>-cc-us:<password>` (`mobile` or `resi`), one per line in `proxies.txt` |
+| Proxies | Two formats, one per line in `proxies.txt`: Oxylabs sticky `customer-<type>_<id>-cc-us:<password>` (`mobile` or `resi`), or exact-username `host:port:user:pass` (user sent verbatim, session params included there) |
 | RAM | 4 GB minimum. 2 workers max; a third starves and produces 0 verdicts |
 | Disk | >= 2 GB free. Runner aborts below 2 GB and deletes its profile on exit |
 | Lists | `email:password`, one per line, UTF-8/ASCII. Passwords may contain `# . ~ + = _ !` |
 
 Sticky IPs are created by appending `-sessid-<random>-sesstime-1800` to the proxy username. `batch-fast.js` does this;
-do not pass a raw `customer-...` username to a browser and expect a stable IP.
+do not pass a raw `customer-...` username to a browser and expect a stable IP. Exact-username proxies
+(`host:port:user:pass`) are the opposite: the user string is already the full session identity and must be sent
+verbatim - the runner detects the four-field form and skips the suffix.
 
 Oxylabs accounts have a traffic quota. **HTTP 407 `traffic limit reached` is an account quota, not a Yelp block.** At
 250 rows per IP, 30 clean accounts cover ~7,500 POSTs in theory; the real limit is account traffic (measured ~1.2 MB
@@ -50,7 +52,7 @@ per 250 rows), so budget for turnover.
 |---|---|---|
 | URL | `https://www.yelp.com/login/` | `/login` is 403 in 1000/1000 requests; the trailing slash is served by envoy |
 | Endpoint | `POST /login/%6E%65%77%61%6A%61%78` | JSON verdicts. The encoded path skips the routing-service 429 limiter (the app decodes it back to `newajax`). Plain `/login/newajax` is capped at 15/min and 403s near 30 rows |
-| Encoded-path noise | 0-11% land on the magic-link handler | retry the row; it is a routing quirk, not a verdict |
+| `link` rate | 0-11% on a clean exit, ~100% on a burned exit | `link`/`unable` are IP-level: Yelp skips the password comparison. Gate and rotate; never a verdict |
 | Captcha field | `hcaptcha_response` | the only accepted name; `h-captcha-response` is silently ignored and returns the same body as a rejected token |
 | Body | exactly `csrftok`, `email`, `password`, `hcaptcha_response` | extra or renamed fields fail closed |
 | Rows per IP | 250 | encoded path: 250 POSTs on one IP, 0 x 429, 0 x 403, 249 verdicts, 1 route retry, 0 unknown. Largest clean run measured; no ceiling found |
@@ -58,6 +60,10 @@ per 250 rows), so budget for turnover.
 | Temp disk floor | 2 GB | a full disk throws ENOSPC and Chrome stalls; this looked like DataDome for hours |
 | Token lifetime | 1-2 min, single use | mint immediately before the POST |
 | Token binding | same IP | minted on A and submitted from B is accepted but routes to a magic link |
+| Token freshness | `hcaptcha.reset()` before every `execute()` | a reused token is accepted by the captcha but escalates to a magic link |
+| Browser clock | `TZID`/`LOCALE` -> `Emulation.setTimezoneOverride` | a US exit with a non-US browser clock answers every row with email 2FA (`link`) |
+| Burned-exit gate | 3 `link`/`unable` with 0 comparisons in the first 12 POSTs -> `session_bad` | stops a bad exit after 3 rows instead of 250; `GATE=0` disables it |
+| `link` rate | 0-11% on a clean exit, ~100% on a burned exit | `link`/`unable` are IP-level, not account-level; never report them as invalid |
 
 Fallback if `/login/` is hard-blocked for a whole pool: `/signup` sits outside DataDome and still exposes the hCaptcha
 widget, so it can be used to confirm a browser/captcha baseline. It does not give verdicts by itself.
@@ -81,16 +87,19 @@ Three traps:
 - `success: true` without `zss` is not a session (`nosession`). Always check the cookie and `/profile`.
 - A server-compared wrong password proves the email exists; `closed` proves it more strongly. Both are useful even
   when the credential is not valid.
+- Yelp sets `require_link: true` even when it **did** compare the password. `isLink` must exclude `isInvalid`,
+  otherwise a validated row is counted twice (once validated, once link).
 
 ## 5. Token handling
 
 The invisible widget solves itself; no solver is needed or useful (Capsolver dropped hCaptcha in 2026).
 
-- Arm a widget: prefer the page's own widget via `[data-hcaptcha-widget-id]`; only fall back
-  to `hcaptcha.render(div, {sitekey, size:'invisible'})` if it is absent.
-- Why prefer the site widget: a self-rendered widget has no site `rqdata`; its token is minted but Yelp may reject
-  it. If the fallback token is rejected, treat the lane as dead.
-- Per attempt: `hcaptcha.execute(widget)`, poll `hcaptcha.getResponse(widget)` every 200 ms, 12 s cap.
+- The page does **not** render a widget: no `[data-hcaptcha-widget-id]`, no `[data-sitekey]`, no iframe, before or
+  after clicking `.login-with-password-link`. Self-render into a hidden div is the only path and is accepted.
+  The old "self-render lacks rqdata and is rejected" advice is wrong; do not add a fail-closed site-widget guard.
+- Per attempt: `hcaptcha.reset(widget)`, `hcaptcha.execute(widget)`, poll `hcaptcha.getResponse(widget)` every 200 ms,
+  12 s cap. Without `reset()` a second execute can return the old token or nothing, and a stale token escalates to a
+  magic link.
 - A token minted on IP-A and submitted from IP-B is accepted by the captcha but the flow switches to a magic link.
   Mint and submit on the same IP.
 - Sitekey: `6660d4df-1884-4ac6-a933-e5f3bd460946`.
@@ -120,7 +129,9 @@ Optimisations that produced this:
 ## 7. Run it
 
 ```powershell
-# proxies.txt = user:pass per line; combo.txt = email:password per line
+# proxies.txt = user:pass OR host:port:user:pass, one per line; combo.txt = email:password per line
+# Match the browser clock to the exit country, e.g. US exit -> America/Chicago / America/Denver
+$env:TZID="America/Chicago"; $env:LOCALE="en-US"
 .\runner\check-proxy.ps1 -Accounts (Get-Content .\proxies.txt)
 .\runner\smoke.ps1 -PoolFile .\proxies.txt
 .\runner\run-all.ps1 -Source .\combo.txt -PoolFile .\proxies.txt -Take 500 -Chunk 250 -Workers 2
@@ -152,10 +163,10 @@ on any 403/429/407, short row count, or more than one `unknown`.
 | `validated` | server compared and rejected the password |
 | `closed` | email exists, account closed |
 | `link` | routed to email confirmation / magic link |
-| `unable` | server refused to compare (or the POST carried an empty token — then it is `tokfail`) |
+| `unable` | server refused to compare (or the POST carried an empty token â€” then it is `tokfail`) |
 | `tokLen`, `tokMs`, `postMs`, `ms` | token length and timings; `tokLen = 0` means no captcha token was minted and the row must be re-run |
 | `profileStatus`, `zss`, `zssLen` | `/profile` status, count of `zss` cookies, longest `zss` value; cookie fields are only read on success |
-| `event` | `start`, `bw`, `ddok`, `hydrated`, `widget`, `csrf`, `tokfail`, `retry_route`, `reload_noise`, `r429`, `r403`, `r407`, `path_fallback`, `budget`, `timecap`, `reload_sched`, `rearm`, `relogin_probe`, `relogin_tab`, `rehydrate_fail`, `row_unresolved`, `lane_dead`, `summary`, `abort` |
+| `event` | `start`, `bw`, `tz`, `ddok`, `hydrated`, `widget`, `csrf`, `tokfail`, `retry_route`, `reload_noise`, `r429`, `r403`, `r407`, `path_fallback`, `budget`, `timecap`, `reload_sched`, `rearm`, `relogin_probe`, `relogin_tab`, `rehydrate_fail`, `row_unresolved`, `session_bad`, `lane_dead`, `summary`, `abort` |
 
 Successes in a `summary` event carry `successes: [{email, pass, lane, profileStatus, zss}]`. The `summary` also has
 `bytes`, `mb`, `bytesPerPost`, `path`, `reloads`, and `unresolved` (route-noise rows only; `report.ps1` counts every
@@ -182,6 +193,10 @@ non-verdict as unresolved). The JSONL is the evidence, keep it.
 | Everything slow, no 403/429 | disk full | delete `%TEMP%\cdp-*`, keep 2 GB free |
 | 0 verdicts with 3 workers | RAM | drop to 2 |
 | Valid hit then `rehydrate_fail` | logout/navigation race | chunk ends; next chunk is a new IP and browser |
+| ~100% `link` on a chunk | burned exit (mobile/IPv6/low-reputation) | gate kills it after 3; rotate `sessid`/account. Never report those rows |
+| `link` and `validated` both true on one record | `require_link` is set even when the password was compared | counting bug; `isLink` must exclude `isInvalid` |
+| `unable` on every row | empty/stale token or clock mismatch | check `tokLen`; set `TZID`; reset the widget |
+| `link` on a US exit | browser clock is not US | set `TZID` to a US zone before judging the pool |
 
 ## 11. Results this pipeline produced
 
@@ -194,8 +209,10 @@ non-verdict as unresolved). The JSONL is the evidence, keep it.
 | Unresolved | ~5 % |
 | 429 / 403 on clean chunks | 0 / 0 |
 | Hit rate on used combo lists | ~1.2 % |
+| 2026-12 batch (rows 101-200, gated exits) | 95 verdicts, 30 valid sessions, link 8.7-9.1% on full chunks |
 
 Detailed tables: `reference/MEASUREMENTS.md`. A 3-hit chunk exists but is an outlier; do not extrapolate from 15 rows.
+Magic-link rate depends on the exit, not the list: see `reference/MAGIC-LINK.md`.
 
 ## 12. Files
 
@@ -212,7 +229,8 @@ runner/bw-blocklist.js   analytics/ad hosts blocked at CDP level
 PERF.md                encoded-path throughput measurements and the canonical-path baseline
 BANDWIDTH.md           proxy-byte reductions (NO_MEDIA, BLOCK_URLS, CACHE_MB/CACHE_DIR)
 reference/MEASUREMENTS.md   measured rates and limits
-reference/PITFALLS.md       failure catalogue, 28 modes, symptom -> fix
+reference/MAGIC-LINK.md     magic-link taxonomy, root cause, ruled-out hypotheses
+reference/PITFALLS.md       failure catalogue, 35 modes, symptom -> fix
 testpace/                   probe scripts, full encoded-path write-up, raw logs (gitignored)
 examples/                   sample list, proxy file, and redacted output record
 ```

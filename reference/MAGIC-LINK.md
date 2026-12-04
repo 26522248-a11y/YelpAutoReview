@@ -144,9 +144,9 @@ which reads exactly like a burned exit.
 ## 6. Decision tree when link > 11%
 
 1. Check `event:"tz"` in the chunk log. Not a US zone with US exits? Stop; fix `TZID`.
-2. Check `event:"exitip"` if present (or probe the same `sessid`
-   with `curl -x pr.oxylabs.io:7777 -U '<user>-sessid-<id>-sesstime-600:<pass>'
-   https://ip.oxylabs.io/location`). Is it IPv6? Rotate the `sessid` or the account.
+2. Check `event:"exitip"` when the worker emits it (the runbook worker does; this one does not - probe the same
+   `sessid` instead) with `curl -x pr.oxylabs.io:7777 -U '<user>-sessid-<id>-sesstime-600:<pass>'
+   https://ip.oxylabs.io/location`. Is it IPv6? Rotate the `sessid` or the account.
 3. Per-session link rate: if one session is ~100% and others are ~5%, that session is burned.
    The gate should already have killed it; if it did not, the first rows were comparisons and
    the exit degraded later - rotate.

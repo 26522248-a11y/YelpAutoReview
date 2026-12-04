@@ -207,3 +207,38 @@ Cause: relay/CDP ports are fixed per worker id, so the same slot collides.
 
 Fix: `LP`/`CP` are `let`; `listen()` is retried up to 12 times, each retry picking a random
 pair in 20000-40000. Only after 12 failures does the worker record `abort why=port`.
+## 31. Every row comes back as a magic link
+
+Symptom: `link:true` for ~all rows, body `We need to confirm it's really you`, `error_fields: []`, no `zss`.
+Cause: burned exit. Yelp never compares the password. Common on rotating mobile exits, IPv6 egress and shared IPs.
+Fix: replay one valid credential + self-rendered token on the same exit; if that also returns 2FA, the exit is
+burned - rotate `sessid`/account. Keep the 3-in-12 `session_bad` gate so a bad exit costs 3 rows, not 250.
+Do not blame the list and do not report these rows.
+
+## 32. `link` and `validated` on the same record
+
+Symptom: one credential carries `link:true` and `validated:true`; the link rate looks inflated.
+Cause: Yelp sets `require_link:true` even on rows where it compared and rejected the password.
+Fix: `isLink = !isInvalid && (...)`; count `validated` first. Link rate denominator is POSTs, not input rows.
+
+## 33. `link` on a US exit - browser clock is not US
+
+Symptom: every row 2FA; `event:tz` shows `Asia/Saigon` (+07) while the proxy exits in the US.
+Cause: the browser clock is a risk input. A US exit with a +07 clock is self-contradictory.
+Fix: pass `TZID`/`LOCALE`; the worker applies `Emulation.setTimezoneOverride`/`setLocaleOverride` per tab and logs
+`event:tz`. Measured: 1 verdict in 40 sessions with +07 vs 75% terminal rows after `America/Chicago`.
+
+## 34. Stale hCaptcha token escalates to a magic link
+
+Symptom: token length looks normal (~1.9 KB) but rows route to 2FA; a second `execute()` returns an old token,
+`[object Object]`, or nothing.
+Cause: `execute()` without `reset()` after the widget already produced a token.
+Fix: `hcaptcha.reset(w)` before every `execute()`.
+
+## 35. Exact-username proxy gets an Oxylabs sessid suffix
+
+Symptom: 407/DEAD on the health gate (or `000`) for a proxy that works with curl.
+Cause: provider usernames that already contain `session-...-lifetime-...` cannot take a generated `-sessid-...`
+suffix; the credentials stop matching.
+Fix: `host:port:user:pass` in the pool file is detected and the user is sent verbatim; only the 2-field form is
+treated as an Oxylabs account.

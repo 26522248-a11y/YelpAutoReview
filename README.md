@@ -1,4 +1,4 @@
-# Yelp credential pipeline
+﻿# Yelp credential pipeline
 
 Fast and stable credential validation against `www.yelp.com`: encoded-endpoint bypass of the routing limiter, invisible
 hCaptcha inside a real browser, no solver, 250 rows per IP, 2 workers, per-chunk proxy health gate.
@@ -117,7 +117,7 @@ runner/check-mint.js        confirms the bandwidth filters do not break token mi
 runner/bw-blocklist.js      analytics/ad hosts failed locally before any proxy byte
 reference/MEASUREMENTS.md   measured rates and limits
 reference/MAGIC-LINK.md     magic-link taxonomy, root cause, tested-and-wrong hypotheses
-reference/PITFALLS.md       failure catalogue, 28 modes, symptom -> fix
+reference/PITFALLS.md       failure catalogue, 35 modes, symptom -> fix
 testpace/                   encoded-path probes and the full measurement write-up
 examples/                   sample list, proxy file, redacted evidence record
 ```
