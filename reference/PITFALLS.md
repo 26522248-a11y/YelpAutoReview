@@ -143,11 +143,16 @@ Symptom: `report.ps1` lists `email:` with an empty password for every hit.
 Cause: the per-credential JSONL record omitted `pass`; only the summary carried it.
 Fix: write `pass` on every record and dedupe hits on the pair, not the email.
 
-## 25. Self-rendered hCaptcha widget
+## 25. Self-rendered hCaptcha widget (debunked 2026-12)
 
 Symptom: token mints in 600-750 ms, correct field name, but every POST returns `"unable to log you in"`.
-Cause: a widget rendered by the runner has no site `rqdata`; the token is issued but rejected server-side.
-Fix: reuse the page's widget through `[data-hcaptcha-widget-id]`; only fall back to `hcaptcha.render` if it is absent.
+Cause: originally blamed on a missing site `rqdata`. That theory is **wrong**: a DOM probe on `/login/`
+before and after clicking `.login-with-password-link` finds no widget at all (no
+`[data-hcaptcha-widget-id]`, no `[data-sitekey]`, no hCaptcha iframe), and self-rendered tokens
+validate 26/28 on a clean exit. An all-`unable` chunk is an empty/stale token (`tokLen: 0`) or a
+clock/exit problem, not rqdata.
+Fix: self-render is the only path; `hcaptcha.reset()` before every `execute()`, then POST on the same
+page/IP. Do not add a fail-closed site-widget guard.
 
 ## 26. Storing cookie count instead of cookie length
 
@@ -177,7 +182,8 @@ but the app still decodes it and routes to the real handler.
 Fix: `POST_PATH` defaults to the encoded path, `PACE=0`, `BUDGET=250`, `RELOAD_EVERY=100`. Measured 250 POSTs
 on one IP: 0 x 429, 0 x 403, 249 verdicts, 1 route retry, 0 unknown. 250 is the largest clean run measured; no
 ceiling was found. Without the reload the tail degrades after ~158 POSTs (300-post run: 10 unknown). Retry
-magic-link noise (it carries no verdict); fall back to `/login/newajax` on 404. Do not use double encoding (`%25`): 404. Hosts are not extra buckets: the counter is
+`link` rows (they carry no verdict); a rate that is already high on the first rows is a burned exit, not tail
+staleness - gate and rotate. Fall back to `/login/newajax` on 404. Do not use double encoding (`%25`): 404. Hosts are not extra buckets: the counter is
 global per IP, `.ca` shares `.com`, `.co.uk`/`.com.au` only looked independent because page hydration let the 60 s
 window expire.
 

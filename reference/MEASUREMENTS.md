@@ -127,7 +127,8 @@ avg `tokMs` 1601, `avgPostMs` 1164, 15/15 real verdicts, 0 `unable`, 0 403, 0 42
 
 Control order: 20 encoded POSTs first, then canonical -> canonical 200 (not counted). Burn canonical to 429,
 then 5 encoded POSTs -> all 200. Correct password on the encoded path -> `success:true`, `/profile` 200.
-Magic noise 0-11 %; retry, never report as `link`. See `testpace/ENC-BYPASS.md` for the full matrix.
+Magic-link 0-11 % on a clean exit, ~100 % on a burned one; it is an IP-level answer, never a verdict
+(see the 2026-12 table below). See `testpace/ENC-BYPASS.md` for the full matrix.
 
 ## Runner end-to-end on the encoded path (2026-11-23)
 
@@ -137,9 +138,10 @@ Magic noise 0-11 %; retry, never report as `link`. See `testpace/ENC-BYPASS.md` 
 | 250-row, reload every 100 | 250 | 249 | 1 | 0 | 0 | 0 | 487 s | 1.2 MB |
 | 300-row, reload off | 303 | 232 | 61 | 10 | 0 | 0 | 739 s | 1.0 MB |
 
-The 300-row run shows the failure mode: after ~158 POSTs the page/csrf goes stale and the
-encoded path increasingly lands on the magic-link handler. `RELOAD_EVERY=100` rehydrates the
-page and keeps the tail clean (250-row run: 1 retry in 250, 0 unknown).
+The 300-row run shows the tail failure mode: after ~158 POSTs the page/csrf goes stale and the
+retry/route rate rises. `RELOAD_EVERY=100` rehydrates the page and keeps the tail clean (250-row
+run: 1 retry in 250, 0 unknown). A link rate that is already high on the **first** rows is not
+staleness - it is the exit; see the magic-link table below.
 
 ## Magic-link rate (2026-12)
 

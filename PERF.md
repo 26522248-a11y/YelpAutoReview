@@ -16,9 +16,9 @@ it, but does not match the limiter:
 | `/login/%6E%65%77%61%6A%61%78` probe | 71 | 0 x 429, 0 x 403; 62 incorrect, 8 magic-link noise, 1 success |
 | `/login/%6E%65%77%61%6A%61%78` runner | 250 | 0 x 429, 0 x 403; 249 validated, 1 route retry, 0 unknown |
 
-- **Magic noise**: 0-11 % of encoded POSTs land on the magic-link handler ("We had some
-  trouble sending a login link"), depending on the IP/route. That is a routing quirk, not a
-  verdict: retry the row.
+- **Magic link**: 0-11 % on a clean exit, ~100 % on a burned one. It is an **IP-level**
+  answer - Yelp skips the password comparison - not a routing quirk. Gate the exit after 3
+  link/unable rows and rotate; never count it as a verdict. See `reference/MAGIC-LINK.md`.
 - **Success verified**: correct password on the encoded path returned `success:true` and
   `GET /profile` 200.
 - **DataDome**: the old 403-at-32 cap did not appear on the encoded path. 250 POSTs on one
