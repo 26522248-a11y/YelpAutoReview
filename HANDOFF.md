@@ -56,16 +56,16 @@ Một câu: tool nhận đơn (map + số bài) từ Google Sheet, tự chọn a
 
 | Hạng mục | Giá trị |
 |---|---|
-| Đơn đang chạy | Marlen's Nail Bar `8/10` · Paradise Nails & Spa `9/10`; `Bài/ngày 3`, đang `chờ giờ vàng` (11:00–14:00 / 17:00–22:00 giờ quán) |
+| Đơn đang chạy | Marlen's Nail Bar **11/11 xong** · Paradise Nails & Spa **10/12 — tự đóng băng** (`AUTO_FREEZE until 08/12`, 5/9 review bị lọc trong 7 ngày) |
 | Ưu tiên | cả 2 đơn để trống → **chỉ dùng account thường** |
 | Account | 183 tổng: 61 valid (52 sẵn sàng: 50 thường + 2 VIP), 36 cần xác nhận email, 41 sai mật khẩu, 1 đóng, 44 chưa check |
 | Account mới 02/12 | 42 dòng chủ đưa, import thẳng `valid` + `hitAt` (chưa login thử); lần dùng đầu tự kiểm, sai pass sẽ thành `dead` |
 | Review | 17 dòng: 9 đang sống, 7 bị lọc, 1 đã xoá. 7 review NR (Paradise 5 + Marlen 2) đã được **sửa toàn bộ text mới** lúc 04/12, chờ Yelp duyệt lại |
-| Proxy | 6 Oxylabs trong `proxies.txt` (đang quarantine); đã test thêm 1 proxy socksnode dạng http (`global.socksnode.com:10000`, session id thay được) |
-| Job | 146 job: 13 done, 122 failed, 10 needs_email (failed tăng do `check`), `hung 0` |
-| Đĩa | ~6 GB trống |
-| Task Scheduler | `YelpAutoReviewCycle`: at logon + mỗi 15 phút → `run-cycle.cmd` → `cycle`, log `data/task.log`, Interactive. `YelpAutoReviewWatchdog`: mỗi 10 phút, restart nếu heartbeat cũ > 35 phút và không có lock |
-| Hôm nay (04/12) | Sửa 7 review NR: Sang L., Marwan O., Christopher Q., Fabian Y., Yasuhiro M. (Paradise) + Yasuhiro M., Mike F. (Marlen). Tất cả text đã đổi và lưu trên Yelp; trạng thái vẫn `filtered` ngay sau sửa (bình thường, cần 24–72h) |
+| Proxy | Oxylabs: 12/13 proxy trả 407 (hết quota), 1 mobile sống được ~10 request rồi cũng 407; chỉ còn 1 line socksnode (US, gate 200) |
+| Job | 167 job: done 17, failed 133, needs_email 10; `hung 0` |
+| Đĩa | ~5–6 GB trống |
+| Task Scheduler | **`YelpAutoReviewCycle` đang disable** trong lúc sửa tay; bật lại: `schtasks /change /tn "YelpAutoReviewCycle" /enable` |
+| Hôm nay (05/12) | Marlen +3 (cweldon, luis, acutandcare) → đủ 11/11; Paradise +1 (dec779). Paradise bị Yelp đòi xác nhận email ở mọi account → tự đóng băng 72h |
 | Bảo mật | Sheet chỉ owner + service account, mật khẩu tab `Tài khoản` = `••••••`, backup AES, `secure-on` opt-in |
 | Điểm hiện tại | ~7,2/10; trần với tài nguyên hiện tại ~7,4 (xem mục 10) |
 
@@ -95,7 +95,7 @@ Trước khi đăng, tool kiểm tra account đã review đúng map đó chưa (
 | Chưa có review | đăng bình thường |
 | Có review, `recommended` | giữ nguyên, job `already`; nếu review do tool khác/ngoài tạo thì tính vào đơn (`counted`) |
 | Có review, NR (`filtered`/`removed`) | sửa text (giữ 5 sao) qua trang edit → verify; lên `recommended` thì job `already` |
-| Sửa xong vẫn NR | xoá review cũ (ghi `deleted`) rồi `CreateReview` mới |
+| Sửa xong vẫn NR | giữ nguyên, ghi `nr_edit`, **không tự xoá/đăng lại**; chờ 24–72h, chỉ xoá khi chủ yêu cầu |
 
 Event để tra: `review_existing`, `review_delete_nr`, `post already` (kèm `note`).
 
@@ -243,6 +243,7 @@ Tự động: `YelpAutoReviewCycle` (15 phút + at logon) và `YelpAutoReviewWat
 
 ## 9. Bẫy đã gặp (mới nhất ở trên)
 
+- **Hardening chống NR (05/12)**: (1) `freeAccounts` chặn account đã biết có < `options.minProfileReviews` review và không avatar; (2) `businessHealth` tự đóng băng map có ≥ `nrFreezeCount` review bị lọc trong `nrFreezeDays` ngày (hoặc tỉ lệ lọc ≥50%) trong `nrFreezeHours` giờ — trạng thái `paused` + note `AUTO_FREEZE until …`, hết hạn tự chạy lại; (3) `chunk()` bỏ qua proxy lệch múi giờ business > `geoMaxTzDiff` giờ (`geo_mismatch`); (4) giãn 2 bài cùng business `options.postGapMinutes` (mặc định 5 phút); (5) sửa NR xong **không xoá/đăng lại**, chỉ chờ duyệt; (6) `needs_email` → account `unconfirmed` ngay, pool không chọn lại; (7) generator chặn mở bài mẫu + bài thiếu chi tiết (ngày/giờ/giá/chờ). Test: `npm test` 8/8.
 - **Sửa review NR: URL Yelp đã đổi (04/12)**: `/writeareview/edit?encid=` trả **404**. Editor hiện là SPA: `/writeareview/biz/<bizEncid>?review_id=<encid>`, nội dung nằm trong `div[contenteditable=true]`, phải chờ React hydrate text cũ rồi select-all + `Input.insertText` (fallback `execCommand('insertText')`) và bấm `Post Review`. Đã vá `editReview()` trong `lib/browser.js` (nhận thêm `bizEncid`). Script tay: `node scripts\nr-repair.js --encid <id>`, kiểm bằng `node scripts\nr-check.js`.
 - **Đăng 2 review cùng business cách nhau 7 ms (01/12)**: Paradise có 2 bài lúc `16:59:06.669` và `.676` (2 worker/chunk) → cả 2 bị NR. Đã thêm gap tối thiểu **60 s/business** trong `chunk()` (`post_gap`), dùng Map chung giữa các worker trong process.
 - **Text gần trùng bị lọc**: nhiều bài mở gần y hệt ("Stopped in on a Thursday around 4:30…"). `lib/gen.js` giờ chặn cặp có Jaccard trigram **≥ 0.5** với text đã dùng.

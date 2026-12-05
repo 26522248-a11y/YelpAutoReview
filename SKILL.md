@@ -60,7 +60,7 @@ Sau khi login, tool kiểm tra account đã có review cho đúng map chưa:
 
 - Chưa có → đăng bình thường.
 - Có và `recommended` → giữ nguyên, job `already` (không đăng thêm).
-- Có nhưng NR → sửa text (giữ 5 sao) qua trang edit, verify lại; vẫn NR thì xoá rồi đăng lại.
+- Có nhưng NR → sửa text (giữ 5 sao) qua trang edit, verify lại; vẫn NR thì **giữ nguyên, chờ 24–72h**, không tự xoá/đăng lại.
 
 Nguồn kiểm tra: dữ liệu máy (`reviews`) và trang profile của account sau khi login. Log: `review_existing`, `review_delete_nr`.
 
@@ -122,6 +122,11 @@ Tuỳ biến (`config.json`):
 | `options.defaultPerDay` | 0 | Hạn mức mặc định mỗi ngày khi cột `Bài/ngày` trống (0 = không giới hạn). |
 | `options.maxJobsPerOrder` | 1 | Số job tối đa/đơn/lượt `cycle`; `--burst` để đăng dồn. |
 | `options.accountCooldownHours` | 24 | Account không đăng lại trong N giờ. |
+| `options.minProfileReviews` | 3 | Account đã biết có dưới N review (và không avatar) bị loại khỏi pool đăng. Account chưa check vẫn dùng được, sau login tự chấm. |
+| `options.nrFreezeCount` / `nrFreezeDays` | 3 / 7 | Map có ≥N review bị lọc trong D ngày (hoặc tỉ lệ lọc ≥50%) tự đóng băng. |
+| `options.nrFreezeHours` | 72 | Thời gian đóng băng map tự động; hết hạn tự chạy lại. |
+| `options.postGapMinutes` | 5 | Khoảng cách tối thiểu giữa 2 bài cùng business (chống burst). |
+| `options.geoMaxTzDiff` | 1 | Proxy lệch múi giờ business quá N giờ thì bỏ qua (`geo_mismatch`), không đăng. |
 | `notify.enabled` / `cooldownHours` | true / 6 | Nhắc việc thiếu qua sheet + `data/NEEDS.txt` + ntfy/Telegram/webhook. |
 | `options.peakOnly` | true | Chỉ đăng trong khung giờ cao điểm của Yelp. |
 | `options.peakWindows` | `[[11,14],[17,22]]` | Khung giờ cao điểm, tính theo **giờ địa phương của quán** (lunch 11–14, tối 17–22). |

@@ -443,7 +443,7 @@ function addMap(url, alias, texts, rating, need) {
   C.upsert('queue', q => q.id, { id, source: cur?.source || 'cli', url, alias, name: cur?.name || '', need: Math.max(need, cur?.need || 0), done: cur?.done || 0, rating, texts, status: 'pending', createdAt: new Date().toISOString() });
   return id;
 }
-function freeAccounts(alias) {
+function freeAccounts(alias, c) {
   const used = new Set([
     ...C.read('reviews').filter(r => r.alias === alias && r.state !== 'deleted').map(r => r.email),
     ...C.read('jobs').filter(j => j.alias === alias && ['done', 'already', 'queued', 'needs_email'].includes(j.status)).map(j => j.email),
@@ -455,9 +455,8 @@ function freeAccounts(alias) {
   const recent = new Set(C.read('accounts').filter(a => a.lastReviewAt && new Date(a.lastReviewAt).getTime() > coolCut).map(a => a.email));
   const badN = {};
   for (const r of C.read('reviews')) if (['filtered', 'removed', 'deleted'].includes(r.state) && r.postedAt && new Date(r.postedAt).getTime() > badCut) badN[r.email] = (badN[r.email] || 0) + 1;
-  // Chặn account profile rỗng đã kiểm tra (0 review + không avatar); account chưa từng check thì coi stats là chưa biết.
-  const qualityOk = a => !a.stats || !a.checkedAt || (Number(a.stats.reviews) || 0) >= 1 || !!a.stats.avatar;
-  const pool = C.read('accounts').filter(a => a.pass && !used.has(a.email) && !recent.has(a.email) && (badN[a.email] || 0) < 2 && qualityOk(a));
+  // Trust gate: account đã biết mà dưới ngưỡng review/không avatar thì không dùng để đăng.
+  const pool = C.read('accounts').filter(a => a.pass && !used.has(a.email) && !recent.has(a.email) && (badN[a.email] || 0) < 2 && M.canPost(a, c).ok);
   // valid trước; hết thì lấy 'new' (chưa từng login) — login + chấm profile + review trong cùng 1 session.
   const valid = pool.filter(a => a.state === 'valid');
   const fresh = pool.filter(a => a.state === 'new');
@@ -466,11 +465,11 @@ function freeAccounts(alias) {
 async function prefetchTexts(c) {
   const px = proxies()[0];
   const minChars = Number(c.options?.minTextChars || 20);
-  const pend = C.read('queue').filter(q => ['pending', 'running', 'no_account', 'need_texts'].includes(q.status));
+  const pend = C.read('queue').filter(q => ['pending', 'running', 'no_account', 'need_texts'].includes(q.status)).filter(q => !M.businessHealth(q.alias, c).frozen);
   await Promise.allSettled(pend.map(async q => {
     const left = Math.max(0, needOf(q) - (q.done || 0));
     if (!left) return;
-    if (!freeAccounts(q.alias).length) return;
+    if (!freeAccounts(q.alias, c).length) return;
     const used = new Set(C.read('jobs').filter(j => j.alias === q.alias && j.status !== 'failed').map(j => j.text));
     const avail = (q.texts || []).map(x => typeof x === 'string' ? { text: x, rating: q.rating || 5 } : x).filter(x => x && String(x.text || '').trim().length >= minChars && !used.has(x.text));
     if (avail.length >= left) return;
@@ -487,6 +486,11 @@ async function prefetchTexts(c) {
 async function plan(c) {
   const jobs = [], px = proxies()[0];
   const minChars = Number(c.options?.minTextChars || 20);
+  // Tự mở đóng băng đã hết hạn.
+  for (const q of C.read('queue')) {
+    const m = /AUTO_FREEZE until (\S+)/.exec(q.note || '');
+    if (q.status === 'paused' && m && Date.now() > new Date(m[1]).getTime()) C.upsert('queue', x => x.id, { ...q, status: 'pending', note: 'hết thời gian đóng băng, chạy lại' });
+  }
   const pend = C.read('queue').filter(q => ['pending', 'running', 'no_account', 'waiting'].includes(q.status));
   const aliases = new Set(pend.map(q => q.alias));
   const runUsed = new Set(); // 1 account không đăng 2 map trong cùng 1 lượt chạy (kể cả job đã queued sẵn)
@@ -494,6 +498,8 @@ async function plan(c) {
   const overQuota = new Set(pend.filter(q => perDayOf(q) > 0 && todayCount(q.alias) >= perDayOf(q)).map(q => q.alias));
   for (const j of C.read('jobs')) if (j.status === 'queued' && aliases.has(j.alias) && !overQuota.has(j.alias)) { jobs.push({ jobId: j.jobId, alias: j.alias, biz: j.biz, email: j.email, pass: j.pass, rating: j.rating, text: j.text }); runUsed.add(j.email); }
   for (const q of pend) {
+    const health = M.businessHealth(q.alias, c);
+    if (health.frozen) { C.upsert('queue', x => x.id, { ...q, status: 'paused', note: `AUTO_FREEZE until ${health.until} — ${health.bad}/${health.recent} review bị lọc trong ${c.options?.nrFreezeDays ?? 7} ngày` }); log('plan', 'freeze', { alias: q.alias, bad: health.bad, recent: health.recent }); continue; }
     if (overQuota.has(q.alias)) { C.upsert('queue', x => x.id, { ...q, status: 'waiting', note: `đã đủ ${perDayOf(q)} bài hôm nay, mai đăng tiếp` }); continue; }
     if (!inPeak(c, q.alias)) { C.upsert('queue', x => x.id, { ...q, status: 'off_peak', note: `ngoài giờ cao điểm — chỉ đăng trong ${peakText(c)} giờ quán` }); continue; }
     const queued = jobs.filter(j => j.alias === q.alias).length;
@@ -510,7 +516,7 @@ async function plan(c) {
     const wantVip = /^vip$/i.test(pr);
     // Chế độ mặc định (Ưu tiên trống hoặc "Thường"): KHÔNG dùng account VIP. Chỉ đơn ghi VIP mới lấy VIP.
     // Account 'new' (chưa check) vẫn được chọn để login -> chấm profile -> ghi lại sheet.
-    const poolAll = freeAccounts(q.alias).filter(a => !runUsed.has(a.email));
+    const poolAll = freeAccounts(q.alias, c).filter(a => !runUsed.has(a.email));
     const knownFit = poolAll.filter(a => a.state === 'valid' && (wantVip ? a.class === 'vip' : a.class !== 'vip'));
     const fresh = poolAll.filter(a => a.state === 'new');
     let pool = knownFit.concat(fresh);
@@ -564,6 +570,7 @@ function apply(r) {
   if (r.ev === 'created') status = 'done';
   else if (r.ev === 'needs_email') status = 'needs_email';
   else if (r.ev === 'already') status = 'already';
+  else if (r.ev === 'nr_edit') status = 'already';
   else if (r.ev === 'create_error') status = 'failed';
   else if (r.ev === 'noise') status = 'queued';
   else status = attempts >= 3 ? 'failed' : 'queued';
@@ -574,7 +581,7 @@ function apply(r) {
   const a = C.find('accounts', x => x.email === r.email);
   if (a) {
     const repeated = (j.attempts || 0) >= 1;
-    const st0 = r.ev === 'needs_email' ? (repeated ? 'unconfirmed' : null) : r.ev === 'login_fail' && r.state === 'badpass' ? 'dead' : null;
+    const st0 = r.ev === 'needs_email' ? 'unconfirmed' : r.ev === 'login_fail' && r.state === 'badpass' ? 'dead' : null;
     const st = st0 || (r.prof && r.prof.s === 200 ? 'valid' : a.state);
     const patch = { ...a, state: st, loginCount: (a.loginCount || 0) + 1, lastLoginAt: new Date().toISOString(), lastIp: r.ip || a.lastIp, lastMap: r.alias || a.lastMap, lastMapName: C.find('queue', q => q.alias === r.alias)?.name || a.lastMapName, lastReviewAt: r.ev === 'created' ? new Date().toISOString() : a.lastReviewAt, reviewCount: (a.reviewCount || 0) + (r.ev === 'created' ? 1 : 0) };
     if (r.prof && r.prof.s === 200) {
@@ -614,7 +621,7 @@ async function runJobs(c, jobs, mock) {
   const dead = new Set();
   let pi = 0, fails = 0, bid = 0;
   const pick = () => { for (let k = 0; k < px.length * 3; k++) { const i = pi++ % px.length; if (!dead.has(i)) return { p: px[i], i }; } return null; };
-  const ctx = { durability: c.durability, rec: (e, d) => { if (e !== 'gate') log('post', e, d); } };
+  const ctx = { durability: c.durability, postGapMs: Number(c.options?.postGapMinutes ?? 5) * 60000, geoMaxTzDiff: Number(c.options?.geoMaxTzDiff ?? 1), rec: (e, d) => { if (e !== 'gate') log('post', e, d); } };
   const one = async () => {
     while (chunks.length && fails < 9) {
       let pend = chunks.shift(), got = [];
@@ -905,3 +912,4 @@ async function dbCmd(c, a) {
     }
   } catch (e) { console.error('FATAL', e.stack || e.message); process.exit(1); }
 })();
+

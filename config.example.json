@@ -35,7 +35,13 @@
     ],
     "pauseKeyword": "tạm dừng",
     "maxJobsPerOrder": 1,
-    "accountCooldownHours": 24
+    "accountCooldownHours": 24,
+    "minProfileReviews": 3,
+    "nrFreezeCount": 3,
+    "nrFreezeDays": 7,
+    "nrFreezeHours": 72,
+    "postGapMinutes": 5,
+    "geoMaxTzDiff": 1
   },
   "notify": {
     "enabled": true,
