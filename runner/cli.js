@@ -61,7 +61,7 @@ const NOTES = {
     'Số review trên profile (Yelp cập nhật sau mỗi lần đăng).',
     'Số ảnh trên profile.',
     'Số bạn bè trên profile.',
-    'Trạng thái: sẵn sàng = login được, chưa đăng bài; đã đánh giá = đã đăng ít nhất 1 bài; sai pass = sai mật khẩu hoặc Yelp đòi xác nhận email.',
+    'Trạng thái: sẵn sàng = login được, chưa đăng bài; đã đánh giá = đã đăng ít nhất 1 bài; sai pass = sai mật khẩu. Để trống = Yelp đòi xác nhận email (tool bỏ qua).',
     'Số bài tool đã đăng bằng account này.',
     'Các map account này đã review (kèm trạng thái sống/lọc/xoá).',
   ],
