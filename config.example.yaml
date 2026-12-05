@@ -55,6 +55,14 @@ notify:
   webhook:
     url: ""
 
+retention:
+  eventsDays: 30
+  jobsDays: 90
+  checkrunsDays: 30
+  proxyDays: 30
+  logsDays: 14
+  vacuumDays: 7
+
 sheetTabs:
   dashboard: Tổng quan
   maps: Đơn

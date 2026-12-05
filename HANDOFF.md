@@ -199,7 +199,11 @@ Chuyển máy: `node runner\cli.js export --out handoff` (gồm config/proxies/i
 ## 7. Lệnh thường dùng
 
 ```powershell
-node runner\cli.js doctor                 # kiểm node/chrome/đĩa/sheet/accounts_valid
+node runner\cli.js run --input orders.json    # end-to-end từ 1 file
+node runner\cli.js maintain                   # dọn log/temp + retention + vacuum nếu đến hạn
+node runner\cli.js prune                      # xoá events/jobs cũ theo retention
+node runner\cli.js vacuum                     # nén state.db ngay
+node runner\cli.js doctor                 # kiểm node/chrome/đĩa/sheet/accounts_valid/db_size
 node runner\cli.js sheet-init             # dựng 5 tab + format + dropdown + tooltip
 node runner\cli.js sheet-pull             # sheet -> máy (Đơn, Tài khoản, Kết quả)
 node runner\cli.js sheet-push             # máy -> sheet
@@ -244,6 +248,8 @@ Tự động: `YelpAutoReviewCycle` (15 phút + at logon) và `YelpAutoReviewWat
 ---
 
 ## 9. Bẫy đã gặp (mới nhất ở trên)
+
+- **Production refactor (05/12)**: cấu hình tách `config.yaml` + `.env`, entry `node runner/cli.js run --input <file>` chạy end-to-end (JSON/YAML/CSV/TXT). Log `logs/app-YYYY-MM-DD.log` (rotate 5 MB, giữ 14 ngày). Retry mạng 2–3 lần có backoff. Retention tự động mỗi `cycle`: events 30 ngày, jobs 90 ngày, checkruns/proxyHealth 30 ngày, cap `texts` 20/đơn, VACUUM 7 ngày; lệnh tay `maintain`, `prune`, `vacuum`. `doctor` báo `db_size`/`logs_size`. Test 14/14.
 
 - **Hardening chống NR (05/12)**: (1) `freeAccounts` chặn account đã biết có < `options.minProfileReviews` review và không avatar (mặc định 1); (2) `businessHealth` chỉ đóng băng map khi tỉ lệ lọc **> `nrFreezeRate` (70%)** với ≥ `nrFreezeMinReviews` review trong `nrFreezeDays` ngày — trạng thái `paused` + note `AUTO_FREEZE until …`, hết hạn tự chạy lại; (3) `chunk()` bỏ qua proxy lệch múi giờ business > `geoMaxTzDiff` giờ (`geo_mismatch`/`GEO_MISMATCH`); (4) giãn 2 bài cùng business `options.postGapMinutes` (mặc định 5 phút); (5) sửa NR xong **không xoá/đăng lại**, chỉ chờ duyệt; (6) `needs_email` → account `unconfirmed` nhưng vẫn được tái dùng; (7) generator chặn mở bài mẫu, cliché, cấu trúc trùng (similarity ≥0.40) và bắt buộc có chi tiết (ngày/giờ/giá/chờ). Test: `npm test` 8/8.
 - **Sửa review NR: URL Yelp đã đổi (04/12)**: `/writeareview/edit?encid=` trả **404**. Editor hiện là SPA: `/writeareview/biz/<bizEncid>?review_id=<encid>`, nội dung nằm trong `div[contenteditable=true]`, phải chờ React hydrate text cũ rồi select-all + `Input.insertText` (fallback `execCommand('insertText')`) và bấm `Post Review`. Đã vá `editReview()` trong `lib/browser.js` (nhận thêm `bizEncid`). Script tay: `node scripts\nr-repair.js --encid <id>`, kiểm bằng `node scripts\nr-check.js`.

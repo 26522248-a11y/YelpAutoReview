@@ -63,6 +63,8 @@ node runner/cli.js doctor
 | Lệnh | Việc |
 |---|---|
 | `run --input <file>` | **end-to-end**: nạp account/proxy/đơn từ file → sinh content → đăng → verify → Sheet → JSON tổng kết |
+| `maintain` | dọn log/temp, retention events/jobs, nén DB (tự chạy đầu mỗi `cycle`) |
+| `prune` / `vacuum` | xoá dữ liệu cũ theo `retention` / nén `state.db` ngay |
 | `doctor` | kiểm tra node/Chrome/đĩa/config/sheet |
 | `sheet-init` | tạo tab + header + share |
 | `account-import --file inbox.txt` | nạp account mới |

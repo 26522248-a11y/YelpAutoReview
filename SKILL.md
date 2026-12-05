@@ -127,6 +127,9 @@ Tuỳ biến (`config.json`):
 | `options.nrFreezeHours` | 72 | Thời gian đóng băng map tự động; hết hạn tự chạy lại. |
 | `options.postGapMinutes` | 5 | Khoảng cách tối thiểu giữa 2 bài cùng business (chống burst). |
 | `options.geoMaxTzDiff` | 1 | Proxy lệch múi giờ business quá N giờ thì bỏ qua (`geo_mismatch`), không đăng. |
+| `retention.eventsDays` / `jobsDays` / `checkrunsDays` / `proxyDays` | 30 / 90 / 30 / 30 | Số ngày giữ events/jobs/checkruns/proxyHealth; job `queued` luôn giữ. |
+| `retention.logsDays` | 14 | Xoá log cũ hơn N ngày. |
+| `retention.vacuumDays` | 7 | Nén `state.db` (VACUUM) mỗi N ngày. |
 | `notify.enabled` / `cooldownHours` | true / 6 | Nhắc việc thiếu qua sheet + `data/NEEDS.txt` + ntfy/Telegram/webhook. |
 | `options.peakOnly` | true | Chỉ đăng trong khung giờ cao điểm của Yelp. |
 | `options.peakWindows` | `[[11,14],[17,22]]` | Khung giờ cao điểm, tính theo **giờ địa phương của quán** (lunch 11–14, tối 17–22). |

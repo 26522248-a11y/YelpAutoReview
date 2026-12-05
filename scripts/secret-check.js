@@ -1,5 +1,5 @@
 'use strict';
-// Chặn commit lộ secret thật. Placeholder trong config.example.json được bỏ qua.
+// Chặn commit lộ secret thật. Placeholder trong config.example.yaml/.env.example được bỏ qua.
 const fs = require('fs'), { execSync } = require('child_process');
 let files = [];
 try { files = execSync('git ls-files', { encoding: 'utf8' }).split(/\r?\n/).filter(Boolean); } catch (e) { process.exit(0); }

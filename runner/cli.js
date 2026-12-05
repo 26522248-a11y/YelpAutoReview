@@ -250,6 +250,13 @@ async function doctor(c) {
   add('chrome', fs.existsSync(process.env.CHROME || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'), 'chrome');
   try { const s = fs.statfsSync(os.tmpdir()); add('disk_gb', s.bavail * s.bsize / 1e9 >= 2, (s.bavail * s.bsize / 1e9).toFixed(1)); } catch (e) {}
   try { const cnt = C.DB.counts() || {}; add('state_db', C.DB.available(), Object.entries(cnt).map(([k, v]) => k + '=' + v).join(' ')); } catch (e) { add('state_db', false, e.message); }
+  try { const mb = Math.round(C.DB.size() / 1e6); add('db_size', mb < 300, mb + ' MB'); } catch (e) { add('db_size', false, e.message); }
+  try {
+    const ld = require('../lib/logger');
+    let mb = 0; const dir = path.dirname(ld.file() || path.join(ROOT, 'logs', 'x'));
+    if (fs.existsSync(dir)) for (const f of fs.readdirSync(dir)) { if (/\.log$/i.test(f)) { try { mb += fs.statSync(path.join(dir, f)).size; } catch (e) {} } }
+    add('logs_size', mb < 100e6, Math.round(mb / 1e6) + ' MB');
+  } catch (e) { add('logs_size', false, e.message); }
   add('config', !!(c._meta && c._meta.configPath), c._meta ? path.basename(c._meta.configPath) + (c._meta.envPath ? ' + .env' : '') : 'thiếu config.yaml');
   add('credentials', fs.existsSync(c.credentialsPath), c.credentialsPath);
   add('proxies', proxyText().trim().length > 0, fs.existsSync(path.join(ROOT, 'proxies.enc')) && !fs.existsSync(path.join(ROOT, 'proxies.txt')) ? 'proxies.enc' : 'proxies.txt');
@@ -271,8 +278,15 @@ function cleanTemp() {
   try { const st = fs.statfsSync('C:'); say('disk', (st.bavail * st.bsize / 1e9).toFixed(2), 'GB'); } catch (e) {}
 }
 // Dọn rác định kỳ: log phình, cache Chrome phình, backup DB 1 bản/ngày (giữ 7).
-function maintain() {
+async function maintain(c) {
   const out = [];
+  try {
+    const m = await require('../lib/maintenance').run(c);
+    if (m.pruned && Object.values(m.pruned).some(Boolean)) out.push('prune ' + JSON.stringify(m.pruned));
+    if (m.vacuum && m.vacuum.freedMb) out.push('vacuum -' + m.vacuum.freedMb + 'MB');
+    if (m.logs && m.logs.removed) out.push('logs ' + m.logs.removed);
+    if (m.temp) out.push('temp ' + m.temp);
+  } catch (e) { out.push('maint lỗi: ' + e.message); }
   try {
     const lf = path.join(C.DIR, 'task.log');
     if (fs.existsSync(lf) && fs.statSync(lf).size > 5e6) { const b = fs.readFileSync(lf); fs.writeFileSync(lf, b.subarray(b.length - 1e6)); out.push('log'); }
@@ -722,7 +736,7 @@ async function runCommands(c) {
 async function cycle(c, a) {
   lock();
   cleanTemp();
-  maintain();
+  await maintain(c);
   ingestInbox();
   const dry = !!a.dry;
   c.noGen = !!a['no-gen'] || c.options?.autoGen === false;
@@ -843,7 +857,8 @@ async function syncCmd(c) {
 }
 async function dbCmd(c, a) {
   if (a.rebuild) { C.DB.flush(); say('đã ghi lại JSONL từ DB'); }
-  say(JSON.stringify({ file: C.DB.FILE, available: C.DB.available(), counts: C.DB.counts(), meta: C.DB.metaAll(), integrity: C.DB.integrity() }, null, 2));
+  if (a.vacuum) { const ok = C.DB.vacuum(); say('vacuum', ok, 'size_mb', Math.round(C.DB.size() / 1e6)); }
+  say(JSON.stringify({ file: C.DB.FILE, available: C.DB.available(), size_mb: Math.round(C.DB.size() / 1e6), counts: C.DB.counts(), meta: C.DB.metaAll(), integrity: C.DB.integrity() }, null, 2));
 }
 
 function importAccountLines(lines) {
@@ -1024,6 +1039,9 @@ async function runCmd(c, a) {
         say('queued', addMap(url, alias, texts, rating, Number(a.count || texts.length || 1))); return await sheetPush(c).catch(() => {});
       }
       case 'run': return await runCmd(c, a);
+      case 'maintain': return say(JSON.stringify(await require('../lib/maintenance').run(c), null, 2));
+      case 'prune': return say(JSON.stringify(require('../lib/maintenance').pruneData(c), null, 2));
+      case 'vacuum': return say(JSON.stringify({ ok: C.DB.vacuum(), size_mb: Math.round(C.DB.size() / 1e6) }, null, 2));
       case 'cycle': return await cycle(c, a);
       case 'monitor': return await monitor(c, a);
       case 'delete': return await del(c, a);
@@ -1037,7 +1055,7 @@ async function runCmd(c, a) {
       }
       case 'dashboard': return await require('./dashboard').start(c, a);
       case 'report': return await report();
-      default: say('run --input <file> | doctor | sheet-init | sheet-pull | sheet-push | sync | db [--rebuild] | account-import | account-valid --email | account-pass --email | secure-on/off | check [--recheck] | queue-add | cycle [--dry|--mock|--no-gen|--anytime|--burst] | alerts [--test] | dashboard [--port] | monitor | restore --file | delete --force | export/import | report');
+      default: say('run --input <file> | doctor | maintain | prune | vacuum | sheet-init | sheet-pull | sheet-push | sync | db [--rebuild|--vacuum] | account-import | account-valid --email | account-pass --email | secure-on/off | check [--recheck] | queue-add | cycle [--dry|--mock|--no-gen|--anytime|--burst] | alerts [--test] | dashboard [--port] | monitor | restore --file | delete --force | export/import | report');
     }
   } catch (e) { logger.error('FATAL ' + (e.stack || e.message)); process.exit(1); }
 })();
