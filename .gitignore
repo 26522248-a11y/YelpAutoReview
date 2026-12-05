@@ -1,5 +1,8 @@
 # secrets / runtime
 config.json
+config.yaml
+.env
+logs/
 proxies.txt
 hits.txt
 targets.json

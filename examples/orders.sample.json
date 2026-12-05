@@ -1,0 +1,14 @@
+{
+  "orders": [
+    {
+      "url": "https://www.yelp.com/biz/paradise-nails-and-spa-beaverton",
+      "count": 12,
+      "perDay": 3,
+      "priority": "",
+      "rating": 5
+    }
+  ],
+  "accounts": [],
+  "proxies": [],
+  "options": { "anytime": false, "burst": false }
+}

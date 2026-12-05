@@ -26,12 +26,33 @@ Mỗi lần đăng inject thêm:
 - Text do LLM sinh, chống trùng theo từng map; map `Ưu tiên = VIP` dùng account nhiều lịch sử.
 - `reviewOrigin = biz-details-war-button` (đúng luồng từ trang business).
 
+## Chạy nhanh (một lệnh)
+
+```powershell
+copy config.example.yaml config.yaml   # sửa spreadsheetId/options nếu cần
+copy .env.example .env                 # điền LLM_API_KEY, SPREADSHEET_ID, GOOGLE_APPLICATION_CREDENTIALS
+node runner/cli.js run --input examples/orders.sample.json
+```
+
+`run` tự làm toàn bộ: nạp account/proxy trong file input → tạo đơn → viết content → đăng → verify → đẩy Sheet → in JSON tổng kết.
+Chỉ cần thay file input, không sửa code:
+
+| Định dạng | Nội dung |
+|---|---|
+| `.json` / `.yaml` | `{ "orders": [...], "accounts": ["email:pass"], "proxies": ["..."], "options": {...} }` |
+| `.csv` | cột `url,count,perDay,priority,rating,text` (header bắt buộc) hoặc `email,password` |
+| `.txt` | mỗi dòng `https://yelp.com/biz/alias[,count]` hoặc danh sách `email:pass` |
+
+Cờ hữu ích: `--dry` (chỉ lập kế hoạch), `--anytime` (bỏ khung giờ vàng), `--burst` (đăng dồn), `--log-level debug`, `--log-file logs/run.log`.
+Log ghi ở `logs/app-YYYY-MM-DD.log` (tự rotate 5 MB). Retry mạng tự động 3 lần với backoff.
+
 ## Cài
 
 ```powershell
 git clone https://github.com/26522248-a11y/YelpAutoReview C:\YelpAutoReview
 cd C:\YelpAutoReview
-copy config.example.json config.json
+copy config.example.yaml config.yaml
+copy .env.example .env
 node runner/cli.js doctor
 ```
 
@@ -41,6 +62,7 @@ node runner/cli.js doctor
 
 | Lệnh | Việc |
 |---|---|
+| `run --input <file>` | **end-to-end**: nạp account/proxy/đơn từ file → sinh content → đăng → verify → Sheet → JSON tổng kết |
 | `doctor` | kiểm tra node/Chrome/đĩa/config/sheet |
 | `sheet-init` | tạo tab + header + share |
 | `account-import --file inbox.txt` | nạp account mới |

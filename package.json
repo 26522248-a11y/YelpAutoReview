@@ -9,9 +9,15 @@
     "cycle": "node runner/cli.js cycle",
     "test": "node --test test/*.test.js",
     "secret-check": "node scripts/secret-check.js",
-    "map": "python scripts/graphify-map.py"
+    "map": "python scripts/graphify-map.py",
+    "run": "node runner/cli.js run",
+    "start": "node runner/cli.js run"
   },
   "engines": {
     "node": ">=22"
+  },
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "yaml": "^2.9.1"
   }
 }

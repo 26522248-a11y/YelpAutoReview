@@ -12,6 +12,9 @@ const S = require('../lib/sheet');
 const { log, hitOf, needOf, perDayOf, dayKey, hourInTz, peakWindows, inPeak, peakText, todayCount, statusText, stateText, autoWorkers, perIpNow } = M;
 const { sheetPush, sheetPullAccounts, sheetPullReviews } = S;
 const N = require('../lib/notify');
+const CONFIG = require('../lib/config');
+const logger = require('../lib/logger');
+const { loadInput } = require('../lib/input');
 
 const ROOT = path.join(__dirname, '..');
 const CACHE = path.join(ROOT, 'targets.json');
@@ -69,14 +72,11 @@ const NOTES = {
   ],
 };
 
-function cfg() {
-  const c = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.example.json'), 'utf8').replace(/^\uFEFF/, ''));
-  const plain = path.join(ROOT, 'config.json'), enc = path.join(ROOT, 'config.enc');
-  try {
-    if (fs.existsSync(plain)) Object.assign(c, JSON.parse(fs.readFileSync(plain, 'utf8').replace(/^\uFEFF/, '')));
-    else if (fs.existsSync(enc)) Object.assign(c, JSON.parse(require('../lib/secure').unprotect(fs.readFileSync(enc)).toString('utf8')));
-  } catch (e) { console.error('config lỗi:', e.message); }
-  return c;
+let _cfg = null;
+function cfg(a = {}) {
+  if (_cfg) return _cfg;
+  _cfg = CONFIG.load({ configPath: a.config, envPath: a.env });
+  return _cfg;
 }
 function proxyText() {
   const plain = path.join(ROOT, 'proxies.txt'), enc = path.join(ROOT, 'proxies.enc');
@@ -93,7 +93,7 @@ function args(v) {
   }
   return o;
 }
-const say = (...a) => console.log(...a);
+const say = (...a) => logger.info(a.map(x => (typeof x === 'string' ? x : (() => { try { return JSON.stringify(x); } catch (e) { return String(x); } })())).join(' '));
 
 function lock() {
   try { const p = parseInt(fs.readFileSync(LOCK, 'utf8'), 10); process.kill(p, 0); throw new Error('đang chạy pid ' + p); }
@@ -250,7 +250,7 @@ async function doctor(c) {
   add('chrome', fs.existsSync(process.env.CHROME || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'), 'chrome');
   try { const s = fs.statfsSync(os.tmpdir()); add('disk_gb', s.bavail * s.bsize / 1e9 >= 2, (s.bavail * s.bsize / 1e9).toFixed(1)); } catch (e) {}
   try { const cnt = C.DB.counts() || {}; add('state_db', C.DB.available(), Object.entries(cnt).map(([k, v]) => k + '=' + v).join(' ')); } catch (e) { add('state_db', false, e.message); }
-  add('config', fs.existsSync(path.join(ROOT, 'config.json')) || fs.existsSync(path.join(ROOT, 'config.example.json')), fs.existsSync(path.join(ROOT, 'config.json')) ? 'config.json' : 'config.example.json');
+  add('config', !!(c._meta && c._meta.configPath), c._meta ? path.basename(c._meta.configPath) + (c._meta.envPath ? ' + .env' : '') : 'thiếu config.yaml');
   add('credentials', fs.existsSync(c.credentialsPath), c.credentialsPath);
   add('proxies', proxyText().trim().length > 0, fs.existsSync(path.join(ROOT, 'proxies.enc')) && !fs.existsSync(path.join(ROOT, 'proxies.txt')) ? 'proxies.enc' : 'proxies.txt');
   try { const p = proxies(); add('proxy_formats', p.length > 0, p.length + ' proxy (' + [...new Set(p.map(x => x.kind || 'oxylabs'))].join(',') + ')'); } catch (e) { add('proxy_formats', false, e.message); }
@@ -811,7 +811,7 @@ async function report() {
   const st = by(js, 'status');
   const verdicts = (st.done || 0) + (st.already || 0) + (st.needs_email || 0) + (st.failed || 0) + (st.cancelled || 0);
   const hung = js.filter(j => j.status === 'queued').length;
-  say(JSON.stringify({
+  const out = {
     accounts: by(acc, 'state'),
     maps: by(qs, 'status'),
     jobs: st,
@@ -821,7 +821,9 @@ async function report() {
     verdict: { jobs_total: js.length, with_verdict: verdicts, hung, ok: verdicts === js.length },
     reviews_missing_encid: js.filter(j => j.status === 'done' && !/^[A-Za-z0-9_-]{22}$/.test(j.encid || '')).length,
     reviews_missing_state: rv.filter(r => !['recommended', 'filtered', 'removed', 'deleted'].includes(r.state)).length,
-  }, null, 2));
+  };
+  say(JSON.stringify(out, null, 2));
+  return out;
 }
 
 // Đồng bộ 2 chiều: sheet -> máy -> sheet, rồi đối chiếu số dòng.
@@ -844,11 +846,111 @@ async function dbCmd(c, a) {
   say(JSON.stringify({ file: C.DB.FILE, available: C.DB.available(), counts: C.DB.counts(), meta: C.DB.metaAll(), integrity: C.DB.integrity() }, null, 2));
 }
 
+function importAccountLines(lines) {
+  let n = 0;
+  for (const line of lines) {
+    const i = line.indexOf(':');
+    if (i <= 0) continue;
+    const email = line.slice(0, i).trim(), pass = line.slice(i + 1);
+    if (!email || !pass) continue;
+    const cur = C.find('accounts', x => x.email === email);
+    if (cur) { if (cur.pass !== pass) C.upsert('accounts', x => x.email, { ...cur, pass, state: 'new' }); continue; }
+    C.upsert('accounts', x => x.email, { email, pass, state: 'new', hits: 0, loginCount: 0, reviewCount: 0 });
+    n++;
+  }
+  return n;
+}
+
+function writeProxies(lines, file) {
+  const target = file || path.join(ROOT, 'proxies.txt');
+  const cur = fs.existsSync(target) ? fs.readFileSync(target, 'utf8').split(/\r?\n/).map(x => x.trim()).filter(Boolean) : [];
+  const seen = new Set(cur), add = [];
+  for (const l of lines) { const v = String(l).trim(); if (!v || seen.has(v)) continue; seen.add(v); add.push(v); }
+  if (add.length) fs.appendFileSync(target, (cur.length ? '' : '') + add.join('\n') + '\n');
+  return { file: target, added: add.length, total: seen.size };
+}
+
+async function runCmd(c, a) {
+  const t0 = Date.now();
+  const inputPath = a.input || (a._[1] && !a._[1].startsWith('-') ? a._[1] : '');
+  if (!inputPath) throw new Error('Thiếu --input <file>. Ví dụ: node runner/cli.js run --input orders.json');
+  logger.info('run: đọc input', { file: inputPath });
+  const data = loadInput(inputPath);
+  logger.info('run: input', { orders: data.orders.length, accounts: data.accounts.length, proxies: data.proxies.length });
+
+  // 1) proxies
+  if (data.proxies.length) {
+    const p = writeProxies(data.proxies, c._proxiesFile);
+    say('proxy', p.added, 'dòng mới →', p.file);
+  }
+
+  // 2) accounts
+  if (data.accounts.length) {
+    const n = importAccountLines(data.accounts);
+    say('account', n, 'mới');
+    if (c.spreadsheetId) await sheetPush(c).catch(e => logger.warn('sheet push accounts lỗi: ' + e.message));
+  }
+
+  // 3) orders
+  let added = 0;
+  for (const o of data.orders) {
+    const id = addMap(o.url, o.alias, o.texts, o.rating, o.count);
+    const cur = C.find('queue', q => q.id === id);
+    C.upsert('queue', q => q.id, {
+      ...cur, perDay: o.perDay || cur?.perDay || 0, priority: o.priority || cur?.priority || '', rating: o.rating,
+      status: cur?.status === 'paused' && /AUTO_FREEZE/.test(cur.note || '') ? cur.status : 'pending',
+      note: cur?.status === 'paused' && /AUTO_FREEZE/.test(cur.note || '') ? cur.note : '',
+    });
+    added++;
+  }
+  if (added) say('order', added, 'đơn đã nạp');
+  if (!data.orders.length && !data.accounts.length) throw new Error('Input không có đơn/account nào để chạy');
+
+  // 4) kiểm tra cấu hình tối thiểu
+  const missing = [];
+  if (!c.spreadsheetId) missing.push('spreadsheetId / SPREADSHEET_ID');
+  if (!c.llm || !c.llm.apiKey) missing.push('LLM_API_KEY');
+  if (missing.length) throw new Error('Thiếu cấu hình: ' + missing.join(', ') + ' (xem config.yaml/.env)');
+
+  // 5) chạy toàn bộ pipeline
+  const dry = !!a.dry || !!data.options.dry;
+  const beforeJobs = new Set(C.read('jobs').map(j => j.jobId));
+  const cycleArgs = { dry, anytime: !!a.anytime || !!data.options.anytime, burst: !!a.burst || !!data.options.burst, mock: !!a.mock, check: !!a.check, 'no-gen': !!a['no-gen'] };
+  await cycle(c, cycleArgs);
+  if (dry) {
+    // Dry chỉ lập kế hoạch: huỷ các job vừa tạo để không treo hàng đợi.
+    for (const j of C.read('jobs')) if (!beforeJobs.has(j.jobId) && j.status === 'queued') C.upsert('jobs', x => x.jobId, { ...j, status: 'cancelled', note: 'dry run', finishedAt: new Date().toISOString() });
+  }
+
+  // 6) chốt sổ
+  const rep = await report();
+  const summary = {
+    ok: !!(rep && rep.verdict && rep.verdict.ok),
+    input: data.source,
+    orders: data.orders.length,
+    accounts_imported: data.accounts.length,
+    proxies_added: data.proxies.length,
+    jobs: rep && rep.jobs,
+    reviews: rep && rep.reviews,
+    verdict: rep && rep.verdict,
+    ms: Date.now() - t0,
+    log: logger.file(),
+  };
+  say(JSON.stringify(summary, null, 2));
+  if (!summary.ok) process.exitCode = 2;
+  return summary;
+}
+
+
 (async () => {
-  const a = args(process.argv.slice(2)), cmd = a._[0] || 'help', c = cfg();
+  const a = args(process.argv.slice(2)), cmd = a._[0] || 'help';
+  logger.init({ level: a['log-level'] || process.env.LOG_LEVEL, dir: a['log-dir'] || process.env.LOG_DIR, file: a['log-file'] });
+  let c;
+  try { c = cfg(a); } catch (e) { logger.error('config: ' + e.message); process.exit(1); }
+  if (c && c._errors && c._errors.length) for (const e of c._errors) logger.warn('config: ' + e);
   process.on('exit', () => { try { C.DB.flush(); } catch (e) {} });
-  process.on('uncaughtException', e => { console.error('FATAL', e.message); process.exit(1); });
-  process.on('unhandledRejection', e => { console.error('WARN unhandled:', e && e.message || e); });
+  process.on('uncaughtException', e => { logger.error('FATAL uncaught ' + (e.stack || e.message)); process.exit(1); });
+  process.on('unhandledRejection', e => { logger.warn('unhandled rejection', e && e.stack || e); });
   try {
     switch (cmd) {
       case 'doctor': return await doctor(c);
@@ -921,6 +1023,7 @@ async function dbCmd(c, a) {
         const texts = text ? [{ text, rating }] : [];
         say('queued', addMap(url, alias, texts, rating, Number(a.count || texts.length || 1))); return await sheetPush(c).catch(() => {});
       }
+      case 'run': return await runCmd(c, a);
       case 'cycle': return await cycle(c, a);
       case 'monitor': return await monitor(c, a);
       case 'delete': return await del(c, a);
@@ -934,8 +1037,8 @@ async function dbCmd(c, a) {
       }
       case 'dashboard': return await require('./dashboard').start(c, a);
       case 'report': return await report();
-      default: say('doctor | sheet-init | sheet-pull | sheet-push | sync | db [--rebuild] | account-import | account-valid --email | account-pass --email | secure-on/off | check [--recheck] | queue-add | cycle [--dry|--mock|--no-gen|--anytime|--burst] | alerts [--test] | dashboard [--port] | monitor | restore --file | delete --force | export/import | report');
+      default: say('run --input <file> | doctor | sheet-init | sheet-pull | sheet-push | sync | db [--rebuild] | account-import | account-valid --email | account-pass --email | secure-on/off | check [--recheck] | queue-add | cycle [--dry|--mock|--no-gen|--anytime|--burst] | alerts [--test] | dashboard [--port] | monitor | restore --file | delete --force | export/import | report');
     }
-  } catch (e) { console.error('FATAL', e.stack || e.message); process.exit(1); }
+  } catch (e) { logger.error('FATAL ' + (e.stack || e.message)); process.exit(1); }
 })();
 

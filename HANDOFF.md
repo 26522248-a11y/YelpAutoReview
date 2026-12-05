@@ -2,7 +2,7 @@
 
 Cập nhật: 04/12/2026 (xử lý 7 review NR ở Paradise + Marlen). Repo `C:\Users\Administrator\YelpAutoReview` (remote `26522248-a11y/YelpAutoReview`).
 Sheet: https://docs.google.com/spreadsheets/d/1144j35xg59JXmQYG691iNPnjnxykJDmvQ7FR6LKJbpQ/edit
-LLM: OpenCode Go, model `claude-haiku-5-5` (đổi trong `config.json` → `llm.model`).
+LLM: OpenCode Go, model `claude-haiku-5-5` (đổi trong `config.yaml` → `llm.model`).
 Máy: Windows, Node 24, 4 GB RAM, ổ C còn ~2,1 GB. Graphify (Python) ở `C:\graphify` — xem mục 3.5.
 
 ## 0. Bắt đầu trong 5 phút
@@ -10,10 +10,11 @@ Máy: Windows, Node 24, 4 GB RAM, ổ C còn ~2,1 GB. Graphify (Python) ở `C:\
 ```powershell
 cd C:\Users\Administrator\YelpAutoReview
 git pull
+node runner\cli.js run --input examples/orders.sample.json   # một lệnh end-to-end (thêm --dry để xem kế hoạch)
 node runner\cli.js doctor     # phải OK hết: state_db, accounts_valid, sheet, heartbeat, backups
 node runner\cli.js sync       # sheet <-> máy, phải ra "ok": true, diff 0/0/0
 node runner\cli.js report     # phải ra hung: 0, ok: true
-npm test                      # 5/5 pass (pairs, session, vault, socks5, DPAPI)
+npm test                      # 14/14 pass
 ```
 
 Sau đó đọc mục 1–4 là đủ để vận hành; mục 9 là danh sách bẫy đã trả giá; mục 10 là việc còn treo.
@@ -148,7 +149,7 @@ Map codebase: `npm run map` (graphify, AST-only) → `graphify-out/CODEMAP.md` +
 
 ---
 
-## 5. Config (`config.json`, mẫu ở `config.example.json`)
+## 5. Config (`config.yaml` + `.env`, mẫu ở `config.example.yaml` / `.env.example`)
 
 | Khoá | Mặc định | Tác dụng |
 |---|---|---|
@@ -179,7 +180,8 @@ Map codebase: `npm run map` (graphify, AST-only) → `graphify-out/CODEMAP.md` +
 
 | File | Nội dung | Lấy ở đâu |
 |---|---|---|
-| `config.json` | spreadsheetId, llm.apiKey, options | tự điền |
+| `config.yaml` | spreadsheetId, credentialsPath, options, sheetTabs | tự điền (mẫu `config.example.yaml`) |
+| `.env` | `LLM_API_KEY`, `SPREADSHEET_ID`, `GOOGLE_APPLICATION_CREDENTIALS` | tự điền (mẫu `.env.example`) |
 | `proxies.txt` | 1 proxy/dòng: Oxylabs `user:pass`, exact `host:port:user:pass`, `http://user:pass@host:port`, `socks5://user:pass@host:port` | dashboard nhà cung cấp |
 | `inbox/` | thả file `*.txt` (`email:pass`) → `cycle` tự import rồi chuyển vào `inbox/done/` | chủ đưa dần |
 | `inbox.txt` | account cần check `email:pass` | chủ đưa |
