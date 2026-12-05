@@ -453,8 +453,8 @@ function freeAccounts(alias) {
   const recent = new Set(C.read('accounts').filter(a => a.lastReviewAt && new Date(a.lastReviewAt).getTime() > coolCut).map(a => a.email));
   const badN = {};
   for (const r of C.read('reviews')) if (['filtered', 'removed', 'deleted'].includes(r.state) && r.postedAt && new Date(r.postedAt).getTime() > badCut) badN[r.email] = (badN[r.email] || 0) + 1;
-  // Chặn account profile rỗng (0 review + không avatar): đây là nhóm bị Yelp đẩy NR hàng loạt.
-  const qualityOk = a => !a.stats || (Number(a.stats.reviews) || 0) >= 1 || !!a.stats.avatar;
+  // Chặn account profile rỗng đã kiểm tra (0 review + không avatar); account chưa từng check thì coi stats là chưa biết.
+  const qualityOk = a => !a.stats || !a.checkedAt || (Number(a.stats.reviews) || 0) >= 1 || !!a.stats.avatar;
   const pool = C.read('accounts').filter(a => a.pass && !used.has(a.email) && !recent.has(a.email) && (badN[a.email] || 0) < 2 && qualityOk(a));
   // valid trước; hết thì lấy 'new' (chưa từng login) — login + chấm profile + review trong cùng 1 session.
   const valid = pool.filter(a => a.state === 'valid');
@@ -487,10 +487,10 @@ async function plan(c) {
   const minChars = Number(c.options?.minTextChars || 20);
   const pend = C.read('queue').filter(q => ['pending', 'running', 'no_account', 'waiting'].includes(q.status));
   const aliases = new Set(pend.map(q => q.alias));
+  const runUsed = new Set(); // 1 account không đăng 2 map trong cùng 1 lượt chạy (kể cả job đã queued sẵn)
   // Đơn đã đủ hạn mức hôm nay thì không nhận thêm job, kể cả job đang chờ sẵn.
   const overQuota = new Set(pend.filter(q => perDayOf(q) > 0 && todayCount(q.alias) >= perDayOf(q)).map(q => q.alias));
-  for (const j of C.read('jobs')) if (j.status === 'queued' && aliases.has(j.alias) && !overQuota.has(j.alias)) jobs.push({ jobId: j.jobId, alias: j.alias, biz: j.biz, email: j.email, pass: j.pass, rating: j.rating, text: j.text });
-  const runUsed = new Set(); // 1 account không đăng 2 map trong cùng 1 lượt chạy
+  for (const j of C.read('jobs')) if (j.status === 'queued' && aliases.has(j.alias) && !overQuota.has(j.alias)) { jobs.push({ jobId: j.jobId, alias: j.alias, biz: j.biz, email: j.email, pass: j.pass, rating: j.rating, text: j.text }); runUsed.add(j.email); }
   for (const q of pend) {
     if (overQuota.has(q.alias)) { C.upsert('queue', x => x.id, { ...q, status: 'waiting', note: `đã đủ ${perDayOf(q)} bài hôm nay, mai đăng tiếp` }); continue; }
     if (!inPeak(c, q.alias)) { C.upsert('queue', x => x.id, { ...q, status: 'off_peak', note: `ngoài giờ cao điểm — chỉ đăng trong ${peakText(c)} giờ quán` }); continue; }
