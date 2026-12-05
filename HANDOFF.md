@@ -31,7 +31,7 @@ Một câu: tool nhận đơn (map + số bài) từ Google Sheet, tự chọn a
 | `Tổng quan` | `Mục / Số lượng / Ý nghĩa`. **Đầu tab là khối `⚠️ CẦN BẠN`** — tool tự liệt kê thứ đang thiếu và việc bạn cần gửi. Dòng `Tổng dòng tab Tài khoản` để đối chiếu khớp. |
 | `Đơn` | **INPUT**: `Link map`, `Tên quán`, `Tổng số bài`, `Đã đăng`, `Bài/ngày`, `Hôm nay`, `Ưu tiên`, `Rating`, `Nội dung`, `Trạng thái`, `Ghi chú`. Dropdown: `Bài/ngày` 0–10, `Ưu tiên` VIP/Thường, `Rating` 1–5, `Trạng thái` (tự động/chờ/đang đăng/chờ mai/chờ giờ vàng/xong/tạm dừng). |
 | `Kết quả` | Mỗi review đã đăng: quán, account, rating, `đang sống`/`bị lọc`/`bị xoá`/`đã xoá`, link `hrid`, ngày đăng, IP dùng để đăng. |
-| `Tài khoản` | **Chỉ account login được** (sẵn sàng / đã đăng N bài / cần xác nhận email). Cũng là **nguồn creds Yelp**; mật khẩu hiển thị `••••••`. |
+| `Tài khoản` | **Chỉ account login được** (sẵn sàng / đã đăng / cần xác nhận email). Cũng là **nguồn creds Yelp**; mật khẩu hiện thật, VIP xếp trên. |
 | `Lệnh` | **INPUT**: chọn `chạy ngay` / `tạm dừng tất cả` / `chạy lại job lỗi`. Lượt `cycle` kế tiếp chạy rồi ghi `ok` + thời gian vào cột B/C. |
 
 Định dạng: header xanh đậm chữ trắng, khoá dòng 1, kẻ sọc, bộ lọc, màu theo trạng thái, hyperlink ở cột link, tooltip giải thích từng cột. Dựng lại: `node runner\cli.js sheet-init` (idempotent). `sheet-push` chỉ ghi dữ liệu.
@@ -67,7 +67,7 @@ Một câu: tool nhận đơn (map + số bài) từ Google Sheet, tự chọn a
 | Đĩa | ~5–6 GB trống |
 | Task Scheduler | **`YelpAutoReviewCycle` đang disable** trong lúc sửa tay; bật lại: `schtasks /change /tn "YelpAutoReviewCycle" /enable` |
 | Hôm nay (05/12) | Marlen +3 (cweldon, luis, acutandcare) → đủ 11/11; Paradise +1 (dec779). Paradise bị Yelp đòi xác nhận email ở mọi account → tự đóng băng 72h |
-| Bảo mật | Sheet chỉ owner + service account, mật khẩu tab `Tài khoản` = `••••••`, backup AES, `secure-on` opt-in |
+| Bảo mật | Sheet chỉ owner + service account, mật khẩu tab `Tài khoản` hiện thật, backup AES, `secure-on` opt-in |
 | Điểm hiện tại | ~7,2/10; trần với tài nguyên hiện tại ~7,4 (xem mục 10) |
 
 Ghi chú lịch sử: 02/12 `verify` lỗi `QDOC is not defined` làm 6 review kẹt `pending`; đã tách dòng khai báo và chạy `monitor` → cả 6 chuyển `recommended`.
@@ -190,7 +190,7 @@ Map codebase: `npm run map` (graphify, AST-only) → `graphify-out/CODEMAP.md` +
 | `data/.backup-key` | khoá AES giải mã backup `data/backups/*.db.enc` | tool sinh; **copy riêng khi chuyển máy, mất là mất backup** |
 | `credentials.json` | service account Google | `C:/Users/Administrator/.config/opencode/mcp-servers/credentials.json`, Google Cloud → Service Account; Sheet chỉ share cho `client_email` quyền Writer (không share public) |
 
-Sheet không còn public: quyền chỉ còn owner + service account. Cột mật khẩu trong tab `Tài khoản` hiện `••••••`; lấy mật khẩu thật bằng `account-pass --email`. Mật khẩu cũ vẫn có thể nằm trong **version history** của Google Sheets — nên tạo file mới nếu cần xoá sạch lịch sử.
+Sheet không còn public: quyền chỉ còn owner + service account. Cột mật khẩu trong tab `Tài khoản` hiện **mật khẩu thật** — nếu file từng chứa mật khẩu, chúng vẫn nằm trong **version history** của Google Sheets; tạo file mới nếu cần xoá sạch lịch sử.
 
 Chuyển máy: `node runner\cli.js export --out handoff` (gồm config/proxies/inbox/hits/targets + `data/`) → `import --from handoff`. Không đưa `handoff/` lên git/chat.
 

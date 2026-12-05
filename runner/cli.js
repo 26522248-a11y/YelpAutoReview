@@ -26,7 +26,7 @@ const HEAD = {
   dashboard: ['Mục', 'Số lượng', 'Ý nghĩa'],
   maps: ['Link map', 'Tên quán', 'Tổng số bài', 'Đã đăng', 'Bài/ngày', 'Hôm nay', 'Ưu tiên', 'Rating', 'Nội dung', 'Trạng thái', 'Ghi chú'],
   reviews: ['Quán', 'Tài khoản', 'Rating', 'Trạng thái', 'Link review', 'Ngày đăng', 'Ghi chú', 'IP'],
-  accounts: ['Tài khoản', 'Mật khẩu', 'Tên profile', 'Nhóm', 'Review', 'Ảnh', 'Bạn bè', 'Trạng thái', 'Đã đăng'],
+  accounts: ['Tài khoản', 'Mật khẩu', 'Tên profile', 'Review', 'Ảnh', 'Bạn bè', 'Trạng thái', 'Đã đăng'],
   commands: ['Lệnh', 'Trạng thái', 'Ghi chú'],
 };
 // Ghi chú (tooltip) cho từng ô header — để không ai phải đoán cột này nghĩa gì.
@@ -56,13 +56,12 @@ const NOTES = {
   ],
   accounts: [
     'Email account Yelp. Thêm dòng mới ở đây (email + mật khẩu) là tool tự dùng; dòng chưa có trạng thái sẽ được login/check khi chạy.',
-    'Mật khẩu.',
+    'Mật khẩu thật (hiển thị để bạn kiểm tra; sheet chỉ share cho owner + service account).',
     'Tên hiển thị trên Yelp.',
-    'VIP/Thường theo số review, ảnh, bạn bè.',
-    'Số review trên profile.',
-    'Số ảnh.',
-    'Số bạn bè.',
-    'sẵn sàng = login được, chưa đăng bài; đã đăng N bài; cần xác nhận email = Yelp chặn tới khi mở mail. Account sai mật khẩu / đóng / chưa check không hiện ở tab này.',
+    'Số review trên profile (Yelp cập nhật sau mỗi lần đăng).',
+    'Số ảnh trên profile.',
+    'Số bạn bè trên profile.',
+    'sẵn sàng = login được, chưa đăng bài; đã đăng = đã đăng ít nhất 1 bài; cần xác nhận email = Yelp chặn tới khi mở mail; sai mật khẩu; tài khoản đóng; chưa kiểm tra.',
     'Số bài tool đã đăng bằng account này.',
   ],
   commands: [
@@ -137,14 +136,14 @@ const WIDTHS = {
   dashboard: [260, 110, 430],
   maps: [250, 180, 110, 95, 95, 95, 105, 70, 90, 120, 220],
   reviews: [190, 240, 70, 110, 250, 140, 190, 150],
-  accounts: [240, 150, 150, 80, 70, 60, 70, 150, 80],
+  accounts: [240, 150, 150, 70, 60, 70, 150, 80],
   commands: [220, 110, 340],
 };
-const CENTER = { maps: [2, 3, 4, 5, 7], reviews: [2], accounts: [4, 5, 6, 8] };
+const CENTER = { maps: [2, 3, 4, 5, 7], reviews: [2], accounts: [3, 4, 5, 7] };
 // Dropdown cho các cột chọn nhanh: [cột 0-based, danh sách giá trị]
 const DROPDOWN = {
   maps: [[4, ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10']], [6, ['VIP', 'Thường']], [7, ['1', '2', '3', '4', '5']], [9, ['tự động', 'chờ', 'đang đăng', 'chờ mai', 'chờ giờ vàng', 'xong', 'tạm dừng']]],
-  accounts: [[3, ['VIP', 'Thường']]],
+  accounts: [[6, ['sẵn sàng', 'đã đăng', 'cần xác nhận email', 'sai mật khẩu', 'tài khoản đóng', 'chưa kiểm tra']]],
   commands: [[0, ['chạy ngay', 'tạm dừng tất cả', 'chạy lại job lỗi']]],
 };
 const WRAP = { maps: [10, 8], reviews: [6], accounts: [] };
@@ -157,7 +156,7 @@ const COLOR = {
 const RULES = {
   maps: [[9, 'TEXT_EQ', 'xong', 'green'], [9, 'TEXT_EQ', 'đang đăng', 'amber'], [9, 'TEXT_EQ', 'tạm dừng', 'red'], [9, 'TEXT_EQ', 'chờ mai', 'blue'], [9, 'TEXT_EQ', 'chờ giờ vàng', 'purple'], [9, 'TEXT_EQ', 'chờ', 'gray']],
   reviews: [[3, 'TEXT_EQ', 'đang sống', 'green'], [3, 'TEXT_EQ', 'bị lọc', 'amber'], [3, 'TEXT_EQ', 'bị xoá', 'red'], [3, 'TEXT_EQ', 'đã xoá', 'red'], [3, 'TEXT_EQ', 'chờ duyệt', 'gray']],
-  accounts: [[3, 'TEXT_EQ', 'VIP', 'purple', true], [7, 'TEXT_EQ', 'sẵn sàng', 'green', true], [7, 'TEXT_STARTS_WITH', 'đã đăng', 'blue'], [7, 'TEXT_EQ', 'cần xác nhận email', 'amber'], [7, 'TEXT_EQ', 'sai mật khẩu', 'red'], [7, 'TEXT_EQ', 'tài khoản đóng', 'red'], [7, 'TEXT_EQ', 'chưa kiểm tra', 'gray']],
+  accounts: [[6, 'TEXT_EQ', 'sẵn sàng', 'green', true], [6, 'TEXT_EQ', 'đã đăng', 'blue', true], [6, 'TEXT_EQ', 'cần xác nhận email', 'amber'], [6, 'TEXT_EQ', 'sai mật khẩu', 'red'], [6, 'TEXT_EQ', 'tài khoản đóng', 'red'], [6, 'TEXT_EQ', 'chưa kiểm tra', 'gray']],
 };
 async function decorate(c, tabs) {
   const auth = await C.auth(c);
@@ -179,6 +178,8 @@ async function decorate(c, tabs) {
     for (const [ci, list] of (DROPDOWN[k] || [])) req.push({ setDataValidation: { range: { sheetId: id, startRowIndex: 1, endRowIndex: 1000, startColumnIndex: ci, endColumnIndex: ci + 1 }, rule: { condition: { type: 'ONE_OF_LIST', values: list.map(v => ({ userEnteredValue: v })) }, showCustomUi: true, strict: false, inputMessage: 'Chọn trong danh sách' } } });
     if (k !== 'dashboard') req.push({ setBasicFilter: { filter: { range: { sheetId: id, startRowIndex: 0, endRowIndex: 1000, startColumnIndex: 0, endColumnIndex: last } } } });
     for (const [ci, type, val, color, bold] of (RULES[k] || [])) req.push({ addConditionalFormatRule: { index: 0, rule: { ranges: [{ sheetId: id, startRowIndex: 1, endRowIndex: 1000, startColumnIndex: ci, endColumnIndex: ci + 1 }], booleanRule: { condition: { type, values: [{ userEnteredValue: val }] }, format: { backgroundColor: COLOR[color], textFormat: { bold: !!bold } } } } } });
+    // Tab Tài khoản: tô tím cả dòng cho account VIP (theo review/ảnh/bạn bè).
+    // VIP được đánh dấu ★ ở cột Tên profile và luôn xếp trên.
   }
   for (let i = 0; i < req.length; i += 60) await C.batch(c, req.slice(i, i + 60)).catch(e => say('decorate lỗi:', e.message));
 }
@@ -186,7 +187,7 @@ async function sheetInit(c) {
   if (!c.spreadsheetId) throw new Error('thiếu spreadsheetId');
   const tabs = Object.entries(c.sheetTabs).filter(([k, t]) => t && HEAD[k]);
   for (const [k, t] of tabs) await C.ensure(c, t, HEAD[k]);
-  for (const [k, t] of tabs) await C.put(c, t, 'A1', [HEAD[k]]).catch(() => {});
+  for (const [k, t] of tabs) { await C.clear(c, t, 'A1:Z1').catch(() => {}); await C.put(c, t, 'A1', [HEAD[k]]).catch(() => {}); }
   await decorate(c, tabs);
   // Tooltip cho header
   const ids = await C.tabs(c), notes = [];

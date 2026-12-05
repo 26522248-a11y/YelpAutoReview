@@ -54,7 +54,7 @@ Không commit 2 file này.
 node runner/cli.js sheet-init
 ```
 
-Tạo 5 tab (`Tổng quan`, `Đơn`, `Kết quả`, `Tài khoản`, `Lệnh`) + header. File **chỉ share Writer cho `client_email` trong credentials**; không bật "ai có link" vì tab `Tài khoản` chứa creds (dù đã che `••••••`).
+Tạo 5 tab (`Tổng quan`, `Đơn`, `Kết quả`, `Tài khoản`, `Lệnh`) + header. File **chỉ share Writer cho `client_email` trong credentials**; không bật "ai có link" vì tab `Tài khoản` chứa mật khẩu thật.
 
 ## 4. Nạp và check account
 

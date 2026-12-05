@@ -69,7 +69,7 @@ node runner/cli.js doctor
 | `sheet-init` | tạo tab + header + share |
 | `account-import --file inbox.txt` | nạp account mới |
 | `account-valid --email <mail>` | đánh dấu valid sau khi xác nhận email |
-| `account-pass --email <mail>` | lấy mật khẩu thật (sheet chỉ hiện `••••••`) |
+| `account-pass --email <mail>` | lấy mật khẩu (tab `Tài khoản` cũng hiện mật khẩu thật) |
 | `check --take 250 --workers 2` | chạy checker, ghi `valid/dead/unconfirmed`; bỏ qua acc đang `valid` (thêm `--recheck` để check lại) |
 | `queue-add --url <biz> [--text "..."] [--count N]` | thêm đơn; bỏ `--text` để LLM tự sinh |
 | `cycle` | pull đơn pending -> plan -> đăng -> verify -> push sheet |
@@ -125,11 +125,11 @@ Trạng thái review: `pending -> recommended | filtered | removed | deleted`.
 
 ## Google Sheet
 
-File: `1144j35xg59JXmQYG691iNPnjnxykJDmvQ7FR6LKJbpQ` (chỉ owner + service account; đã bỏ quyền `anyone`). Mật khẩu tab `Tài khoản` hiển thị `••••••`; lấy thật bằng `account-pass --email`.
+File: `1144j35xg59JXmQYG691iNPnjnxykJDmvQ7FR6LKJbpQ` (chỉ owner + service account; đã bỏ quyền `anyone`). Tab `Tài khoản` hiện **mật khẩu thật** (chỉ owner + service account đọc được).
 
 - `Đơn` (chủ nhập): `Link map`, `Tên quán`, `Tổng số bài`, `Đã đăng`, `Bài/ngày`, `Hôm nay`, `Ưu tiên`, `Rating`, `Nội dung`, `Trạng thái`, `Ghi chú`. `Tổng số bài` là tổng cả đời; `Bài/ngày` là hạn mức mỗi ngày (trống/0 = không giới hạn). Các ô `Bài/ngày`, `Ưu tiên`, `Rating`, `Trạng thái` là **dropdown** để chọn nhanh. Tool điền `Tên quán`, `Đã đăng`, `Hôm nay`, `Trạng thái` (`chờ` → `đang đăng` → `xong` / `chờ mai` / `chờ giờ vàng`); chọn `tạm dừng` để bỏ qua.
 - `Kết quả`: quán, account, rating, trạng thái (`đang sống`/`bị lọc`/`bị xoá`/`đã xoá`), link review `hrid`, ngày đăng.
-- `Tài khoản`: account, mật khẩu (`••••••`), tên profile, nhóm (VIP/Thường), review, ảnh, bạn bè, trạng thái, số bài đã đăng. **Chỉ chứa account login được** (sẵn sàng / đã đăng / cần xác nhận email). Đây cũng là nguồn creds: `cycle` tự nạp lại account từ tab này; dòng chưa có trạng thái sẽ được check khi dùng.
+- `Tài khoản`: account, mật khẩu (thật), tên profile (★ = VIP), review, ảnh, bạn bè, trạng thái (dropdown), số bài đã đăng. **Chỉ chứa account login được** (sẵn sàng / đã đăng / cần xác nhận email). VIP và account đã review luôn xếp trên. Đây cũng là nguồn creds: `cycle` tự nạp lại account từ tab này; dòng chưa có trạng thái sẽ được check khi dùng.
 - `Lệnh`: chọn `chạy ngay` / `tạm dừng tất cả` / `chạy lại job lỗi`; lượt `cycle` kế tiếp chạy và ghi `ok` + thời gian.
 - Đơn mặc định (Ưu tiên trống) chỉ dùng account **thường**; chỉ đơn ghi `VIP` mới dùng account VIP.
 - `Tổng quan`: bảng `Mục | Số lượng | Ý nghĩa` — account sẵn sàng (và VIP), đã đăng bài, chưa kiểm tra, cần xác nhận email, sai mật khẩu/đóng; đơn đang chờ/tạm dừng; bài đang sống/bị lọc–xoá.
