@@ -465,6 +465,8 @@ function freeAccounts(alias, c) {
   const used = new Set([
     ...C.read('reviews').filter(r => r.alias === alias && r.state !== 'deleted').map(r => r.email),
     ...C.read('jobs').filter(j => j.alias === alias && ['done', 'already', 'queued'].includes(j.status)).map(j => j.email),
+    // Vừa bị đòi xác nhận email cho map này → nghỉ ngắn rồi mới thử lại (mặc định 6h).
+    ...C.read('jobs').filter(j => j.alias === alias && (j.status === 'needs_email' || j.code === 'NEEDS_EMAIL') && Date.now() - new Date(j.finishedAt || j.createdAt || 0).getTime() < Number(c?.options?.needsEmailCooldownHours ?? 6) * 3600e3).map(j => j.email),
   ]);
   // Cooldown 24h/account + nghỉ account đã bị lọc/xoá 2 lần trong 30 ngày.
   const now = Date.now(), coolCut = now - COOL_HOURS * 3600e3, badCut = now - 30 * 864e5;
@@ -473,10 +475,11 @@ function freeAccounts(alias, c) {
   for (const r of C.read('reviews')) if (['filtered', 'removed', 'deleted'].includes(r.state) && r.postedAt && new Date(r.postedAt).getTime() > badCut) badN[r.email] = (badN[r.email] || 0) + 1;
   // Trust gate: account đã biết mà dưới ngưỡng review/không avatar thì không dùng để đăng.
   const pool = C.read('accounts').filter(a => a.pass && !used.has(a.email) && !recent.has(a.email) && (badN[a.email] || 0) < 2 && M.canPost(a, c).ok);
-  // valid trước; hết thì lấy 'new' (chưa từng login) — login + chấm profile + review trong cùng 1 session.
+  // valid trước, rồi unconfirmed (tái dùng được), hết thì lấy 'new' — login + chấm profile trong cùng session.
   const valid = pool.filter(a => a.state === 'valid');
+  const unconf = pool.filter(a => a.state === 'unconfirmed');
   const fresh = pool.filter(a => a.state === 'new');
-  return [...valid, ...fresh];
+  return [...valid, ...unconf, ...fresh];
 }
 async function prefetchTexts(c) {
   const px = proxies()[0];
@@ -557,10 +560,18 @@ async function plan(c) {
     const fresh = poolAll.filter(a => a.state === 'new');
     let pool = knownFit.concat(fresh);
     // Xếp gọn: account sẵn sàng trước, dùng ít lần trước, profile nhiều review trước, rồi theo tên.
+    // Ưu tiên account có lịch sử thật (đã check, nhiều review) trước account chưa kiểm tra.
+    const trustRank = a => {
+      const r = Number(a.stats?.reviews || 0);
+      const known = r > 0 || !!(a.checkedAt || a.lastLoginAt);
+      if (!known) return 3;
+      return r >= 5 ? 0 : r >= 1 ? 1 : 2;
+    };
     pool.sort((a, b) =>
+      (trustRank(a) - trustRank(b)) ||
       ((a.state === 'valid' ? 0 : 1) - (b.state === 'valid' ? 0 : 1)) ||
-      ((a.reviewCount || 0) - (b.reviewCount || 0)) ||
       ((b.stats?.reviews || 0) - (a.stats?.reviews || 0)) ||
+      ((a.reviewCount || 0) - (b.reviewCount || 0)) ||
       String(a.email).localeCompare(String(b.email)));
     if (!pool.length) { C.upsert('queue', q => q.id, { ...q, status: 'no_account', note: `cần ${left} account ${wantVip ? 'VIP' : 'thường'} chưa review map này` }); continue; }
     const usedTexts = new Set(C.read('jobs').filter(j => j.alias === q.alias && j.status !== 'failed').map(j => j.text));

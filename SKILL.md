@@ -125,6 +125,7 @@ Tuỳ biến (`config.json`):
 | `options.minProfileReviews` | 1 | Account đã biết có dưới N review (và không avatar) bị loại khỏi pool đăng. Account chưa check vẫn dùng được, sau login tự chấm. |
 | `options.nrFreezeRate` / `nrFreezeMinReviews` / `nrFreezeDays` | 0.7 / 3 / 7 | Chỉ đóng băng map khi tỉ lệ lọc >70% với ≥3 review trong 7 ngày. |
 | `options.nrFreezeHours` | 72 | Thời gian đóng băng map tự động; hết hạn tự chạy lại. |
+| `options.needsEmailCooldownHours` | 6 | Account vừa bị đòi xác nhận email cho map đó không được chọn lại trong N giờ. |
 | `options.postGapMinutes` | 5 | Khoảng cách tối thiểu giữa 2 bài cùng business (chống burst). |
 | `options.geoMaxTzDiff` | 1 | Proxy lệch múi giờ business quá N giờ thì bỏ qua (`geo_mismatch`), không đăng. |
 | `retention.eventsDays` / `jobsDays` / `checkrunsDays` / `proxyDays` | 30 / 90 / 30 / 30 | Số ngày giữ events/jobs/checkruns/proxyHealth; job `queued` luôn giữ. |

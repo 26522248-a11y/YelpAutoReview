@@ -38,6 +38,7 @@ options:
   nrFreezeHours: 72
   nrFreezeRate: 0.7
   nrFreezeMinReviews: 3
+  needsEmailCooldownHours: 6
   postGapMinutes: 5
   geoMaxTzDiff: 1
 
