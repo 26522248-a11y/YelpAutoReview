@@ -13,7 +13,7 @@ stuffing account  ->  đơn của chủ  ->  đăng review  ->  verify  ->  moni
 - `lib/`: HTTP qua proxy, CDP/Chrome, GraphQL Yelp, Google Sheets, SQLite (`data/state.db`) + mirror JSONL.
 - Google Sheet là bảng điều khiển: chủ thêm đơn vào `Đơn`, xem `Kết quả` / `Tổng quan`.
 
-Nội dung review do **DeepSeek V4.1 Flash** sinh qua OpenCode Go (`opencode.ai/inference/go`), mỗi bài một văn phong khác, không dùng mẫu.
+Nội dung review do model cấu hình trong `config.json` (`llm.model`, mặc định **claude-haiku-5-5**) sinh qua OpenCode Go (`opencode.ai/inference/go`), mỗi bài một văn phong khác, không dùng mẫu.
 
 ## Độ bền review
 
@@ -114,7 +114,7 @@ File: `1144j35xg59JXmQYG691iNPnjnxykJDmvQ7FR6LKJbpQ` (chỉ owner + service acco
 Bảng được định dạng sẵn: header xanh đậm chữ trắng, khoá dòng 1, kẻ sọc, bộ lọc, màu theo trạng thái, độ rộng cột cố định. Chạy `node runner\cli.js sheet-init` để dựng lại format; `sheet-push` chỉ ghi dữ liệu.
 
 Chủ chỉ cần thêm dòng vào `Đơn` (tối thiểu `Link map` + `Tổng số bài`). `Tổng số bài` là tổng cho quán đó, không phải số bài/ngày. Tool tự chia account `valid` chưa review map đó, ưu tiên `VIP` trước.
-`Nội dung` để trống thì tool ghi `tự động` và `cycle` gọi DeepSeek V4.1 Flash sinh đủ; muốn tự đưa text thì dán `[{"text":"...","rating":5}]`. `--no-gen` để tắt sinh.
+`Nội dung` để trống thì tool ghi `tự động` và `cycle` gọi model llm.model sinh đủ; muốn tự đưa text thì dán `[{"text":"...","rating":5}]`. `--no-gen` để tắt sinh.
 
 ## Sheet là chuẩn
 

@@ -122,8 +122,8 @@ Tuỳ biến (`config.json`):
 | `options.defaultPerDay` | 0 | Hạn mức mặc định mỗi ngày khi cột `Bài/ngày` trống (0 = không giới hạn). |
 | `options.maxJobsPerOrder` | 1 | Số job tối đa/đơn/lượt `cycle`; `--burst` để đăng dồn. |
 | `options.accountCooldownHours` | 24 | Account không đăng lại trong N giờ. |
-| `options.minProfileReviews` | 3 | Account đã biết có dưới N review (và không avatar) bị loại khỏi pool đăng. Account chưa check vẫn dùng được, sau login tự chấm. |
-| `options.nrFreezeCount` / `nrFreezeDays` | 3 / 7 | Map có ≥N review bị lọc trong D ngày (hoặc tỉ lệ lọc ≥50%) tự đóng băng. |
+| `options.minProfileReviews` | 1 | Account đã biết có dưới N review (và không avatar) bị loại khỏi pool đăng. Account chưa check vẫn dùng được, sau login tự chấm. |
+| `options.nrFreezeRate` / `nrFreezeMinReviews` / `nrFreezeDays` | 0.7 / 3 / 7 | Chỉ đóng băng map khi tỉ lệ lọc >70% với ≥3 review trong 7 ngày. |
 | `options.nrFreezeHours` | 72 | Thời gian đóng băng map tự động; hết hạn tự chạy lại. |
 | `options.postGapMinutes` | 5 | Khoảng cách tối thiểu giữa 2 bài cùng business (chống burst). |
 | `options.geoMaxTzDiff` | 1 | Proxy lệch múi giờ business quá N giờ thì bỏ qua (`geo_mismatch`), không đăng. |

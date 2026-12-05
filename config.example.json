@@ -8,9 +8,9 @@
   "llm": {
     "baseUrl": "https://opencode.ai/inference/go/openai/v1/chat/completions",
     "apiKey": "oc_sk_...",
-    "model": "deepseek-v4.1-flash",
+    "model": "claude-haiku-5-5",
     "temperature": 1,
-    "maxTokens": 2400
+    "maxTokens": 3000
   },
   "durability": {
     "timeVisited": true,
@@ -36,12 +36,13 @@
     "pauseKeyword": "tạm dừng",
     "maxJobsPerOrder": 1,
     "accountCooldownHours": 24,
-    "minProfileReviews": 3,
-    "nrFreezeCount": 3,
+    "minProfileReviews": 1,
     "nrFreezeDays": 7,
     "nrFreezeHours": 72,
     "postGapMinutes": 5,
-    "geoMaxTzDiff": 1
+    "geoMaxTzDiff": 1,
+    "nrFreezeRate": 0.7,
+    "nrFreezeMinReviews": 3
   },
   "notify": {
     "enabled": true,

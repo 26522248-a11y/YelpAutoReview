@@ -21,7 +21,7 @@ Sửa `config.json`:
 
 - `spreadsheetId`: ID file Google Sheet (lấy giữa `/d/` và `/edit`).
 - `credentialsPath`: đường dẫn `credentials.json`.
-- `llm.apiKey`: OpenCode Go key (`oc_sk_...`). API tự gửi header `x-opencode-session`. `llm.baseUrl` giữ `https://opencode.ai/inference/go/openai/v1/chat/completions`, `llm.model` = `deepseek-v4.1-flash`.
+- `llm.apiKey`: OpenCode Go key (`oc_sk_...`). API tự gửi header `x-opencode-session`. `llm.baseUrl` giữ `https://opencode.ai/inference/go/openai/v1/chat/completions`, `llm.model` = `claude-haiku-5-5` (hoặc model khác trong gói Go; model có reasoning nên để `maxTokens` ≥ 3000).
 - `durability`: `timeVisited` (true), `dwellMin`/`dwellMax` giây.
 - `options`: `autoGen` (false = không sinh text), `minTextChars` (20), `defaultRating` (5), `defaultPerDay` (0), `peakOnly` + `peakWindows` (`[[11,14],[17,22]]` giờ địa phương của quán), `pauseKeyword` (`tạm dừng`), `maxJobsPerOrder` (1), `accountCooldownHours` (24).
 - `notify`: `enabled`, `cooldownHours` (6), `minValidAccounts` (10), `ntfy`/`telegram`/`webhook` (trống = chỉ ghi sheet + `data/NEEDS.txt`).

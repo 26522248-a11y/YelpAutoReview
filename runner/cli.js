@@ -230,10 +230,14 @@ async function sheetPull(c) {
     const done = Math.max(localDone, r.done || 0);
     const doneNote = r.done > localDone ? `Đã đăng trên sheet (${r.done}) > máy (${localDone}) → lấy theo sheet` : '';
     const paused = String(r.status).includes(String(c.options?.pauseKeyword || 'tạm dừng').toLowerCase()) || /pause/.test(r.status);
+    // Đóng băng tự động của tool: sheet cũng ghi "tạm dừng", nhưng không được ghi đè trạng thái local
+    // khi note AUTO_FREEZE còn hiệu lực (nếu không mỗi cycle pull sẽ bật lại).
+    const auto = /AUTO_FREEZE until (\S+)/.exec(cur?.note || '');
+    const stillFrozen = !!(paused && auto && Date.now() < new Date(auto[1]).getTime());
     C.upsert('queue', q => q.id, {
       id: cur ? cur.id : 'm_' + a, source: 'sheet', url: r.url, alias: a, name: r.name || cur?.name || '', need: r.need, priority: r.priority,
-      done, perDay: r.perDay, rating: r.rating, texts: r.texts.length ? r.texts : cur?.texts || [], autoText: r.texts.length ? false : (cur ? cur.autoText !== false : true), note: [r.note, doneNote].filter(Boolean).join(' · '),
-      status: paused ? 'paused' : done >= r.need ? 'done' : done ? 'running' : 'pending',
+      done, perDay: r.perDay, rating: r.rating, texts: r.texts.length ? r.texts : cur?.texts || [], autoText: r.texts.length ? false : (cur ? cur.autoText !== false : true), note: stillFrozen ? cur.note : [r.note, doneNote].filter(Boolean).join(' · '),
+      status: stillFrozen ? 'paused' : paused ? 'paused' : done >= r.need ? 'done' : done ? 'running' : 'pending',
     });
   }
   return by.size;
@@ -446,9 +450,7 @@ function addMap(url, alias, texts, rating, need) {
 function freeAccounts(alias, c) {
   const used = new Set([
     ...C.read('reviews').filter(r => r.alias === alias && r.state !== 'deleted').map(r => r.email),
-    ...C.read('jobs').filter(j => j.alias === alias && ['done', 'already', 'queued', 'needs_email'].includes(j.status)).map(j => j.email),
-    // Account từng bị Yelp đòi xác nhận email cho map này (kể cả job đã RETRY_EXHAUSTED) → không chọn lại.
-    ...C.read('jobs').filter(j => j.alias === alias && j.code === 'NEEDS_EMAIL' && Date.now() - new Date(j.createdAt || 0).getTime() < 7 * 864e5).map(j => j.email),
+    ...C.read('jobs').filter(j => j.alias === alias && ['done', 'already', 'queued'].includes(j.status)).map(j => j.email),
   ]);
   // Cooldown 24h/account + nghỉ account đã bị lọc/xoá 2 lần trong 30 ngày.
   const now = Date.now(), coolCut = now - COOL_HOURS * 3600e3, badCut = now - 30 * 864e5;
@@ -471,25 +473,45 @@ async function prefetchTexts(c) {
     if (!left) return;
     if (!freeAccounts(q.alias, c).length) return;
     const used = new Set(C.read('jobs').filter(j => j.alias === q.alias && j.status !== 'failed').map(j => j.text));
-    const avail = (q.texts || []).map(x => typeof x === 'string' ? { text: x, rating: q.rating || 5 } : x).filter(x => x && String(x.text || '').trim().length >= minChars && !used.has(x.text));
+    const recent = C.read('reviews').filter(r => r.text && Date.now() - new Date(r.postedAt || 0).getTime() < 14 * 864e5).map(r => r.text).slice(-30);
+    const avail = (q.texts || []).map(x => typeof x === 'string' ? { text: x, rating: q.rating || 5 } : x).filter(x => x && String(x.text || '').trim().length >= minChars && !used.has(x.text) && G.accept(x.text, [...used, ...recent]));
     if (avail.length >= left) return;
     let name = q.name;
     if (!name) { try { name = (await resolve(px, q.alias)).name; } catch (e) {} }
     try {
-      const got = await G.generate(c, { name, alias: q.alias, rating: q.rating || 5, need: Math.min(5, left - avail.length), avoid: [...used, ...avail.map(x => x.text)] });
+      const got = await G.generate(c, { name, alias: q.alias, rating: q.rating || 5, need: Math.min(5, left - avail.length), avoid: [...used, ...recent, ...avail.map(x => x.text)] });
       const add = got.map(x => ({ text: x, rating: q.rating || 5 }));
-      C.upsert('queue', x => x.id, { ...q, texts: [...(q.texts || []), ...add], autoText: true, updatedAt: new Date().toISOString() });
+      C.upsert('queue', x => x.id, { ...q, texts: [...(q.texts || []), ...add], autoText: true, status: 'pending', updatedAt: new Date().toISOString() });
     } catch (e) { log('gen', 'error', { alias: q.alias, err: e.message.slice(0, 120) }); }
   }));
+}
+
+async function unpauseSheet(c, alias) {
+  const tab = c.sheetTabs?.maps || 'Đơn';
+  try {
+    const rows = await C.values(c, tab, 'A2:K2000');
+    for (let i = 0; i < rows.length; i++) {
+      const url = String(rows[i][0] || '');
+      if (!url.includes(alias)) continue;
+      if (/AUTO_FREEZE/.test(String(rows[i][10] || '')) || /tạm dừng/i.test(String(rows[i][9] || ''))) {
+        await C.put(c, tab, 'J' + (i + 2), [['chờ']]);
+        await C.put(c, tab, 'K' + (i + 2), [['']]);
+      }
+      return;
+    }
+  } catch (e) { log('plan', 'unpause_sheet_error', { alias, err: e.message.slice(0, 120) }); }
 }
 
 async function plan(c) {
   const jobs = [], px = proxies()[0];
   const minChars = Number(c.options?.minTextChars || 20);
-  // Tự mở đóng băng đã hết hạn.
+  // Tự mở đóng băng đã hết hạn (và mở luôn trên sheet để pull không bật lại).
   for (const q of C.read('queue')) {
     const m = /AUTO_FREEZE until (\S+)/.exec(q.note || '');
-    if (q.status === 'paused' && m && Date.now() > new Date(m[1]).getTime()) C.upsert('queue', x => x.id, { ...q, status: 'pending', note: 'hết thời gian đóng băng, chạy lại' });
+    if (q.status === 'paused' && m && Date.now() > new Date(m[1]).getTime()) {
+      C.upsert('queue', x => x.id, { ...q, status: 'pending', note: 'hết thời gian đóng băng, chạy lại' });
+      await unpauseSheet(c, q.alias);
+    }
   }
   const pend = C.read('queue').filter(q => ['pending', 'running', 'no_account', 'waiting'].includes(q.status));
   const aliases = new Set(pend.map(q => q.alias));
@@ -517,7 +539,7 @@ async function plan(c) {
     // Chế độ mặc định (Ưu tiên trống hoặc "Thường"): KHÔNG dùng account VIP. Chỉ đơn ghi VIP mới lấy VIP.
     // Account 'new' (chưa check) vẫn được chọn để login -> chấm profile -> ghi lại sheet.
     const poolAll = freeAccounts(q.alias, c).filter(a => !runUsed.has(a.email));
-    const knownFit = poolAll.filter(a => a.state === 'valid' && (wantVip ? a.class === 'vip' : a.class !== 'vip'));
+    const knownFit = poolAll.filter(a => (a.state === 'valid' || a.state === 'unconfirmed') && (wantVip ? a.class === 'vip' : a.class !== 'vip'));
     const fresh = poolAll.filter(a => a.state === 'new');
     let pool = knownFit.concat(fresh);
     // Xếp gọn: account sẵn sàng trước, dùng ít lần trước, profile nhiều review trước, rồi theo tên.
@@ -528,13 +550,15 @@ async function plan(c) {
       String(a.email).localeCompare(String(b.email)));
     if (!pool.length) { C.upsert('queue', q => q.id, { ...q, status: 'no_account', note: `cần ${left} account ${wantVip ? 'VIP' : 'thường'} chưa review map này` }); continue; }
     const usedTexts = new Set(C.read('jobs').filter(j => j.alias === q.alias && j.status !== 'failed').map(j => j.text));
+    // Tránh cluster toàn cục: so với text 14 ngày gần đây của mọi map, không chỉ map này.
+    const recentTexts = C.read('reviews').filter(r => r.text && Date.now() - new Date(r.postedAt || 0).getTime() < 14 * 864e5).map(r => r.text).slice(-30);
     const rawTexts = (q.texts || []).map(x => typeof x === 'string' ? { text: x, rating: q.rating || 5 } : x);
-    let avail = rawTexts.filter(x => x && String(x.text || '').trim().length >= minChars && !usedTexts.has(x.text));
+    let avail = rawTexts.filter(x => x && String(x.text || '').trim().length >= minChars && !usedTexts.has(x.text) && G.accept(x.text, [...usedTexts, ...recentTexts]));
     let genErr = '';
     if (avail.length < left && !c.noGen) {
       for (let tries = 0; tries < 4 && avail.length < left; tries++) {
         try {
-          const got = await G.generate(c, { name: q.name || t.name, alias: q.alias, rating: q.rating || 5, need: Math.min(5, left - avail.length), avoid: [...usedTexts, ...avail.map(x => x.text)] });
+          const got = await G.generate(c, { name: q.name || t.name, alias: q.alias, rating: q.rating || 5, need: Math.min(5, left - avail.length), avoid: [...usedTexts, ...recentTexts, ...avail.map(x => x.text)] });
           const add = got.map(x => ({ text: x, rating: q.rating || 5 }));
           q.texts = [...(q.texts || []), ...add];
           C.upsert('queue', x => x.id, { ...q, texts: q.texts, autoText: true, updatedAt: new Date().toISOString() });
@@ -571,12 +595,13 @@ function apply(r) {
   else if (r.ev === 'needs_email') status = 'needs_email';
   else if (r.ev === 'already') status = 'already';
   else if (r.ev === 'nr_edit') status = 'already';
+  else if (r.ev === 'geo_fail') status = 'failed';
   else if (r.ev === 'create_error') status = 'failed';
   else if (r.ev === 'noise') status = 'queued';
   else status = attempts >= 3 ? 'failed' : 'queued';
   if (r.ev === 'login_fail' && r.state === 'badpass') status = 'failed';
   const note = (attempts > 1 ? '#' + attempts + ' ' : '') + (r.note || '');
-  C.upsert('jobs', x => x.jobId, { ...j, status, attempts, encid: r.encid || null, code: r.code || null, note: note.slice(0, 260), finishedAt: new Date().toISOString() });
+  C.upsert('jobs', x => x.jobId, { ...j, status, attempts, encid: r.encid || null, code: r.ev === 'geo_fail' ? 'GEO_MISMATCH' : (r.code || null), note: note.slice(0, 260), finishedAt: new Date().toISOString() });
   say('job', (r.alias || '').slice(0, 30), r.email, '->', status, r.encid || r.code || (r.note || '').slice(0, 20));
   const a = C.find('accounts', x => x.email === r.email);
   if (a) {
@@ -645,6 +670,7 @@ async function runJobs(c, jobs, mock) {
         try {
           const r = await B.chunk({ ...ctx, sess }, pend, slot.p, Date.now() % 100000, { px: pxS, skipGate: true }).catch(e => ({ ok: false, out: [], why: e.message }));
           got.push(...r.out);
+          if (!r.ok && r.why === 'geo') { for (const j of pend) got.push({ ...j, ev: 'geo_fail', note: 'proxy lệch múi giờ business' }); }
           pend = pend.filter(j => !got.some(x => x.jobId === j.jobId));
           if (!r.ok) { fails++; lastWhy = r.why; log('post', 'chunk_fail', r.why); if (r.why === 'block') { dead.add(slot.i); healthMark(slot.p, false, '403'); } } else { fails = 0; lastWhy = ''; healthMark(slot.p, true, '200'); }
         } finally { sess.close(); }
