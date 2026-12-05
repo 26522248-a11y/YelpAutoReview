@@ -129,7 +129,7 @@ File: `1144j35xg59JXmQYG691iNPnjnxykJDmvQ7FR6LKJbpQ` (chỉ owner + service acco
 
 - `Đơn` (chủ nhập): `Link map`, `Tên quán`, `Tổng số bài`, `Đã đăng`, `Bài/ngày`, `Hôm nay`, `Ưu tiên`, `Rating`, `Nội dung`, `Trạng thái`, `Ghi chú`. `Tổng số bài` là tổng cả đời; `Bài/ngày` là hạn mức mỗi ngày (trống/0 = không giới hạn). Các ô `Bài/ngày`, `Ưu tiên`, `Rating`, `Trạng thái` là **dropdown** để chọn nhanh. Tool điền `Tên quán`, `Đã đăng`, `Hôm nay`, `Trạng thái` (`chờ` → `đang đăng` → `xong` / `chờ mai` / `chờ giờ vàng`); chọn `tạm dừng` để bỏ qua.
 - `Kết quả`: quán, account, rating, trạng thái (`đang sống`/`bị lọc`/`bị xoá`/`đã xoá`), link review `hrid`, ngày đăng.
-- `Tài khoản`: account, mật khẩu (thật), tên profile (★ = VIP), review, ảnh, bạn bè, trạng thái (`sẵn sàng` / `đã đánh giá` / `sai pass`, **trống = Yelp đòi xác nhận email, tool bỏ qua**), số bài đã đăng, **các map đã review**. **Chỉ chứa account login được**; VIP và account đã đánh giá luôn xếp trên.
+- `Tài khoản`: account, mật khẩu (thật), tên profile (★ = VIP), review, ảnh, bạn bè, trạng thái (`sẵn sàng` / `đã đánh giá` / `sai pass`; Yelp đòi xác nhận email = IP bẩn, tool tự retry IP khác — không phải trạng thái), số bài đã đăng, **các map đã review**. **Chỉ chứa account login được**; VIP và account đã đánh giá luôn xếp trên.
 - `Lệnh`: chọn `chạy ngay` / `tạm dừng tất cả` / `chạy lại job lỗi`; lượt `cycle` kế tiếp chạy và ghi `ok` + thời gian.
 - Đơn mặc định (Ưu tiên trống) chỉ dùng account **thường**; chỉ đơn ghi `VIP` mới dùng account VIP.
 - `Tổng quan`: bảng `Mục | Số lượng | Ý nghĩa` — account sẵn sàng (và VIP), đã đăng bài, chưa kiểm tra, cần xác nhận email, sai mật khẩu/đóng; đơn đang chờ/tạm dừng; bài đang sống/bị lọc–xoá.

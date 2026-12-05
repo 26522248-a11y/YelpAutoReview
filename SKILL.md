@@ -68,7 +68,7 @@ Nguồn kiểm tra: dữ liệu máy (`reviews`) và trang profile của account
 
 - `done` + `encid` + `state=recommended`: đăng thành công, review sống.
 - `already`: account đã review biz, không phải lỗi.
-- `needs_email`: account bị Yelp đòi xác nhận email **sau khi link lặp lại trên exit thứ 2**. Link lần đầu chỉ là IP bẩn, không kết luận account.
+- `link`: Yelp đòi xác nhận email = **IP bẩn**, job được re-queue trên IP khác; không đổi trạng thái account, không coi là account chết.
 - `failed` + `code`: xem bảng lỗi trong `SETUP.md`.
 
 Sau khi chạy, báo: số đơn, số `done`, số `recommended`, encid, account, IP. Không báo xong nếu còn job chưa có verdict.
@@ -94,7 +94,7 @@ Sau khi sửa phải chờ 24–72h mới kết luận; vẫn NR thì mới xoá
 | `Tổng quan` | `Mục`, `Số lượng`, `Ý nghĩa` — account sẵn sàng (và VIP), đã đăng bài, chưa kiểm tra, cần xác nhận email, sai mật khẩu/đóng; đơn đang chờ/tạm dừng; bài đang sống/bị lọc–xoá. Đầu tab là khối `CẦN BẠN`. |
 | `Đơn` | `Link map`, `Tên quán`, `Tổng số bài`, `Đã đăng`, `Bài/ngày`, `Hôm nay`, `Ưu tiên`, `Rating`, `Nội dung`, `Trạng thái`, `Ghi chú`. **Các ô chọn nhanh là dropdown**: `Bài/ngày` (0–10), `Ưu tiên` (VIP/Thường), `Rating` (1–5), `Trạng thái` (tự động / chờ / đang đăng / chờ mai / chờ giờ vàng / xong / tạm dừng). Link là hyperlink bấm được. |
 | `Kết quả` | `Quán`, `Tài khoản`, `Rating`, `Trạng thái`, `Link review`, `Ngày đăng`, `Ghi chú`. Mới nhất lên đầu. |
-| `Tài khoản` | `Tài khoản`, `Mật khẩu` (thật), `Tên profile` (★ = VIP), `Review`, `Ảnh`, `Bạn bè`, `Trạng thái` (dropdown: sẵn sàng / đã đánh giá / sai pass; trống = Yelp đòi xác nhận email, tool bỏ qua), `Đã đăng`, `Đã review map`. **Chỉ ghi account login được**; VIP + account đã đánh giá xếp trên. |
+| `Tài khoản` | `Tài khoản`, `Mật khẩu` (thật), `Tên profile` (★ = VIP), `Review`, `Ảnh`, `Bạn bè`, `Trạng thái` (dropdown: sẵn sàng / đã đánh giá / sai pass), `Đã đăng`, `Đã review map`. Yelp đòi xác nhận email là **IP bẩn**, tool retry IP khác, không đổi trạng thái. VIP + account đã đánh giá xếp trên. |
 | `Lệnh` | Chọn `chạy ngay` / `tạm dừng tất cả` / `chạy lại job lỗi`; cycle kế tiếp chạy và ghi kết quả. |
 
 Tab `Tài khoản` xếp theo: **sẵn sàng** (VIP trước, nhiều review trước) → **đã đăng N bài** → **cần xác nhận email**. Màu: VIP tím, sẵn sàng xanh lá, đã đăng xanh dương, cần xác nhận vàng.
@@ -202,7 +202,7 @@ Map có `Ưu tiên = VIP` chỉ nhận VIP; `Thường` chỉ nhận Thường; 
 2. 1 account = 1 review/business.
 3. 403/429: bỏ IP, không retry ngay trên IP đó.
 4. Mint rỗng 2 lần: bỏ IP.
-5. `link` lần 1 = IP bẩn, re-queue trên exit khác; chỉ `needs_email` khi lặp lại lần 2. Account `valid` không bị hạ.
+5. `link` = IP bẩn → re-queue trên exit khác (tối đa 3 lượt), **không đổi trạng thái account**.
 6. Health-gate proxy trước mỗi chunk; 407 (quota Oxylabs) hoặc 403/429 → quarantine proxy đó 1h.
 7. Đổi IP = relaunch Chrome, không xoay upstream trong browser đang sống.
 8. Token rỗng: re-arm widget rồi mint lại; 2 lần liên tiếp → bỏ chunk, đổi IP, không POST token rỗng.

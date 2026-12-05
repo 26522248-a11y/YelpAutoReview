@@ -61,7 +61,7 @@ const NOTES = {
     'Số review trên profile (Yelp cập nhật sau mỗi lần đăng).',
     'Số ảnh trên profile.',
     'Số bạn bè trên profile.',
-    'Trạng thái: sẵn sàng = login được, chưa đăng bài; đã đánh giá = đã đăng ít nhất 1 bài; sai pass = sai mật khẩu. Để trống = Yelp đòi xác nhận email (tool bỏ qua).',
+    'Trạng thái: sẵn sàng = login được, chưa đăng bài; đã đánh giá = đã đăng ít nhất 1 bài; sai pass = sai mật khẩu. Yelp đòi xác nhận email là do IP bẩn → tool tự retry IP khác, không đổi trạng thái.',
     'Số bài tool đã đăng bằng account này.',
     'Các map account này đã review (kèm trạng thái sống/lọc/xoá).',
   ],
@@ -618,7 +618,7 @@ async function plan(c) {
 }
 function apply(r) {
   const j = C.find('jobs', x => x.jobId === r.jobId); if (!j) return;
-  const retryable = ['retry', 'login_fail', 'block'].includes(r.ev);
+  const retryable = ['retry', 'login_fail', 'block', 'link'].includes(r.ev);
   const attempts = (j.attempts || 0) + (retryable ? 1 : 0);
   let status;
   if (r.ev === 'created') status = 'done';

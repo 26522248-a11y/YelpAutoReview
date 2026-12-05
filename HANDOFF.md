@@ -239,7 +239,7 @@ Tự động: `YelpAutoReviewCycle` (15 phút + at logon) và `YelpAutoReviewWat
 2. Không headless (hCaptcha trả token rỗng).
 3. Mint token và POST review phải cùng IP.
 4. 1 account = 1 review/business.
-5. 403/429 → bỏ IP đó cả lần chạy; mint rỗng 2 lần → bỏ IP; magic link → coi là IP bẩn, retry trên exit khác; chỉ `needs_email` khi lặp lại lần 2.
+5. 403/429 → bỏ IP đó cả lần chạy; mint rỗng 2 lần → bỏ IP; magic link (`link`) → IP bẩn, retry trên exit khác, **không đổi trạng thái account**.
 6. Đổi IP = relaunch Chrome, không xoay upstream trong browser đang sống.
 7. Không chạy 2 `cycle` cùng lúc (lock file).
 8. Không commit `config.json`, `proxies.txt`, `inbox.txt`, `data/`.
