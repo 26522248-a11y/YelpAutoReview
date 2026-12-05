@@ -73,6 +73,10 @@ Nguồn kiểm tra: dữ liệu máy (`reviews`) và trang profile của account
 
 Sau khi chạy, báo: số đơn, số `done`, số `recommended`, encid, account, IP. Không báo xong nếu còn job chưa có verdict.
 
+## Reaudit (tự động 3 ngày)
+
+`node runner\cli.js reaudit` kiểm tra NR các map, xoá review bị lọc rồi đăng lại. Task Windows `YelpAutoReviewReaudit` chạy 09:00 mỗi 3 ngày.
+
 ## Monitor
 
 ```powershell

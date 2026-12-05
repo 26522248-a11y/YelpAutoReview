@@ -216,6 +216,7 @@ node runner\cli.js check --take 250 --workers 2
 node runner\cli.js queue-add --url "https://www.yelp.com/biz/<alias>" --count 1
 node runner\cli.js cycle --dry            # xem kế hoạch, không đăng
 node runner\cli.js cycle                  # đăng thật
+node runner\cli.js reaudit                     # kiểm tra NR, xoá + đăng lại (task 3 ngày/lần)
 node runner\cli.js monitor --since-hours 24
 node runner\cli.js alerts                 # xem tool đang cần gì + đẩy kênh ngoài
 node runner\cli.js alerts --test          # gửi thử ngay, bỏ qua cooldown

@@ -619,6 +619,20 @@ async function plan(c) {
 }
 function apply(r) {
   const j = C.find('jobs', x => x.jobId === r.jobId); if (!j) return;
+  if (r.ev === 'removed' || r.ev === 'delete_fail') {
+    const ok = r.ev === 'removed';
+    C.upsert('jobs', x => x.jobId, { ...j, status: ok ? 'cancelled' : 'failed', code: ok ? 'REAUDIT_DELETED' : 'DELETE_FAIL', note: r.note || '', finishedAt: new Date().toISOString() });
+    if (ok) {
+      const rv = C.find('reviews', x => x.encid === j.encid);
+      if (rv) C.upsert('reviews', x => x.encid, { ...rv, state: 'deleted', note: 'reaudit: xoá vì bị lọc, đăng lại', reauditAt: new Date().toISOString() });
+      const q = C.find('queue', x => x.alias === j.alias);
+      if (q) C.upsert('queue', x => x.id, { ...q, done: Math.max(0, (q.done || 0) - 1), status: 'pending', note: 'reaudit: đang đăng lại' });
+      const a = C.find('accounts', x => x.email === j.email);
+      if (a) C.upsert('accounts', x => x.email, { ...a, lastReviewAt: '', state: 'valid' });
+    }
+    say('reaudit', ok ? 'deleted' : 'delete_fail', j.email, j.alias, r.note || '');
+    return;
+  }
   const retryable = ['retry', 'login_fail', 'block', 'link'].includes(r.ev);
   const attempts = (j.attempts || 0) + (retryable ? 1 : 0);
   let status;
@@ -974,6 +988,76 @@ async function runCmd(c, a) {
 }
 
 
+async function reauditCmd(c, a) {
+  if (!a.locked) lock();
+  const px = proxies();
+  if (!px.length) throw new Error('cần proxy sống trong proxies.txt');
+  const aliases = a.alias ? [String(a.alias)] : C.read('queue').map(q => q.alias);
+  const done = { checked: 0, deleted: 0, failed: 0, reposted: 0 };
+  const affected = new Set();
+
+  // 1) Xác minh trạng thái live cho mọi review chưa xoá của các map.
+  for (const alias of aliases) {
+    const rs = C.read('reviews').filter(r => r.alias === alias && r.state !== 'deleted' && r.encid);
+    if (!rs.length) continue;
+    let v = [];
+    try { v = await C.verify(px[0], alias, rs.map(r => r.encid)); } catch (e) { log('reaudit', 'verify_fail', { alias, err: e.message }); continue; }
+    for (const x of v) {
+      const r = C.find('reviews', y => y.encid === x.encid);
+      if (r && x.state && x.state !== r.state) C.upsert('reviews', y => y.encid, { ...r, state: x.state, verifiedAt: new Date().toISOString() });
+    }
+  }
+
+  // 2) Review bị lọc/xoá → xoá trên Yelp bằng flow login chuẩn (runJobs + job.remove).
+  const targets = C.read('reviews').filter(r => aliases.includes(r.alias) && ['filtered', 'removed'].includes(r.state) && r.encid && r.email);
+  done.checked = targets.length;
+  if (a.dry) {
+    for (const r of targets) say('DRY', r.alias, r.encid, r.email, r.state);
+  } else if (targets.length) {
+    const delJobs = [];
+    for (const r of targets) {
+      const acc = C.find('accounts', x => x.email === r.email);
+      if (!acc || !acc.pass) { done.failed++; log('reaudit', 'no_cred', { encid: r.encid, email: r.email }); continue; }
+      const biz = (C.find('queue', x => x.alias === r.alias) || {}).encid || r.biz || '';
+      delJobs.push({ jobId: 'rd_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), alias: r.alias, biz, email: acc.email, pass: acc.pass, rating: r.rating || 5, text: '', encid: r.encid, remove: true });
+    }
+    if (delJobs.length) {
+      for (let round = 0; round < 3; round++) {
+        const left = delJobs.filter(j => { const rv = C.find('reviews', x => x.encid === j.encid); return rv && ['filtered', 'removed'].includes(rv.state); });
+        if (!left.length) break;
+        await runJobs(c, left);
+      }
+    }
+    for (const r of targets) {
+      const cur = C.find('reviews', x => x.encid === r.encid);
+      if (cur && cur.state === 'deleted') { done.deleted++; affected.add(r.alias); }
+    }
+    done.failed = targets.length - done.deleted;
+  }
+
+  // 3) Đăng lại: nới maxJobsPerOrder + gap ngắn trong lượt này.
+  if (affected.size) {
+    const keep = { max: c.options.maxJobsPerOrder, gap: c.options.postGapMinutes };
+    c.options = { ...c.options, maxJobsPerOrder: 0, postGapMinutes: Number(c.options.reauditGapMinutes ?? 1) };
+    try {
+      for (let round = 0; round < 4; round++) {
+        await prefetchTexts(c).catch(e => log('reaudit', 'gen_fail', { err: e.message }));
+        const jobs = await plan(c);
+        if (!jobs.length) break;
+        await runJobs(c, jobs);
+        done.reposted += C.read('jobs').filter(j => jobs.some(x => x.jobId === j.jobId) && j.status === 'done').length;
+      }
+    } finally { c.options = { ...c.options, maxJobsPerOrder: keep.max, postGapMinutes: keep.gap }; }
+    await verifyList(C.read('reviews').filter(r => affected.has(r.alias) && r.state === 'pending')).catch(() => {});
+    await sheetPush(c);
+  }
+  C.metaSet('last_reaudit', new Date().toISOString());
+  say(JSON.stringify({ ok: a.dry ? true : done.deleted === done.checked, ...done, maps: [...affected] }, null, 2));
+  if (done.failed) process.exitCode = 2;
+  return done;
+}
+
+
 (async () => {
   const a = args(process.argv.slice(2)), cmd = a._[0] || 'help';
   logger.init({ level: a['log-level'] || process.env.LOG_LEVEL, dir: a['log-dir'] || process.env.LOG_DIR, file: a['log-file'] });
@@ -1056,6 +1140,7 @@ async function runCmd(c, a) {
         say('queued', addMap(url, alias, texts, rating, Number(a.count || texts.length || 1))); return await sheetPush(c).catch(() => {});
       }
       case 'run': return await runCmd(c, a);
+      case 'reaudit': return await reauditCmd(c, a);
       case 'maintain': return say(JSON.stringify(await require('../lib/maintenance').run(c), null, 2));
       case 'prune': return say(JSON.stringify(require('../lib/maintenance').pruneData(c), null, 2));
       case 'vacuum': return say(JSON.stringify({ ok: C.DB.vacuum(), size_mb: Math.round(C.DB.size() / 1e6) }, null, 2));
@@ -1072,7 +1157,7 @@ async function runCmd(c, a) {
       }
       case 'dashboard': return await require('./dashboard').start(c, a);
       case 'report': return await report();
-      default: say('run --input <file> | doctor | maintain | prune | vacuum | sheet-init | sheet-pull | sheet-push | sync | db [--rebuild|--vacuum] | account-import | account-valid --email | account-pass --email | secure-on/off | check [--recheck] | queue-add | cycle [--dry|--mock|--no-gen|--anytime|--burst] | alerts [--test] | dashboard [--port] | monitor | restore --file | delete --force | export/import | report');
+      default: say('run --input <file> | reaudit [--dry] [--alias] | doctor | maintain | prune | vacuum | sheet-init | sheet-pull | sheet-push | sync | db [--rebuild|--vacuum] | account-import | account-valid --email | account-pass --email | secure-on/off | check [--recheck] | queue-add | cycle [--dry|--mock|--no-gen|--anytime|--burst] | alerts [--test] | dashboard [--port] | monitor | restore --file | delete --force | export/import | report');
     }
   } catch (e) { logger.error('FATAL ' + (e.stack || e.message)); process.exit(1); }
 })();
