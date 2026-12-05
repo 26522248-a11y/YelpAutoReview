@@ -160,11 +160,14 @@ const RULES = {
 };
 async function decorate(c, tabs) {
   const auth = await C.auth(c);
-  const meta = await (await fetch('https://sheets.googleapis.com/v4/spreadsheets/' + c.spreadsheetId + '?fields=sheets(properties(sheetId,title),bandedRanges,conditionalFormats)', { headers: { authorization: 'Bearer ' + auth } })).json();
+  const meta = await (await fetch('https://sheets.googleapis.com/v4/spreadsheets/' + c.spreadsheetId + '?fields=sheets(properties(sheetId,title,gridProperties.columnCount),bandedRanges,conditionalFormats)', { headers: { authorization: 'Bearer ' + auth } })).json();
   const req = [];
   for (const [k, t] of tabs) {
     const sh = (meta.sheets || []).find(x => x.properties.title === t); if (!sh) continue;
     const id = sh.properties.sheetId, last = HEAD[k].length;
+    // Xoá mọi cột thừa sau header (dữ liệu/ghi chú/validation cũ ở I..T sẽ biến mất).
+    const colCount = sh.properties.gridProperties?.columnCount || last;
+    if (colCount > last) req.push({ deleteDimension: { range: { sheetId: id, dimension: 'COLUMNS', startIndex: last, endIndex: colCount } } });
     for (const b of sh.bandedRanges || []) req.push({ deleteBanding: { bandedRangeId: b.bandedRangeId } });
     (sh.conditionalFormats || []).forEach(() => req.push({ deleteConditionalFormatRule: { sheetId: id, index: 0 } }));
     req.push({ updateSheetProperties: { properties: { sheetId: id, tabColor: THEME.tab[k] || THEME.header, gridProperties: { frozenRowCount: 1 } }, fields: 'tabColor,gridProperties.frozenRowCount' } });
