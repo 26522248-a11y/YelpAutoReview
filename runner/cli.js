@@ -446,7 +446,9 @@ function addMap(url, alias, texts, rating, need) {
 function freeAccounts(alias) {
   const used = new Set([
     ...C.read('reviews').filter(r => r.alias === alias && r.state !== 'deleted').map(r => r.email),
-    ...C.read('jobs').filter(j => j.alias === alias && ['done', 'already', 'queued'].includes(j.status)).map(j => j.email),
+    ...C.read('jobs').filter(j => j.alias === alias && ['done', 'already', 'queued', 'needs_email'].includes(j.status)).map(j => j.email),
+    // Account từng bị Yelp đòi xác nhận email cho map này (kể cả job đã RETRY_EXHAUSTED) → không chọn lại.
+    ...C.read('jobs').filter(j => j.alias === alias && j.code === 'NEEDS_EMAIL' && Date.now() - new Date(j.createdAt || 0).getTime() < 7 * 864e5).map(j => j.email),
   ]);
   // Cooldown 24h/account + nghỉ account đã bị lọc/xoá 2 lần trong 30 ngày.
   const now = Date.now(), coolCut = now - COOL_HOURS * 3600e3, badCut = now - 30 * 864e5;
