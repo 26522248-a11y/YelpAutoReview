@@ -1,6 +1,6 @@
 # HANDOFF — đọc file này trước khi làm bất cứ gì
 
-Cập nhật: 03/12/2026 (sau refactor + graphify). Repo `C:\Users\Administrator\YelpAutoReview` (remote `26522248-a11y/YelpAutoReview`).
+Cập nhật: 04/12/2026 (xử lý 7 review NR ở Paradise + Marlen). Repo `C:\Users\Administrator\YelpAutoReview` (remote `26522248-a11y/YelpAutoReview`).
 Sheet: https://docs.google.com/spreadsheets/d/1144j35xg59JXmQYG691iNPnjnxykJDmvQ7FR6LKJbpQ/edit
 LLM: OpenCode Go, model `deepseek-v4.1-flash`.
 Máy: Windows, Node 24, 4 GB RAM, ổ C còn ~2,1 GB. Graphify (Python) ở `C:\graphify` — xem mục 3.5.
@@ -52,7 +52,7 @@ Một câu: tool nhận đơn (map + số bài) từ Google Sheet, tự chọn a
 
 ---
 
-## 2. Trạng thái hiện tại (03/12/2026, 09:xx)
+## 2. Trạng thái hiện tại (04/12/2026)
 
 | Hạng mục | Giá trị |
 |---|---|
@@ -60,14 +60,14 @@ Một câu: tool nhận đơn (map + số bài) từ Google Sheet, tự chọn a
 | Ưu tiên | cả 2 đơn để trống → **chỉ dùng account thường** |
 | Account | 183 tổng: 61 valid (52 sẵn sàng: 50 thường + 2 VIP), 36 cần xác nhận email, 41 sai mật khẩu, 1 đóng, 44 chưa check |
 | Account mới 02/12 | 42 dòng chủ đưa, import thẳng `valid` + `hitAt` (chưa login thử); lần dùng đầu tự kiểm, sai pass sẽ thành `dead` |
-| Review | 15 dòng: 14 đang sống, 1 đã xoá; 15 review cũ không có IP |
-| Proxy | 6 Oxylabs trong `proxies.txt`; **đang bẩn** (`ddok:false` khi smoke), `proxyHealth` 0 dòng. Code đã hỗ trợ Oxylabs / host:port:user:pass / http / socks5 nhưng chưa có proxy mới |
-| Job | 23 job: 13 done, 0 failed, 10 needs_email; không job treo (`hung 0`) |
-| Đĩa | ~2,1–2,3 GB trống (ngưỡng abort 2 GB) |
-| Task Scheduler | `YelpAutoReviewCycle`: at logon + mỗi 15 phút → `run-cycle.cmd` → `cycle`, log `data/task.log`, Interactive (cần user đăng nhập). `YelpAutoReviewWatchdog`: mỗi 10 phút, restart nếu heartbeat cũ > 35 phút và không có lock |
-| Hôm nay (03/12) | Chưa đăng bài nào; 6 bài của 02/12 đã verify `recommended` |
-| Bảo mật | Sheet chỉ owner + service account (đã bỏ `anyone`), mật khẩu tab `Tài khoản` = `••••••`, backup AES, `secure-on` opt-in |
-| Điểm hiện tại | ~7,1/10; trần với tài nguyên hiện tại ~7,4 (xem mục 10) |
+| Review | 17 dòng: 9 đang sống, 7 bị lọc, 1 đã xoá. 7 review NR (Paradise 5 + Marlen 2) đã được **sửa toàn bộ text mới** lúc 04/12, chờ Yelp duyệt lại |
+| Proxy | 6 Oxylabs trong `proxies.txt` (đang quarantine); đã test thêm 1 proxy socksnode dạng http (`global.socksnode.com:10000`, session id thay được) |
+| Job | 146 job: 13 done, 122 failed, 10 needs_email (failed tăng do `check`), `hung 0` |
+| Đĩa | ~6 GB trống |
+| Task Scheduler | `YelpAutoReviewCycle`: at logon + mỗi 15 phút → `run-cycle.cmd` → `cycle`, log `data/task.log`, Interactive. `YelpAutoReviewWatchdog`: mỗi 10 phút, restart nếu heartbeat cũ > 35 phút và không có lock |
+| Hôm nay (04/12) | Sửa 7 review NR: Sang L., Marwan O., Christopher Q., Fabian Y., Yasuhiro M. (Paradise) + Yasuhiro M., Mike F. (Marlen). Tất cả text đã đổi và lưu trên Yelp; trạng thái vẫn `filtered` ngay sau sửa (bình thường, cần 24–72h) |
+| Bảo mật | Sheet chỉ owner + service account, mật khẩu tab `Tài khoản` = `••••••`, backup AES, `secure-on` opt-in |
+| Điểm hiện tại | ~7,2/10; trần với tài nguyên hiện tại ~7,4 (xem mục 10) |
 
 Ghi chú lịch sử: 02/12 `verify` lỗi `QDOC is not defined` làm 6 review kẹt `pending`; đã tách dòng khai báo và chạy `monitor` → cả 6 chuyển `recommended`.
 
@@ -242,6 +242,12 @@ Tự động: `YelpAutoReviewCycle` (15 phút + at logon) và `YelpAutoReviewWat
 ---
 
 ## 9. Bẫy đã gặp (mới nhất ở trên)
+
+- **Sửa review NR: URL Yelp đã đổi (04/12)**: `/writeareview/edit?encid=` trả **404**. Editor hiện là SPA: `/writeareview/biz/<bizEncid>?review_id=<encid>`, nội dung nằm trong `div[contenteditable=true]`, phải chờ React hydrate text cũ rồi select-all + `Input.insertText` (fallback `execCommand('insertText')`) và bấm `Post Review`. Đã vá `editReview()` trong `lib/browser.js` (nhận thêm `bizEncid`). Script tay: `node scripts\nr-repair.js --encid <id>`, kiểm bằng `node scripts\nr-check.js`.
+- **Đăng 2 review cùng business cách nhau 7 ms (01/12)**: Paradise có 2 bài lúc `16:59:06.669` và `.676` (2 worker/chunk) → cả 2 bị NR. Đã thêm gap tối thiểu **60 s/business** trong `chunk()` (`post_gap`), dùng Map chung giữa các worker trong process.
+- **Text gần trùng bị lọc**: nhiều bài mở gần y hệt ("Stopped in on a Thursday around 4:30…"). `lib/gen.js` giờ chặn cặp có Jaccard trigram **≥ 0.5** với text đã dùng.
+- **Account profile rỗng**: `freeAccounts` loại account `stats.reviews = 0` và không avatar (nhóm bị NR hàng loạt); account `new` chưa có stats vẫn được dùng và chấm sau login.
+- **Login lặp nhiều lần/ngày → magic link**: sửa 7 account trong ~30 phút làm 2 account (`c.quick1985`, `maros-haus…`) trả link liên tiếp; chờ vài giờ rồi thử lại thì được. Đừng kết luận account chết.
 
 - **Refactor 03/12**: `runner/cli.js` giờ import `lib/model.js` (helper thuần) và `lib/sheet.js` (push/pull/linkify). Đừng copy lại helper vào cli; sửa `model`/`sheet` rồi chạy `npm test`.
 - **Magic link là IP-level, không phải account-level** (03/12): body `We need to confirm it's really you` nghĩa là Yelp **không so mật khẩu** vì exit bẩn — cùng account đó trên exit sạch login được. Đã port 4 fix vào `batch-fast.js`: `TZID/LOCALE` override (`America/Chicago` + `en-US`, ghi `event:"tz"`), gate `session_bad` (3 link/unable + 0 so mật khẩu trong 12 POST đầu → kill session, re-queue row), `isLink` loại `isInvalid`, `hcaptcha.reset()` trước mỗi `execute()`. `check` giờ chỉ đánh `unconfirmed` khi link lặp trên exit thứ 2; account `valid` không bị hạ. 8 account bị đánh oan hôm 03/12 đã trả về `new`.

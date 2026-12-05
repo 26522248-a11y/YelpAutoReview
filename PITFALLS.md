@@ -222,3 +222,34 @@ Cause: relay/CDP ports are fixed per worker id, so the same slot collides.
 
 Fix: `LP`/`CP` are `let`; `listen()` is retried up to 12 times, each retry picking a random
 pair in 20000-40000. Only after 12 failures does the worker record `abort why=port`.
+## 32. Edit review URL 404 (Yelp SPA editor)
+
+Symptom: https://www.yelp.com/writeareview/edit?encid=<encid> always returns `Page not found (404)`, so the NR "s?a text" branch never works.
+
+Cause: Yelp moved the editor to a SPA route: /writeareview/biz/<bizEncid>?review_id=<encid>. The text is not a <textarea> but a div[contenteditable=true] rendered by React; posting the old URL cannot work.
+
+Fix: navigate to the SPA route, wait until the contenteditable holds the old text (React hydrate), select all, Input.insertText (fallback document.execCommand('insertText')), then click Post Review. editReview() in lib/browser.js now takes (s, bizEncid, encid, text). Keep the same stars; promotion is not instant.
+
+## 33. Two reviews on the same business 7 ms apart
+
+Symptom: two 5-star reviews on Paradise posted at 16:59:06.669 and 16:59:06.676, both ended up in NR.
+
+Cause: jobs for one alias were split across chunks and two workers called CreateReview in parallel; burst timing is a stronger spam signal than text.
+
+Fix: chunk() keeps a module-level lastPostAt map and sleeps until 60 s have passed since the previous post/edit on the same alias (post_gap event).
+
+## 34. Near-duplicate review openings
+
+Symptom: several NR reviews started almost identically ("Stopped in on a Thursday around 4:30 with no appointment...", "Stopped by after work on a Thursday without an appointment...").
+
+Cause: the generator only rejected exact 60-char prefixes.
+
+Fix: lib/gen.js rejects candidates whose trigram Jaccard similarity with avoided text is >= 0.5.
+
+## 35. Bulk NR repair triggers magic-link
+
+Symptom: after editing 5 accounts in ~30 minutes, the next logins for c.quick1985@gmail.com and maros-haus-und-garten@t-online.de returned `We need to confirm it's really you` on 2-3 consecutive exits.
+
+Cause: many logins from different IPs in a short window (account-level anomaly), not a wrong password.
+
+Fix: repair at most 1-2 accounts per run, one batch per day; on link, retry hours later, never mark the account dead.

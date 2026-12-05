@@ -453,7 +453,9 @@ function freeAccounts(alias) {
   const recent = new Set(C.read('accounts').filter(a => a.lastReviewAt && new Date(a.lastReviewAt).getTime() > coolCut).map(a => a.email));
   const badN = {};
   for (const r of C.read('reviews')) if (['filtered', 'removed', 'deleted'].includes(r.state) && r.postedAt && new Date(r.postedAt).getTime() > badCut) badN[r.email] = (badN[r.email] || 0) + 1;
-  const pool = C.read('accounts').filter(a => a.pass && !used.has(a.email) && !recent.has(a.email) && (badN[a.email] || 0) < 2);
+  // Chặn account profile rỗng (0 review + không avatar): đây là nhóm bị Yelp đẩy NR hàng loạt.
+  const qualityOk = a => !a.stats || (Number(a.stats.reviews) || 0) >= 1 || !!a.stats.avatar;
+  const pool = C.read('accounts').filter(a => a.pass && !used.has(a.email) && !recent.has(a.email) && (badN[a.email] || 0) < 2 && qualityOk(a));
   // valid trước; hết thì lấy 'new' (chưa từng login) — login + chấm profile + review trong cùng 1 session.
   const valid = pool.filter(a => a.state === 'valid');
   const fresh = pool.filter(a => a.state === 'new');

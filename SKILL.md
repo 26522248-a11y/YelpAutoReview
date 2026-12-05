@@ -82,6 +82,9 @@ node runner/cli.js monitor --since-hours 24
 Verify lại review `pending/recommended/filtered` cũ hơn 24h. `filtered`/`removed` ghi vào sheet, không tự xoá.
 Chỉ xoá khi chủ yêu cầu.
 
+Sửa review NR (đổi text, giữ 5 sao): `node scripts\nr-repair.js --encid <encid>`; kiểm lại bằng `node scripts\nr-check.js`.
+Sau khi sửa phải chờ 24–72h mới kết luận; vẫn NR thì mới xoá + đăng lại bằng account khác (chủ duyệt trước).
+
 ## Sheet
 
 5 tab, **chỉ `Đơn` và `Lệnh` là chủ nhập**; 3 tab còn lại tool tự ghi.
