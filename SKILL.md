@@ -94,7 +94,7 @@ Sau khi sửa phải chờ 24–72h mới kết luận; vẫn NR thì mới xoá
 | `Tổng quan` | `Mục`, `Số lượng`, `Ý nghĩa` — account sẵn sàng (và VIP), đã đăng bài, chưa kiểm tra, cần xác nhận email, sai mật khẩu/đóng; đơn đang chờ/tạm dừng; bài đang sống/bị lọc–xoá. Đầu tab là khối `CẦN BẠN`. |
 | `Đơn` | `Link map`, `Tên quán`, `Tổng số bài`, `Đã đăng`, `Bài/ngày`, `Hôm nay`, `Ưu tiên`, `Rating`, `Nội dung`, `Trạng thái`, `Ghi chú`. **Các ô chọn nhanh là dropdown**: `Bài/ngày` (0–10), `Ưu tiên` (VIP/Thường), `Rating` (1–5), `Trạng thái` (tự động / chờ / đang đăng / chờ mai / chờ giờ vàng / xong / tạm dừng). Link là hyperlink bấm được. |
 | `Kết quả` | `Quán`, `Tài khoản`, `Rating`, `Trạng thái`, `Link review`, `Ngày đăng`, `Ghi chú`. Mới nhất lên đầu. |
-| `Tài khoản` | `Tài khoản`, `Mật khẩu` (thật), `Tên profile` (★ = VIP), `Review`, `Ảnh`, `Bạn bè`, `Trạng thái` (dropdown: sẵn sàng / đã đánh giá / sai pass), `Đã đăng`, `Đã review map`. Yelp đòi xác nhận email là **IP bẩn**, tool retry IP khác, không đổi trạng thái. VIP + account đã đánh giá xếp trên. |
+| `Tài khoản` | `Tài khoản`, `Mật khẩu` (thật), `Tên profile`, `Phân loại` (VIP/Thường), `Review`, `Ảnh`, `Bạn bè`, `Trạng thái` (dropdown: sẵn sàng / đã đánh giá / sai pass), `Đã đăng`, `Đã review map`. Yelp đòi xác nhận email là **IP bẩn**, tool retry IP khác, không đổi trạng thái. VIP + account đã đánh giá xếp trên. |
 | `Lệnh` | Chọn `chạy ngay` / `tạm dừng tất cả` / `chạy lại job lỗi`; cycle kế tiếp chạy và ghi kết quả. |
 
 Tab `Tài khoản` xếp theo: **sẵn sàng** (VIP trước, nhiều review trước) → **đã đăng N bài** → **cần xác nhận email**. Màu: VIP tím, sẵn sàng xanh lá, đã đăng xanh dương, cần xác nhận vàng.
