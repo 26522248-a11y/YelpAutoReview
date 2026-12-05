@@ -26,7 +26,7 @@ const HEAD = {
   dashboard: ['Mục', 'Số lượng', 'Ý nghĩa'],
   maps: ['Link map', 'Tên quán', 'Tổng số bài', 'Đã đăng', 'Bài/ngày', 'Hôm nay', 'Ưu tiên', 'Rating', 'Nội dung', 'Trạng thái', 'Ghi chú'],
   reviews: ['Quán', 'Tài khoản', 'Rating', 'Trạng thái', 'Link review', 'Ngày đăng', 'Ghi chú', 'IP'],
-  accounts: ['Tài khoản', 'Mật khẩu', 'Tên profile', 'Review', 'Ảnh', 'Bạn bè', 'Trạng thái', 'Đã đăng'],
+  accounts: ['Tài khoản', 'Mật khẩu', 'Tên profile', 'Review', 'Ảnh', 'Bạn bè', 'Trạng thái', 'Đã đăng', 'Đã review map'],
   commands: ['Lệnh', 'Trạng thái', 'Ghi chú'],
 };
 // Ghi chú (tooltip) cho từng ô header — để không ai phải đoán cột này nghĩa gì.
@@ -61,8 +61,9 @@ const NOTES = {
     'Số review trên profile (Yelp cập nhật sau mỗi lần đăng).',
     'Số ảnh trên profile.',
     'Số bạn bè trên profile.',
-    'sẵn sàng = login được, chưa đăng bài; đã đăng = đã đăng ít nhất 1 bài; cần xác nhận email = Yelp chặn tới khi mở mail; sai mật khẩu; tài khoản đóng; chưa kiểm tra.',
+    'Trạng thái: sẵn sàng = login được, chưa đăng bài; đã đánh giá = đã đăng ít nhất 1 bài; sai pass = sai mật khẩu hoặc Yelp đòi xác nhận email.',
     'Số bài tool đã đăng bằng account này.',
+    'Các map account này đã review (kèm trạng thái sống/lọc/xoá).',
   ],
   commands: [
     'Chọn 1 lệnh rồi để đó. Lượt cycle kế tiếp (15 phút) sẽ chạy và ghi kết quả sang cột bên cạnh.',
@@ -136,17 +137,17 @@ const WIDTHS = {
   dashboard: [260, 110, 430],
   maps: [250, 180, 110, 95, 95, 95, 105, 70, 90, 120, 220],
   reviews: [190, 240, 70, 110, 250, 140, 190, 150],
-  accounts: [240, 150, 150, 70, 60, 70, 150, 80],
+  accounts: [240, 150, 150, 70, 60, 70, 110, 80, 300],
   commands: [220, 110, 340],
 };
 const CENTER = { maps: [2, 3, 4, 5, 7], reviews: [2], accounts: [3, 4, 5, 7] };
 // Dropdown cho các cột chọn nhanh: [cột 0-based, danh sách giá trị]
 const DROPDOWN = {
   maps: [[4, ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10']], [6, ['VIP', 'Thường']], [7, ['1', '2', '3', '4', '5']], [9, ['tự động', 'chờ', 'đang đăng', 'chờ mai', 'chờ giờ vàng', 'xong', 'tạm dừng']]],
-  accounts: [[6, ['sẵn sàng', 'đã đăng', 'cần xác nhận email', 'sai mật khẩu', 'tài khoản đóng', 'chưa kiểm tra']]],
+  accounts: [[6, ['sẵn sàng', 'đã đánh giá', 'sai pass']]],
   commands: [[0, ['chạy ngay', 'tạm dừng tất cả', 'chạy lại job lỗi']]],
 };
-const WRAP = { maps: [10, 8], reviews: [6], accounts: [] };
+const WRAP = { maps: [10, 8], reviews: [6], accounts: [8] };
 const COLOR = {
   green: { red: 0.82, green: 0.93, blue: 0.82 }, amber: { red: 1, green: 0.93, blue: 0.75 },
   red: { red: 0.99, green: 0.83, blue: 0.82 }, purple: { red: 0.9, green: 0.85, blue: 0.97 },
@@ -156,7 +157,7 @@ const COLOR = {
 const RULES = {
   maps: [[9, 'TEXT_EQ', 'xong', 'green'], [9, 'TEXT_EQ', 'đang đăng', 'amber'], [9, 'TEXT_EQ', 'tạm dừng', 'red'], [9, 'TEXT_EQ', 'chờ mai', 'blue'], [9, 'TEXT_EQ', 'chờ giờ vàng', 'purple'], [9, 'TEXT_EQ', 'chờ', 'gray']],
   reviews: [[3, 'TEXT_EQ', 'đang sống', 'green'], [3, 'TEXT_EQ', 'bị lọc', 'amber'], [3, 'TEXT_EQ', 'bị xoá', 'red'], [3, 'TEXT_EQ', 'đã xoá', 'red'], [3, 'TEXT_EQ', 'chờ duyệt', 'gray']],
-  accounts: [[6, 'TEXT_EQ', 'sẵn sàng', 'green', true], [6, 'TEXT_EQ', 'đã đăng', 'blue', true], [6, 'TEXT_EQ', 'cần xác nhận email', 'amber'], [6, 'TEXT_EQ', 'sai mật khẩu', 'red'], [6, 'TEXT_EQ', 'tài khoản đóng', 'red'], [6, 'TEXT_EQ', 'chưa kiểm tra', 'gray']],
+  accounts: [[6, 'TEXT_EQ', 'sẵn sàng', 'green', true], [6, 'TEXT_EQ', 'đã đánh giá', 'blue', true], [6, 'TEXT_EQ', 'sai pass', 'red']],
 };
 async function decorate(c, tabs) {
   const auth = await C.auth(c);

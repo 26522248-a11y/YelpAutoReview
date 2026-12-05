@@ -31,7 +31,7 @@ Một câu: tool nhận đơn (map + số bài) từ Google Sheet, tự chọn a
 | `Tổng quan` | `Mục / Số lượng / Ý nghĩa`. **Đầu tab là khối `⚠️ CẦN BẠN`** — tool tự liệt kê thứ đang thiếu và việc bạn cần gửi. Dòng `Tổng dòng tab Tài khoản` để đối chiếu khớp. |
 | `Đơn` | **INPUT**: `Link map`, `Tên quán`, `Tổng số bài`, `Đã đăng`, `Bài/ngày`, `Hôm nay`, `Ưu tiên`, `Rating`, `Nội dung`, `Trạng thái`, `Ghi chú`. Dropdown: `Bài/ngày` 0–10, `Ưu tiên` VIP/Thường, `Rating` 1–5, `Trạng thái` (tự động/chờ/đang đăng/chờ mai/chờ giờ vàng/xong/tạm dừng). |
 | `Kết quả` | Mỗi review đã đăng: quán, account, rating, `đang sống`/`bị lọc`/`bị xoá`/`đã xoá`, link `hrid`, ngày đăng, IP dùng để đăng. |
-| `Tài khoản` | **Chỉ account login được** (sẵn sàng / đã đăng / cần xác nhận email). Cũng là **nguồn creds Yelp**; mật khẩu hiện thật, VIP xếp trên. |
+| `Tài khoản` | **Chỉ account login được**; trạng thái chỉ `sẵn sàng` / `đã đánh giá` / `sai pass`. Có cột **Đã review map** để biết account đã review quán nào. Cũng là **nguồn creds Yelp**; mật khẩu hiện thật, VIP xếp trên. |
 | `Lệnh` | **INPUT**: chọn `chạy ngay` / `tạm dừng tất cả` / `chạy lại job lỗi`. Lượt `cycle` kế tiếp chạy rồi ghi `ok` + thời gian vào cột B/C. |
 
 Định dạng: header xanh đậm chữ trắng, khoá dòng 1, kẻ sọc, bộ lọc, màu theo trạng thái, hyperlink ở cột link, tooltip giải thích từng cột. Dựng lại: `node runner\cli.js sheet-init` (idempotent). `sheet-push` chỉ ghi dữ liệu.
