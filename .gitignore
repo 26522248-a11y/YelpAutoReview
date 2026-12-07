@@ -8,6 +8,11 @@ state.txt
 missed.txt
 proxies*.txt
 node_modules/
+config.json
+data/
+logs/
+sources/
+*.tmp
 
 # credential lists and run output
 combo*.txt

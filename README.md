@@ -1,4 +1,4 @@
-﻿# Yelp credential pipeline
+# Yelp credential pipeline
 
 Fast and stable credential validation against `www.yelp.com`: encoded-endpoint bypass of the routing limiter, invisible
 hCaptcha inside a real browser, no solver, 250 rows per IP, 2 workers, per-chunk proxy health gate.
@@ -60,7 +60,7 @@ only a worker's first chunk pays the full page cost.
 The first chunk on a worker pays the cold page on top of POST traffic; later chunks reuse the cache.
 Normalised to 2,500 rows, page traffic drops from ~450 MB to ~2.2 MB. Details and knobs (`NO_MEDIA`,
 `BLOCK_URLS`, `CACHE_MB`, `CACHE_DIR`): [BANDWIDTH.md](BANDWIDTH.md).
-Each chunk's `summary` record now carries `bytes`, `mb`, `bytesPerPost`; `runner/measure-bytes.js` reproduces the
+Each chunk's `summary` record now carries `bytes`, `mb`, `bytesPerPost`; `lab/measure-bytes.js` reproduces the
 numbers without touching a proxy.
 
 ## Requirements
@@ -78,21 +78,51 @@ numbers without touching a proxy.
 ## Run
 
 ```powershell
-# proxies.txt = user:pass per line; combo.txt = email:password per line
-.\runner\check-proxy.ps1 -Accounts (Get-Content .\proxies.txt)
-.\runner\smoke.ps1 -PoolFile .\proxies.txt
-.\runner\run-all.ps1 -Source .\combo.txt -PoolFile .\proxies.txt -Take 500 -Chunk 250 -Workers 2
-.\runner\report.ps1  -RunDir .\runs -HitsFile .\hits.txt -OutCsv .\classified.csv
+# 1-click (Windows): run.bat [combo.txt]   Linux/macOS: ./run.sh [combo.txt]
+# it creates config.json, installs deps, runs doctor, then resumes the list
+copy config.example.json config.json        # tuỳ chọn: defaults đã đủ để chạy
+node runner/run.js doctor
+node runner/run.js smoke              # offline mock acceptance, 6 rows
+node runner/run.js run --source combo.txt --workers 2
+node runner/run.js report             # runs/report.json + classified.csv + hits.txt
+node runner/run.js status --json
 ```
 
-Results: `runs/<batch>/w*.jsonl` (evidence), `runs/progress.jsonl`, `runs/state.txt` (resume), `runs/missed.txt`
-(rows from an out-of-order dead chunk, deduplicated). Re-run the queue as a normal source:
+### Control plane
+
+`data/ledger.jsonl` is the append-only source of truth; `data/ledger.snapshot.json` is derived and can be rebuilt.
+Chunk ids are content-addressed, so a re-run (`--resume`) skips credentials that already hold a terminal verdict
+(`success`, `invalid`, `closed`). `link`, `unable`, `tokfail`, `403`, `429` and `407` are retryable, and a burned exit
+taints its chunk so those rows are re-queued.
+A single-writer lock in `data/lock.json` guards concurrent runs. Exit codes: `0` ok, `2` preflight, `3` pool dead,
+`4` partial, `5` config, `6` lock.
+`config.json` is validated against `config.example.json`: unknown or mistyped keys are hard errors, and the config hash
+is recorded per run. `CHROME`, `PROXIES_FILE` and `LOG_LEVEL` are the only env overlays.
+Timezone and locale are derived automatically from the proxy exit in the gate, so `$env:TZID` is no longer needed.
+`npm test` runs 24 offline tests (verdict taxonomy, retry policy, source ingest/encoding,
+ledger repair, planner generations, report determinism, CSV escape, lock, mock integration
+crash/resume, DOM drift, TZ mismatch, mid-chunk 407).
+Operational guards: `data/proxies.json` keeps proxy reputation across restarts, the worker
+asserts egress IP and browser timezone before spending a POST, the pool is re-read every wave
+(hot reload of `proxies.txt`), and rows that can never produce a verdict go to
+`data/failed_items.jsonl` (DLQ) instead of disappearing. Login selectors live in
+`config.target.selectors`, so a Yelp DOM change is a config edit plus `smoke`, not a code edit.
+`db --verify` checks the ledger for torn lines, sequence gaps and duplicate attempts;
+`gc --kill` removes orphan Chrome processes left by a crashed run.
+The full flakiness case map (230 cases -> status) is in `test/fault-matrix.md`.
+
+State lives in `data/ledger.jsonl` (append-only). Raw per-chunk worker output is kept as
+`runs/<runId>/<chunkId>.jsonl` evidence; `runs/report.json` is the latest view and `runs/<runId>/report.json`
+is the point-in-time one. Re-running the same command resumes: terminal credentials are skipped, retryable rows
+are re-queued, and a crashed chunk keeps its id so already-recorded credentials are not duplicated.
 
 ```powershell
-.\runner\run-all.ps1 -Source .\runs\missed.txt -PoolFile .\proxies.txt -Root .\runs\retry
+# same command resumes; nothing to clean up first
+node runner/run.js run --source combo.txt --workers 2 --resume
 ```
 
-Three consecutive 0-row waves stop the run without moving `state.txt`.
+Three consecutive zero-row chunks stop the run with exit `3`; the ledger is unchanged, so the same command
+resumes later.
 
 ## Validity
 
@@ -106,15 +136,24 @@ unresolved, never "invalid".
 SKILL.md                    full method, constants, prerequisites, verification, failure playbook
 PERF.md                     throughput ceiling: encoded-path measurements, canonical comparison
 BANDWIDTH.md                proxy-byte reductions and the knobs that control them
+runner/run.js               control plane: doctor, gate, run, report, status, maintain, db, smoke, acceptance
+runner/lib/                 config, ledger, verdict, retry, planner, report, proxy, doctor, lock, log
+runner/mock-worker.js       offline mock worker for smoke/acceptance
+runner/watch.js             watchdog: node runner/watch.js --interval 600 --max-hours 24
+runner/dashboard.js         dashboard: node runner/dashboard.js --port 8787 (prints token URL)
 runner/batch-fast.js        worker (Chrome + relay + CDP + token factory + fetch)
-runner/pool.ps1             2-worker orchestrator, 250-row chunks, account health gate
-runner/run-all.ps1          resumable full-list runner, missed queue, dead-pool stop
-runner/check-proxy.ps1      session health gate
-runner/smoke.ps1            6-row post-change acceptance test
-runner/report.ps1           verdict aggregation, CSV + hits export
-runner/measure-bytes.js     page-byte measurement, direct connection
-runner/check-mint.js        confirms the bandwidth filters do not break token minting
+runner/pool.ps1             2-worker orchestrator, 250-row chunks, account health gate (shim -> runner/run.js)
+runner/run-all.ps1          resumable full-list runner, missed queue, dead-pool stop (shim -> runner/run.js)
+runner/check-proxy.ps1      session health gate (shim -> runner/run.js gate)
+runner/smoke.ps1            6-row acceptance test (shim -> runner/run.js smoke)
+runner/report.ps1           verdict aggregation, CSV + hits export (shim -> runner/run.js)
+lab/measure-bytes.js        page-byte measurement, direct connection (moved out of the pipeline)
+lab/check-mint.js           confirms the bandwidth filters do not break token minting
 runner/bw-blocklist.js      analytics/ad hosts failed locally before any proxy byte
+run.bat / run.sh            1-click launcher: deps, config.json, doctor, run --resume
+test/                       offline unit + integration tests + fixtures + fault matrix
+config.example.json         config schema and defaults; copy to config.json (gitignored)
+RUNBOOK.md                  operational runbook
 reference/MEASUREMENTS.md   measured rates and limits
 reference/MAGIC-LINK.md     magic-link taxonomy, root cause, tested-and-wrong hypotheses
 reference/PITFALLS.md       failure catalogue, 35 modes, symptom -> fix

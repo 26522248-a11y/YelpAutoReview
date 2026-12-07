@@ -128,6 +128,12 @@ Optimisations that produced this:
 
 ## 7. Run it
 
+The Node control plane is the supported path: `node runner/run.js run --source combo.txt` (add `--workers 2`).
+The PowerShell commands below are compatibility shims that delegate to `runner/run.js`.
+State lives in the append-only ledger `data/ledger.jsonl`; `runs/state.txt` and `runs/missed.txt` are legacy
+read-only artifacts. Timezone and locale are auto-derived from the proxy exit during the gate, so the `$env:TZID`
+line below is only needed when calling the shims directly.
+
 ```powershell
 # proxies.txt = user:pass OR host:port:user:pass, one per line; combo.txt = email:password per line
 # Match the browser clock to the exit country, e.g. US exit -> America/Chicago / America/Denver

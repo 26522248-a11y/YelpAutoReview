@@ -1,0 +1,28 @@
+{
+  "name": "yelp-credential-pipeline",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Deterministic, idempotent credential-validation pipeline with a JSONL ledger control plane",
+  "engines": {
+    "node": ">=22.5.0 <25"
+  },
+  "scripts": {
+    "doctor": "node runner/run.js doctor",
+    "smoke": "node runner/run.js smoke",
+    "run": "node runner/run.js run",
+    "resume": "node runner/run.js run --resume",
+    "report": "node runner/run.js report",
+    "status": "node runner/run.js status --json",
+    "acceptance": "node runner/run.js acceptance",
+    "maintain": "node runner/run.js maintain",
+    "db": "node runner/run.js db --rebuild",
+    "gate": "node runner/run.js gate",
+    "backup": "node runner/run.js backup",
+    "gc": "node runner/run.js gc",
+    "watch": "node runner/watch.js --interval 600 --max-hours 24",
+    "dashboard": "node runner/dashboard.js --port 8787",
+    "test": "node --test test/unit.test.js test/integration.test.js"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}

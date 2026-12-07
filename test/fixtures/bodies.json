@@ -1,0 +1,21 @@
+{
+  "v": 1,
+  "cases": [
+    { "name": "success-with-cookie", "rec": { "status": 200, "success": true, "zssLen": 30, "profileStatus": 200, "body": "{\"success\":true}" }, "expect": "success" },
+    { "name": "success-204-cookie", "rec": { "status": 204, "zssLen": 30, "body": "" }, "expect": "success" },
+    { "name": "success-no-cookie", "rec": { "status": 200, "success": true, "zssLen": 0, "body": "{\"success\":true}" }, "expect": "nosession" },
+    { "name": "wrong-password", "rec": { "status": 200, "validated": true, "error_fields": ["password"], "body": "{\"errors\":[\"The email address or password you entered is incorrect.\"],\"error_fields\":[\"password\"]}" }, "expect": "invalid" },
+    { "name": "wrong-password-string-errors", "rec": { "status": 200, "validated": true, "body": "{\"errors\":\"The email address or password you entered is incorrect.\"}" }, "expect": "invalid" },
+    { "name": "closed", "rec": { "status": 200, "body": "{\"errors\":[\"This account has been closed.\"]}" }, "expect": "closed" },
+    { "name": "magic-link-entity", "rec": { "status": 200, "body": "{\"require_link\":true,\"errors\":[\"We need to confirm it&#39;s really you\"]}" }, "expect": "link" },
+    { "name": "unable", "rec": { "status": 200, "body": "{\"errors\":[\"We&#39;re unable to log you in right now.\"]}" }, "expect": "unable" },
+    { "name": "route-noise", "rec": { "status": 200, "body": "{\"errors\":[\"We had some trouble sending a login link\"]}" }, "expect": "route" },
+    { "name": "empty-token", "rec": { "status": 200, "tokLen": 0, "body": "{\"errors\":[\"We're unable to log you in right now.\"]}" }, "expect": "tokfail" },
+    { "name": "rate-limit-200", "rec": { "status": 200, "body": "{\"error\":\"rate_limited\"}" }, "expect": "rate_limited" },
+    { "name": "locked", "rec": { "status": 200, "body": "{\"errors\":[\"Too many failed attempts. Try again later.\"]}" }, "expect": "locked" },
+    { "name": "maintenance", "rec": { "status": 503, "body": "maintenance" }, "expect": "maintenance" },
+    { "name": "ddos-guard-403", "rec": { "status": 403, "body": "<html>Forbidden</html>" }, "expect": "r403" },
+    { "name": "fetch-timeout", "rec": { "status": -1, "body": "fetch:reset" }, "expect": "timeout" },
+    { "name": "unknown-shape", "rec": { "status": 200, "body": "{\"ok\":true}" }, "expect": "unable" }
+  ]
+}
