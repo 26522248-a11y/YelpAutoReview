@@ -1,0 +1,5 @@
+# Ví dụ input CSV cho `run`
+# Cột bắt buộc: url. Các cột còn lại tuỳ chọn.
+url,count,perDay,priority,rating,text
+https://www.yelp.com/biz/paradise-nails-and-spa-beaverton,2,1,Thường,5,
+https://www.yelp.com/biz/marlen-s-nail-bar-katy,2,1,Thường,5,

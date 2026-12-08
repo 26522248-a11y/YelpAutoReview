@@ -19,3 +19,7 @@ combo*.txt
 retry*.txt
 hits*.txt
 closed.txt
+
+# keep sample inputs of the merged repo
+!autoreview/examples/*.csv
+

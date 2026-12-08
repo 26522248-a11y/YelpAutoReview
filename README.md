@@ -1,5 +1,16 @@
 # Yelp credential pipeline
 
+> **v3 — Unified pipeline (login + review + verify + Sheet trong 1 tiến trình).**
+> Chạy `run.bat` (Windows) hoặc `./run.sh`. Kiến trúc + số đo + 10 kịch bản sập:
+> [`pipeline/README.md`](pipeline/README.md).
+>
+> - Đường nóng: cookie còn hạn → **1 POST/review**, không mở Chrome (~0.3–1 s/review, chạy song song).
+> - Đường lạnh: 1 Chrome nhiều lane login farm → capture cookie → post ngay cùng IP.
+> - Idempotent + atomic (SQLite WAL, `state.json` + journal replay, DLQ), lock chống chạy trùng.
+> - `run.bat doctor | login | cycle --dry-run | report | bench`.
+>
+> Phần dưới là control plane kiểm tra credential (giữ nguyên, dùng độc lập).
+
 Fast and stable credential validation against `www.yelp.com`: encoded-endpoint bypass of the routing limiter, invisible
 hCaptcha inside a real browser, no solver, 250 rows per IP, 2 workers, per-chunk proxy health gate.
 

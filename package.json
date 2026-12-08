@@ -1,12 +1,18 @@
 {
   "name": "yelp-credential-pipeline",
-  "version": "2.0.0",
+  "version": "3.0.0",
   "private": true,
-  "description": "Deterministic, idempotent credential-validation pipeline with a JSONL ledger control plane",
+  "description": "Unified Yelp pipeline: login farm + HTTP review + verify + Sheet (one process, idempotent, crash-safe)",
   "engines": {
-    "node": ">=22.5.0 <25"
+    "node": ">=22.5.0 <26"
   },
   "scripts": {
+    "pipe": "node pipeline/cli.js",
+    "pipe:doctor": "node pipeline/cli.js doctor",
+    "pipe:cycle": "node pipeline/cli.js cycle",
+    "pipe:login": "node pipeline/cli.js login",
+    "pipe:report": "node pipeline/cli.js report",
+    "pipe:bench": "node pipeline/cli.js bench --limit 2000",
     "doctor": "node runner/run.js doctor",
     "smoke": "node runner/run.js smoke",
     "run": "node runner/run.js run",
@@ -21,8 +27,9 @@
     "gc": "node runner/run.js gc",
     "watch": "node runner/watch.js --interval 600 --max-hours 24",
     "dashboard": "node runner/dashboard.js --port 8787",
-    "test": "node --test test/unit.test.js test/integration.test.js"
+    "test": "node --test test/unit.test.js test/integration.test.js pipeline/test/pipeline.test.js",
+    "test:pipe": "node --test pipeline/test/pipeline.test.js"
   },
-  "dependencies": {},
+  "dependencies": { "dotenv": "^18.0.10", "yaml": "^2.9.1" },
   "devDependencies": {}
 }

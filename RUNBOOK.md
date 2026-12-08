@@ -2,9 +2,18 @@
 
 Tài liệu vận hành. Mọi lệnh chạy từ thư mục gốc repo trên VPS.
 
+## 0. Unified pipeline v3 (mới)
+
+- 1-click: `run.bat` (Windows) hoặc `./run.sh` → `doctor` + `cycle`.
+- Lệnh: `doctor | import --file inbox.txt | login | cycle [--dry-run|--mock] | post | verify | report | bench | proxies | dlq`.
+- Kiến trúc, 10 kịch bản sập, số đo: `pipeline/README.md`.
+- Dữ liệu: `autoreview/data` (SQLite WAL + state journal + DLQ + metrics). Log: `pipeline/data/logs` hoặc `data/logs`.
+- Đường nóng không mở Chrome; chỉ account chưa có cookie mới vào login farm.
+
 ## 1. Entrypoint
 
-- `node runner/run.js <command>` — entrypoint chính.
+- `node runner/run.js <command>` — entrypoint cũ (control plane kiểm tra credential).
+- `node pipeline/cli.js <command>` — entrypoint mới (login + review + verify + Sheet).
 - npm scripts có sẵn: `doctor`, `run`, `resume`, `report`, `status`, `maintain`, `acceptance`, `test`.
 - `gate` không có npm script — chỉ gọi qua `run.js`.
 

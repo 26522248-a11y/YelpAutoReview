@@ -1,0 +1,28 @@
+# secrets / runtime
+config.json
+config.yaml
+.env
+logs/
+proxies.txt
+hits.txt
+targets.json
+data/
+runs/
+chunks/
+*.log
+node_modules/
+
+# os
+Thumbs.db
+desktop.ini
+.DS_Store
+
+inbox.txt
+inbox/
+seed.txt
+
+handoff/
+*.zip
+
+graphify-out/
+

@@ -1,43 +1,43 @@
-#!/usr/bin/env sh
-# One-click launcher for Linux/macOS. Same steps as run.bat.
-set -u
-cd "$(dirname "$0")" || exit 1
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+
+echo "============================================"
+echo " Yelp unified pipeline - 1-click launcher"
+echo "============================================"
 
 if ! command -v node >/dev/null 2>&1; then
-  echo "[LOI] Chua cai Node.js 22-24. Cai tu https://nodejs.org roi chay lai."
+  echo "[X] Khong tim thay Node.js. Cai Node 22 LTS hoac 24: https://nodejs.org"
+  exit 1
+fi
+NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
+if [ "$NODE_MAJOR" -lt 22 ]; then
+  echo "[X] Node qua cu ($NODE_MAJOR). Can Node 22+."
   exit 1
 fi
 
-NODE_MAJOR=$(node -v | sed 's/^v//' | cut -d. -f1)
-if [ "$NODE_MAJOR" -lt 22 ] || [ "$NODE_MAJOR" -ge 25 ]; then
-  echo "[LOI] Node $(node -v) khong duoc ho tro. Can >=22 <25."
-  exit 1
+if [ ! -d autoreview/node_modules/yaml ]; then
+  echo "[*] Cai dependency..."
+  (cd autoreview && npm ci --no-audit --no-fund) || (cd autoreview && npm install --no-audit --no-fund)
 fi
 
-if [ ! -f package.json ]; then
-  echo "[LOI] Khong thay package.json. Chay file nay trong thu muc goc."
-  exit 1
+if [ ! -f autoreview/config.yaml ] && [ -f autoreview/config.example.yaml ]; then
+  cp autoreview/config.example.yaml autoreview/config.yaml
+  echo "[*] Da tao autoreview/config.yaml"
+fi
+if [ ! -f autoreview/.env ] && [ -f autoreview/.env.example ]; then
+  cp autoreview/.env.example autoreview/.env
+  echo "[*] Da tao autoreview/.env"
 fi
 
-if [ ! -d node_modules ]; then
-  echo "Dang cai dependency..."
-  npm ci --no-audit --no-fund || exit 1
-fi
-
-if [ ! -f config.json ] && [ -f config.example.json ]; then
-  cp config.example.json config.json
-  echo "Da tao config.json tu config.example.json"
-fi
-
-echo "Kiem tra moi truong..."
-node runner/run.js doctor || { echo "[LOI] Preflight that bai. Lam theo goi y o tren."; exit 2; }
-
-if [ $# -eq 0 ]; then
-  node runner/run.js run --resume
-else
-  node runner/run.js run --source "$1" --resume
-fi
-RC=$?
-echo
-echo "Ket thuc voi ma $RC. Bao cao: runs/report.json ; loi dong: data/failed_items.jsonl"
-exit $RC
+case "${1:-}" in
+  doctor|login|post|verify|report|bench|proxies|dlq|import|resolve|cycle)
+    exec node pipeline/cli.js "$@"
+    ;;
+  *)
+    echo "[*] Pre-flight..."
+    node pipeline/cli.js doctor
+    echo "[*] Chay cycle..."
+    exec node pipeline/cli.js cycle "$@"
+    ;;
+esac
