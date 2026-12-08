@@ -1,0 +1,465 @@
+'use strict';
+// Yelp adapter — the ONLY file that knows Yelp's wire format.
+// Every parse asserts its expected path; a miss raises DriftError with the exact
+// missing selectors so the agent can patch this file from a sanitized snapshot.
+
+const { DriftError, AppError, CODES } = require('../core/errors');
+const { now, truncate, sleep, withTimeout, Semaphore } = require('../core/util');
+const { PoolRegistry } = require('../net/pool');
+const { proxyToUrl } = require('../state/session');
+const { launchStagger, closeBrowserAndProfile, isCdpDisconnectError, killBrowserTree, profileDirOfChild } = require('../ops/chrome');
+
+const HOST = 'www.yelp.com';
+const DOC_VERIFY = 'b63898b6758757ed72037460fdc3aa902b09c4b2099947245537c2dd0c7cf34e';
+const DOC_CREATE = 'e99ac0db780e2a147705ff77cd3e4ab975e4aaf7440148d3884a230577a51c63';
+
+function cookieHeader(cookies, host, path = '/') {
+  const t = now();
+  return (cookies || []).filter(c => {
+    if (!c || !c.name) return false;
+    if (Number(c.expires) > 0 && Number(c.expires) < t) return false;
+    const domain = String(c.domain || '.yelp.com').replace(/^\./, '');
+    if (domain && host !== domain && !host.endsWith('.' + domain)) return false;
+    if (c.path && !String(path).startsWith(c.path)) return false;
+    return true;
+  }).map(c => `${c.name}=${c.value}`).join('; ');
+}
+
+function firstError(arr) {
+  const e = Array.isArray(arr) && arr[0] && arr[0].errors;
+  if (!Array.isArray(e) || !e.length) return null;
+  return { message: String(e[0].message || ''), code: String((e[0].extensions && e[0].extensions.code) || '') };
+}
+
+function jsonOf(text) {
+  try { return JSON.parse(text); } catch (e) { return null; }
+}
+
+function parseProfile(html) {
+  const t = String(html || '');
+  const num = re => { const m = t.match(re); return m ? Number(m[1]) : 0; };
+  const avatar = (t.match(/"avatarUrl":"(https?:[^"]+)"/) || t.match(/class="photo-box-img"[^>]*src="([^"]+)"/) || [])[1] || '';
+  const title = (t.match(/<title[^>]*>([^<]+)/i) || [])[1] || '';
+  return {
+    status: 200,
+    reviews: num(/"reviewCount":(\d+)/),
+    photos: num(/"photoCount":(\d+)/) || num(/"businessPhotoCount":(\d+)/),
+    friends: num(/"friendCount":(\d+)/),
+    name: (t.match(/"displayName":"([^"]+)"/) || [])[1] || '',
+    avatar: !!avatar && !/default|placeholder|anonymous/i.test(avatar),
+    elite: /Elite \d{4}/i.test(t),
+    loggedOut: /Log In/i.test(title) && !/"userId"/.test(t),
+    markers: {
+      reviewCount: /"reviewCount":\d+/.test(t),
+      userId: /"userId"/.test(t),
+      login: /Log In/i.test(t),
+      captcha: /hcaptcha/i.test(t),
+    },
+  };
+}
+
+class YelpAdapter {
+  constructor(opts = {}) {
+    this.cfg = opts.cfg;
+    this.log = opts.log || { debug() {}, info() {}, warn() {}, error() {} };
+    this.pools = new PoolRegistry({
+      host: HOST,
+      port: 443,
+      protocol: this.cfg.adapters.protocol,
+      fingerprint: this.cfg.adapters.fingerprint,
+      connectMs: this.cfg.timeouts.connectMs,
+      maxBodyBytes: this.cfg.adapters.maxBodyBytes,
+    });
+    this.browserSem = new Semaphore(Math.max(1, Number(this.cfg.action.browserConcurrency || 1)));
+    this.closed = false;
+  }
+
+  _pool(ctx) {
+    return this.pools.get({
+      proxyUrl: ctx ? ctx.proxy_url : 'direct://',
+      ua: ctx ? ctx.user_agent : null,
+      protocol: this.cfg.adapters.protocol,
+    });
+  }
+
+  _headers(ctx, extra = {}) {
+    const h = {
+      accept: 'application/json, text/plain, */*',
+      'accept-language': 'en-US,en;q=0.9',
+      origin: `https://${HOST}`,
+      referer: `https://${HOST}/`,
+      'sec-fetch-site': 'same-origin',
+      'sec-fetch-mode': 'cors',
+      'sec-fetch-dest': 'empty',
+      'upgrade-insecure-requests': '1',
+      ...extra,
+    };
+    if (ctx) {
+      h['user-agent'] = ctx.user_agent || undefined;
+      const ck = cookieHeader(ctx.cookies, HOST, '/');
+      if (ck) h.cookie = ck;
+    }
+    return h;
+  }
+
+  async _gql(ctx, op, docId, variables, operationType, timeoutMs) {
+    const body = JSON.stringify([{ operationName: op, variables, extensions: { operationType, documentId: docId } }]);
+    const res = await this._pool(ctx).request({
+      method: 'POST',
+      path: '/gql/batch',
+      headers: this._headers(ctx, { 'content-type': 'application/json', 'x-apollo-operation-name': op }),
+      body,
+      timeoutMs: timeoutMs || this.cfg.timeouts.profileMs,
+    });
+    if (ctx && res.headers['set-cookie']) ctx.absorb(res.headers['set-cookie']);
+    this._guardStatus(res, op);
+    const json = jsonOf(res.text);
+    const html = /^\s*</.test(res.text);
+    if (json === null) {
+      if (html && /Log In|hcaptcha|We need to confirm/i.test(res.text)) {
+        throw new AppError(CODES.SESSION_EXPIRED, `${op}: response was a login/captcha page`, { status: res.status });
+      }
+      throw new DriftError(`${op}: response is not JSON`, {
+        stage: 'action', status: res.status, body: res.text,
+        missing: ['json body', '0.data.<operation>', '0.errors'],
+      });
+    }
+    return { res, json, html, err: firstError(json) };
+  }
+
+  _guardStatus(res, op) {
+    if (res.status === 407 || res.status === 403) throw new AppError(CODES.PROXY_DEAD, `${op}: proxy rejected (${res.status})`, { status: res.status });
+    if (res.status === 429) throw new AppError(CODES.RATE_LIMITED, `${op}: rate limited (429)`, { status: 429 });
+    if (res.status === 401) throw new AppError(CODES.SESSION_EXPIRED, `${op}: unauthorized (401)`, { status: 401 });
+    if (res.status >= 500) throw new AppError(CODES.NETWORK_TIMEOUT, `${op}: upstream ${res.status}`, { status: res.status });
+  }
+
+  async validateSession(ctx) {
+    const res = await this._pool(ctx).request({
+      method: 'GET',
+      path: '/profile',
+      headers: this._headers(ctx, {
+        accept: 'text/html,application/xhtml+xml',
+        'sec-fetch-mode': 'navigate',
+        'sec-fetch-dest': 'document',
+      }),
+      timeoutMs: this.cfg.timeouts.profileMs,
+    });
+    if (ctx && res.headers['set-cookie']) ctx.absorb(res.headers['set-cookie']);
+    this._guardStatus(res, 'profile');
+    const p = parseProfile(res.text);
+    p.status = res.status;
+    return { ok: res.status === 200 && !p.loggedOut, profile: p };
+  }
+
+  async profile(ctx) {
+    const chk = await this.validateSession(ctx);
+    const p = chk.profile;
+    if (chk.ok && !p.markers.reviewCount && !p.markers.userId && !p.markers.login) {
+      throw new DriftError('profile: expected markers not found', {
+        stage: 'recon', status: p.status,
+        body: '', // profile HTML is large; the shape is enough
+        missing: ['"reviewCount"', '"userId"', 'Log In title'],
+      });
+    }
+    return p;
+  }
+
+  async resolve(alias, proxyUrl) {
+    const ctx = proxyUrl ? { proxy_url: proxyUrl, user_agent: '', cookies: [], absorb() {} } : null;
+    const timeoutMs = this.cfg.timeouts.resolveMs;
+    const r = await this._gql(ctx, 'NotRecommendedReviewsPageData', DOC_VERIFY, {
+      businessEncidOrAlias: alias, nrrFirst: 1, nrrAfter: null, removedFirst: 1, removedAfter: null,
+    }, 'query', timeoutMs);
+    const node = r.json && r.json[0] && r.json[0].data && r.json[0].data.businessByEncidOrAlias;
+    if (!node || !node.encid) {
+      throw new DriftError(`resolve: no business for ${alias}`, {
+        stage: 'recon', status: r.res.status, body: r.res.text,
+        missing: ['0.data.businessByEncidOrAlias', '0.data.businessByEncidOrAlias.encid'],
+      });
+    }
+    return { biz: node.encid, alias: node.alias || alias, name: node.name || '' };
+  }
+
+  async verify(alias, encids, ctx) {
+    const r = await this._gql(ctx, 'NotRecommendedReviewsPageData', DOC_VERIFY, {
+      businessEncidOrAlias: alias, nrrFirst: 100, nrrAfter: null, removedFirst: 100, removedAfter: null,
+    }, 'query', this.cfg.timeouts.precheckMs);
+    const node = r.json && r.json[0] && r.json[0].data && r.json[0].data.businessByEncidOrAlias;
+    if (!node) {
+      throw new DriftError(`verify: no business node for ${alias}`, {
+        stage: 'action', status: r.res.status, body: r.res.text,
+        missing: ['0.data.businessByEncidOrAlias', 'notRecommendedReviews.edges', 'adminRemovedReviews.edges'],
+      });
+    }
+    if (!node.notRecommendedReviews && !node.adminRemovedReviews) {
+      throw new DriftError(`verify: review buckets missing for ${alias}`, {
+        stage: 'action', status: r.res.status, body: r.res.text,
+        missing: ['notRecommendedReviews', 'adminRemovedReviews', 'recommendedReviews'],
+      });
+    }
+    const info = new Map();
+    for (const [state, edges] of [
+      ['filtered', (node.notRecommendedReviews && node.notRecommendedReviews.edges) || []],
+      ['removed', (node.adminRemovedReviews && node.adminRemovedReviews.edges) || []],
+    ]) {
+      for (const e of edges) {
+        const n = (e && e.node) || {};
+        if (n.encid) info.set(n.encid, { encid: n.encid, state });
+      }
+    }
+    return (encids || []).map(encid => info.get(encid) || { encid, state: 'recommended' });
+  }
+
+  _createInput(job) {
+    const input = {
+      businessEncid: job.biz,
+      rating: Number(job.rating) || 5,
+      comment: String(job.text || ''),
+      reviewOrigin: 'biz-details-war-button',
+    };
+    if (job.timeVisited !== false) input.timeVisited = job.ts || Math.floor(Date.now() / 1000) - 3 * 86400;
+    return input;
+  }
+
+  _classify(status, text, html, json) {
+    const arr = json;
+    const first = arr && arr[0];
+    const data = first && first.data;
+    const node = data && data.createReview;
+    const err = firstError(arr);
+    if (!node && !err) {
+      throw new DriftError('create: neither createReview nor errors present', {
+        stage: 'action', status, body: text,
+        missing: ['0.data.createReview', '0.data.createReview.code', '0.data.createReview.review.encid', '0.errors'],
+      });
+    }
+    const code = (node && node.code) || (err && (err.code || err.message)) || null;
+    const encid = node && node.review && node.review.encid ? node.review.encid : null;
+    if (!encid && !err && (!code || /^(OK|SUCCESS|CREATED)$/i.test(String(code)))) {
+      throw new DriftError('create: success response without review id', {
+        stage: 'action', status, body: text,
+        missing: ['data.createReview.review.encid', 'review_id'],
+      });
+    }
+    const out = {
+      status,
+      code: code == null ? null : String(code),
+      msg: truncate((err && err.message) || '', 300),
+      encid,
+      html: !!html,
+      text: truncate(text, 600),
+      shape: { kind: 'json', keys: Object.keys((node || first || {})).slice(0, 12) },
+      blocked: status === 403 || status === 429,
+    };
+    if (encid) out.verdict = 'created';
+    else if (/CANNOT_CREATE_REVIEW_UPDATE|UPDATE/.test(String(code || ''))) out.verdict = 'already';
+    else if (/UNCONFIRMED|FORBIDDEN|NEEDS_EMAIL|EMAIL_NOT_CONFIRMED|require_link/i.test(String(code || '')) || /confirm it's really you/i.test(text)) out.verdict = 'needs_email';
+    else if (out.blocked) out.verdict = 'blocked';
+    else out.verdict = 'create_error';
+    return out;
+  }
+
+  async listMyReviews(ctx) {
+    const pool = this._pool(ctx);
+    const p = await pool.request({
+      method: 'GET',
+      path: '/profile',
+      headers: this._headers(ctx, {
+        accept: 'text/html,application/xhtml+xml',
+        'sec-fetch-mode': 'navigate',
+        'sec-fetch-dest': 'document',
+      }),
+      timeoutMs: this.cfg.timeouts.profileMs,
+    });
+    if (ctx && p.headers['set-cookie']) ctx.absorb(p.headers['set-cookie']);
+    this._guardStatus(p, 'myReviews');
+    const m = (p.text || '').match(/user_details\?userid=([A-Za-z0-9_-]+)/);
+    if (!m) return [];
+    const h = await pool.request({
+      method: 'GET',
+      path: '/user_details?userid=' + m[1],
+      headers: this._headers(ctx, {
+        accept: 'text/html,application/xhtml+xml',
+        'sec-fetch-mode': 'navigate',
+        'sec-fetch-dest': 'document',
+      }),
+      timeoutMs: this.cfg.timeouts.profileMs,
+    });
+    if (ctx && h.headers['set-cookie']) ctx.absorb(h.headers['set-cookie']);
+    this._guardStatus(h, 'myReviews');
+    const out = [];
+    const re = /href="[^"]*\/biz\/([A-Za-z0-9_-]+)\?[^"]*hrid=([A-Za-z0-9_-]{15,})/g;
+    let x;
+    while ((x = re.exec(h.text || ''))) out.push({ alias: x[1], encid: x[2] });
+    return out;
+  }
+
+  async create(ctx, job) {
+    const input = this._createInput(job);
+    if (this.cfg.adapters.actionTransport === 'browser') {
+      // Exact Chrome TLS/HTTP2 + cookies: execute the mutation inside the page.
+      return this.browserSem.use(() => withTimeout(
+        this._createInBrowser(ctx, input),
+        this.cfg.timeouts.browserCreateMs,
+        CODES.TIMEOUT,
+      ));
+    }
+    const r = await this._gql(ctx, 'CreateReview', DOC_CREATE, { input }, 'mutation', this.cfg.timeouts.createMs);
+    return this._classify(r.res.status, r.res.text, r.html, r.json);
+  }
+
+  async _createInBrowser(ctx, input) {
+    let openBrowser;
+    let setupTab;
+    try {
+      ({ openBrowser, setupTab } = require('../../../pipeline/lib/loginfarm'));
+    } catch (e) {
+      throw new AppError(CODES.CONFIG_ERROR, `browser transport unavailable: ${e.message}`, {
+        hint: 'Chrome + pipeline/lib dependencies are required for actionTransport=browser',
+      });
+    }
+    const C = this.cfg.chrome || {};
+    const cdpConnectMs = Math.max(5000, Number(C.cdpConnectMs || 25000));
+    const cdpNavMs = Math.max(3000, Number(C.cdpNavMs || 20000));
+    const cdpCreateMs = Math.max(5000, Number(C.cdpCreateMs || 30000));
+    let B = null;
+    let udd = null;
+    try {
+      await launchStagger({ cfg: this.cfg, log: this.log });
+      const opening = openBrowser({
+        proxy: ctx.proxy(),
+        cacheDir: require('path').join(this.cfg.cacheDir, 'farm'),
+      });
+      try {
+        B = await withTimeout(opening, cdpConnectMs, CODES.TIMEOUT);
+      } catch (e) {
+        // openBrowser cannot be cancelled; reap the browser if it arrives late.
+        opening.then(late => closeBrowserAndProfile(late, {
+          retries: C.profileDeleteRetries,
+          delayMs: C.profileDeleteDelayMs,
+          log: this.log,
+        })).catch(() => {});
+        throw e;
+      }
+      udd = profileDirOfChild(B.chrome);
+      const attached = await withTimeout(B.send('Target.attachToTarget', { targetId: B.first, flatten: true }), cdpNavMs, CODES.TIMEOUT);
+      const sid = attached && attached.result && attached.result.sessionId;
+      if (!sid) throw new AppError(CODES.NETWORK_TIMEOUT, 'browser: cannot attach to page');
+      const lane = { sid };
+      await withTimeout(setupTab(B, lane, { tz: ctx.tz || this.cfg.recon.tz, locale: 'en-US' }), cdpNavMs, CODES.TIMEOUT);
+      for (const c of ctx.cookies || []) {
+        try {
+          await withTimeout(B.send('Network.setCookie', {
+            name: c.name,
+            value: c.value,
+            domain: c.domain || '.yelp.com',
+            path: c.path || '/',
+            secure: c.secure !== false,
+            httpOnly: !!c.httpOnly,
+            url: `https://${HOST}/`,
+          }, sid), 5000, CODES.TIMEOUT);
+        } catch (e) { /* a cookie may be scoped differently; page fetch still uses the jar */ }
+      }
+      await withTimeout(B.send('Page.navigate', { url: `https://${HOST}/` }, sid), cdpNavMs, CODES.TIMEOUT);
+      const navEnd = now() + cdpNavMs;
+      while (now() < navEnd) {
+        let state = null;
+        try { state = await withTimeout(B.ev(lane, 'document.readyState'), 2500, CODES.TIMEOUT); } catch (e) { state = null; }
+        if (state === 'complete' || state === 'interactive') break;
+        await sleep(250);
+      }
+      const payload = JSON.stringify([{
+        operationName: 'CreateReview',
+        variables: { input },
+        extensions: { operationType: 'mutation', documentId: DOC_CREATE },
+      }]);
+      const expr = `(async()=>{try{const r=await fetch('/gql/batch',{method:'POST',credentials:'include',headers:{'content-type':'application/json','x-apollo-operation-name':'CreateReview'},body:${JSON.stringify(payload)}});const t=await r.text();return JSON.stringify({s:r.status,b:t});}catch(e){return JSON.stringify({s:0,b:'fetch:'+String((e&&e.message)||e)});}})()`;
+      const raw = await withTimeout(B.ev(lane, expr), cdpCreateMs, CODES.TIMEOUT);
+      let out = null;
+      try { out = JSON.parse(raw || 'null'); } catch (e) { out = null; }
+      if (!out || !out.s) {
+        throw new AppError(CODES.NETWORK_TIMEOUT, `browser create failed: ${truncate(out && out.b, 160)}`);
+      }
+      let json = null;
+      try { json = JSON.parse(out.b); } catch (e) { json = null; }
+      if (json === null) {
+        throw new DriftError('browser create: response is not JSON', {
+          stage: 'action', status: out.s, body: out.b,
+          missing: ['json body', '0.data.createReview', '0.errors'],
+        });
+      }
+      return this._classify(out.s, out.b, false, json);
+    } catch (e) {
+      if (isCdpDisconnectError(e)) {
+        if (B && B.chrome && B.chrome.pid) killBrowserTree(B.chrome.pid);
+        throw new AppError(CODES.NETWORK_TIMEOUT, `CDP disconnected: ${truncate(e.message, 160)}`, { fastFail: true });
+      }
+      throw e;
+    } finally {
+      if (B) {
+        await closeBrowserAndProfile(B, {
+          dir: udd,
+          retries: C.profileDeleteRetries,
+          delayMs: C.profileDeleteDelayMs,
+          log: this.log,
+        });
+      }
+    }
+  }
+
+  async login({ email, pass, proxy, tz }) {
+    let loginFarm;
+    try {
+      ({ loginFarm } = require('../../../pipeline/lib/loginfarm'));
+    } catch (e) {
+      throw new AppError(CODES.CONFIG_ERROR, `login farm unavailable: ${e.message}`, {
+        hint: 'Chrome + pipeline/lib dependencies are required for a cold login',
+      });
+    }
+    const rows = [];
+    const started = now();
+    await launchStagger({ cfg: this.cfg, log: this.log });
+    const res = await loginFarm({
+      accounts: [{ email, pass }],
+      proxy,
+      lanes: 1,
+      tz: tz || this.cfg.recon.tz,
+      budget: 1,
+      cacheDir: require('path').join(this.cfg.cacheDir, 'farm'),
+      ip: proxy && proxy.key,
+      profile: true,
+      onRow: row => rows.push(row),
+    });
+    const row = rows[0] || { state: 'unknowable', body: 'login farm produced no row' };
+    return { row, stats: res && res.stats, ms: now() - started };
+  }
+
+  async probe(proxyUrl) {
+    const ctx = { proxy_url: proxyUrl || 'direct://', user_agent: '', cookies: [], absorb() {} };
+    const t0 = now();
+    try {
+      const res = await this._pool(ctx).request({
+        method: 'GET',
+        path: '/robots.txt',
+        headers: { accept: '*/*' },
+        timeoutMs: this.cfg.timeouts.probeMs,
+      });
+      return { ok: res.status > 0 && res.status < 500, status: res.status, ms: now() - t0, protocol: res.protocol };
+    } catch (e) {
+      return { ok: false, status: e.status || 0, code: e.code || CODES.NETWORK_TIMEOUT, ms: now() - t0 };
+    }
+  }
+
+  close() {
+    if (this.closed) return;
+    this.closed = true;
+    this.pools.close();
+  }
+}
+
+function createYelpAdapter(opts) {
+  return new YelpAdapter(opts);
+}
+
+module.exports = { createYelpAdapter, YelpAdapter, parseProfile, cookieHeader, HOST, sleep };

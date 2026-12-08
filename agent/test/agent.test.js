@@ -1,0 +1,582 @@
+'use strict';
+// Offline test suite. No network, no Chrome, no real accounts: every test uses
+// the mock adapter and a throwaway SQLite bridge under the OS temp dir.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawn, spawnSync } = require('child_process');
+
+const ROOT = path.resolve(__dirname, '..', '..');
+const CLI = path.join(ROOT, 'agent', 'bin', 'cli.js');
+
+const { parse, usageText } = require('../src/cli/args');
+const { redactText, redactDeep, sanitizeHtml, shapeOf } = require('../src/core/redact');
+const { Bridge } = require('../src/state/bridge');
+const { SessionContext } = require('../src/state/session');
+const { isAgentChrome, pruneProfiles, launchStagger, removeProfileDir, isCdpDisconnectError } = require('../src/ops/chrome');
+const { tlsOptions, orderHeaders } = require('../src/net/fingerprint');
+const { YelpAdapter } = require('../src/adapters/yelp');
+const tls = require('tls');
+
+let seq = 0;
+function tmpDir(label) {
+  const dir = path.join(os.tmpdir(), `agent-test-${process.pid}-${Date.now()}-${seq++}-${label}`);
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function runCli(args, opts = {}) {
+  const env = { ...process.env, AGENT_JSON: '1', ...(opts.env || {}) };
+  for (const k of ['AGENT_MOCK_DRIFT', 'AGENT_MOCK_RATE', 'AGENT_MOCK_PROXY_DEAD', 'AGENT_MOCK_SESSION_EXPIRED', 'AGENT_MOCK_NEEDS_EMAIL', 'AGENT_MOCK_DELAY_MS']) {
+    if (!(opts.env && k in opts.env)) delete env[k];
+  }
+  const res = spawnSync(process.execPath, [CLI, ...args], {
+    cwd: ROOT,
+    env,
+    encoding: 'utf8',
+    timeout: opts.timeoutMs || 90000,
+    windowsHide: true,
+  });
+  let json = null;
+  try { json = JSON.parse(String(res.stdout || '').trim()); } catch (e) { json = null; }
+  return { ...res, json, stdout: String(res.stdout || ''), stderr: String(res.stderr || '') };
+}
+
+function fixture(dir, n = 3) {
+  const accounts = [];
+  const targets = [];
+  for (let i = 1; i <= n; i++) {
+    accounts.push(`user${i}@example.com:pass${i}`);
+    targets.push(`biz-${i}|1|5|This is a unique review number ${i} with enough words to pass the minimum length check easily.`);
+  }
+  fs.writeFileSync(path.join(dir, 'accounts.txt'), accounts.join('\n') + '\n');
+  fs.writeFileSync(path.join(dir, 'targets.txt'), targets.join('\n') + '\n');
+  return { accounts: path.join(dir, 'accounts.txt'), targets: path.join(dir, 'targets.txt') };
+}
+
+function seed(dir, n = 3) {
+  const files = fixture(dir, n);
+  const res = runCli(['seed', '--accounts', files.accounts, '--targets', files.targets, '--no-legacy', '--all', '--data', dir, '--json']);
+  assert.equal(res.status, 0, `seed failed: ${res.stdout} ${res.stderr}`);
+  return res.json;
+}
+
+// ---------- unit: CLI parsing ----------
+
+test('args: strict flags, no prompts, safe defaults', () => {
+  const p = parse(['status']);
+  assert.equal(p.cmd, 'status');
+  assert.equal(parse([]).cmd, 'status');
+  assert.throws(() => parse(['run', '--wat']), e => e.code === 'USAGE_ERROR');
+  assert.throws(() => parse(['run', '--limit', 'abc']), e => e.code === 'USAGE_ERROR');
+  assert.throws(() => parse(['run', '--limit']), e => e.code === 'USAGE_ERROR');
+  assert.throws(() => parse(['run', '--all', '--limit', '3']), e => e.code === 'USAGE_ERROR');
+  assert.throws(() => parse(['inspect', 'a', 'b']), e => e.code === 'USAGE_ERROR');
+  const q = parse(['act', '--limit=3', '--account-id', 'a@b.c', '--dry-run']);
+  assert.equal(q.flags.limit, 3);
+  assert.equal(q.flags.accountId, 'a@b.c');
+  assert.equal(q.flags.dryRun, true);
+  assert.match(usageText(), /Exit codes: 0 ok \| 1 config\/usage \| 2 rate-limit\/timeout \| 3 schema drift \| 4 proxies\/sessions/);
+});
+
+// ---------- unit: redaction + sanitizer ----------
+
+test('redaction masks cookies, bearer tokens, proxy credentials', () => {
+  const text = 'cookie: zss=SECRET123; ys=abc\nAuthorization: Bearer abcdefghijklmnop\nhttp://user:pass@1.2.3.4:8000\nhost:9000:user:pass';
+  const out = redactText(text);
+  assert.ok(!out.includes('SECRET123'));
+  assert.ok(!out.includes('abcdefghijklmnop'));
+  assert.ok(!out.includes('user:pass@'));
+  assert.ok(out.includes('1.2.3.4'));
+  const deep = redactDeep({ password: 'hunter2', session: { cookies: [{ name: 'zss', value: 'x' }] }, nested: { token: 'abc' } });
+  assert.equal(deep.password, '***');
+  assert.equal(deep.session, '[masked]');
+  assert.equal(deep.nested.token, '***');
+});
+
+test('HTML sanitizer removes scripts/styles/base64 and keeps structure', () => {
+  const html = `<html><head><script>window.x="secret"</script><style>.a{background:url(data:image/png;base64,${'A'.repeat(400)})}</style></head>
+    <body><main><form action="/writeareview" method="post"><input name="csrf" value="do-not-leak" type="hidden">
+    <label for="rating">Rating</label><button type="submit" data-testid="submit-review">Post Review</button></form></main>
+    <svg><path d="M0 0"/></svg></body></html>`;
+  const out = sanitizeHtml(html, { maxNodes: 100 });
+  assert.ok(!out.outline.includes('secret'));
+  assert.ok(!out.outline.includes('AAAA'));
+  assert.ok(!out.outline.includes('do-not-leak'));
+  assert.ok(out.outline.includes('<form'));
+  assert.ok(out.outline.includes('data-testid="submit-review"'));
+  assert.ok(out.outline.includes('Rating'));
+  const shape = shapeOf('<html><body>Log In</body></html>');
+  assert.equal(shape.kind, 'html');
+  assert.ok(shape.markers.includes('Log In'));
+});
+
+// ---------- unit: bridge idempotency + leases ----------
+
+test('bridge: idempotent seed, exclusive claim, lease sweep, atomic completion', () => {
+  const dir = tmpDir('bridge');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 1000, leaseActionMs: 1000 });
+  try {
+    const items = [{ account: 'a@b.c', target: 'biz-1', payload: { alias: 'biz-1', rating: 5, text: 'hello world this is text' } }];
+    assert.deepEqual(bridge.seedItems(items), { added: 1, skipped: 0 });
+    assert.deepEqual(bridge.seedItems(items), { added: 0, skipped: 1 });
+
+    const first = bridge.claim('recon', 'w1');
+    const second = bridge.claim('recon', 'w2');
+    assert.ok(first);
+    assert.equal(second, null, 'second worker must not get a leased item');
+
+    bridge.passRecon(first.id, {
+      session: { proxy_url: 'direct://', user_agent: 'ua', cookies: [{ name: 'zss', value: 'x' }], created_at: Date.now(), expires_at: Date.now() + 60000 },
+      facts: { alias: 'biz-1', biz: 'BIZ', rating: 5, text: 'hello world this is text' },
+    });
+    const action = bridge.claim('action', 'w1');
+    assert.ok(action);
+    bridge.completeAction(action.id, { verdict: 'created', encid: 'REV1', status: 200 });
+
+    const stats = bridge.stats();
+    assert.equal(stats.byState.ACTION_DONE, 1);
+    assert.equal(stats.ready.action, 0);
+
+    // Simulate a crashed worker: lease expires and the sweeper recovers the row.
+    bridge.seedItems([{ account: 'c@d.e', target: 'biz-2', payload: { text: 'another suitable review body text' } }]);
+    const leased = bridge.claim('recon', 'w3');
+    bridge.db.prepare('UPDATE items SET lease_until=? WHERE id=?').run(Date.now() - 5000, leased.id);
+    assert.equal(bridge.sweep(), 1);
+    assert.equal(bridge.get(leased.id).state, 'NEW');
+  } finally {
+    bridge.close();
+  }
+});
+
+test('session TTL marks stale contexts expired without leaking values', () => {
+  const ctx = new SessionContext({
+    proxy_url: 'http://user:pass@1.2.3.4:8000',
+    user_agent: 'ua',
+    cookies: [{ name: 'zss', value: 'secret-cookie' }],
+    created_at: Date.now() - 7200000,
+    expires_at: Date.now() - 3600000,
+  });
+  assert.equal(ctx.expired(), true);
+  const summary = ctx.summary();
+  assert.equal(summary.cookies, 1);
+  assert.ok(!JSON.stringify(summary).includes('secret-cookie'));
+  assert.ok(!JSON.stringify(summary).includes('user:pass'));
+});
+
+// ---------- CLI end-to-end (mock adapter) ----------
+
+test('run --offline: seed -> recon -> action, one JSON object, idempotent rerun', () => {
+  const dir = tmpDir('e2e');
+  seed(dir, 3);
+  const res = runCli(['run', '--offline', '--limit', '3', '--rate', '20', '--data', dir, '--json']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(res.stdout.trim().split('\n').length, 1, 'stdout must be exactly one JSON line');
+  assert.equal(res.json.exit, 0);
+  assert.equal(res.json.data.action.done, 3);
+  assert.equal(res.json.data.recon.passed, 3);
+
+  const again = runCli(['run', '--offline', '--limit', '3', '--rate', '20', '--data', dir, '--json']);
+  assert.equal(again.status, 0);
+  assert.equal(again.json.data.action.mutated, 0, 'rerun must not mutate anything');
+
+  const status = runCli(['status', '--data', dir, '--json']);
+  assert.equal(status.json.data.counts.ACTION_DONE, 3);
+});
+
+test('dry-run keeps items ready so the immediate real run hits the adapter', () => {
+  const dir = tmpDir('dryreal');
+  seed(dir, 1);
+  const dry = runCli(['run', '--offline', '--limit', '1', '--rate', '20', '--dry-run', '--data', dir, '--json']);
+  assert.equal(dry.status, 0, dry.stdout + dry.stderr);
+  assert.equal(dry.json.data.action.mutated, 0);
+  assert.equal(dry.json.data.action.simulated, 1);
+  const mid = runCli(['status', '--data', dir, '--json']);
+  assert.equal(mid.json.data.ready.action, 1);
+  assert.equal(mid.json.data.counts.ACTION_DONE, 0);
+  const real = runCli(['run', '--offline', '--limit', '1', '--rate', '20', '--data', dir, '--json']);
+  assert.equal(real.status, 0, real.stdout + real.stderr);
+  assert.equal(real.json.data.action.mutated, 1);
+  assert.equal(real.json.data.action.done, 1);
+});
+
+test('guardrail: act without --limit stops at the default 10', () => {
+  const dir = tmpDir('guard');
+  seed(dir, 12);
+  const recon = runCli(['recon', '--offline', '--all', '--data', dir, '--json']);
+  assert.equal(recon.status, 0, recon.stdout + recon.stderr);
+  const act = runCli(['act', '--offline', '--rate', '20', '--data', dir, '--json']);
+  assert.equal(act.status, 0, act.stdout + act.stderr);
+  assert.equal(act.json.data.action.mutated, 10);
+  const status = runCli(['status', '--data', dir, '--json']);
+  assert.equal(status.json.data.counts.ACTION_DONE, 10);
+  assert.equal(status.json.data.ready.action, 2);
+});
+
+test('SCHEMA_DRIFT -> exit 3, sanitized latest_drift.html, missing selectors', () => {
+  const dir = tmpDir('drift');
+  seed(dir, 2);
+  const res = runCli(['run', '--offline', '--limit', '1', '--rate', '20', '--data', dir, '--json'], { env: { AGENT_MOCK_DRIFT: '1' } });
+  assert.equal(res.status, 3, res.stdout + res.stderr);
+  assert.equal(res.json.code, 'SCHEMA_DRIFT');
+  const htmlFile = path.join(dir, 'debug_snapshots', 'latest_drift.html');
+  const metaFile = path.join(dir, 'debug_snapshots', 'latest_drift.json');
+  assert.ok(fs.existsSync(htmlFile));
+  const html = fs.readFileSync(htmlFile, 'utf8');
+  assert.ok(!/<script/i.test(html));
+  assert.ok(!html.includes('do-not-leak'));
+  assert.ok(!html.includes('AAAA'));
+  assert.ok(html.includes('&lt;form'));
+  const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
+  assert.ok(meta.missing.some(m => m.includes('createReview')));
+
+  const inspect = runCli(['inspect', '--snapshot', '--lines', '20', '--data', dir, '--json']);
+  assert.equal(inspect.status, 0);
+  assert.equal(inspect.json.data.present, true);
+  assert.ok(inspect.json.data.head.includes('form'));
+});
+
+test('RATE_LIMITED -> exit 2', () => {
+  const dir = tmpDir('rate');
+  seed(dir, 1);
+  const res = runCli(['run', '--offline', '--limit', '1', '--rate', '20', '--data', dir, '--json'], { env: { AGENT_MOCK_RATE: '1' } });
+  assert.equal(res.status, 2, res.stdout + res.stderr);
+  assert.equal(res.json.code, 'RATE_LIMITED');
+});
+
+test('PROXY_DEAD -> exit 4', () => {
+  const dir = tmpDir('proxy');
+  seed(dir, 1);
+  const res = runCli(['run', '--offline', '--limit', '1', '--rate', '20', '--data', dir, '--json'], { env: { AGENT_MOCK_PROXY_DEAD: '1' } });
+  assert.equal(res.status, 4, res.stdout + res.stderr);
+  assert.equal(res.json.exit, 4);
+});
+
+test('hard timeout: command exits 2 quickly and leaves a recoverable lease', () => {
+  const dir = tmpDir('timeout');
+  seed(dir, 1);
+  const start = Date.now();
+  const res = runCli(['run', '--offline', '--limit', '1', '--data', dir, '--json', '--timeout-ms', '700'], {
+    env: { AGENT_MOCK_DELAY_MS: '5000' }, timeoutMs: 20000,
+  });
+  const elapsed = Date.now() - start;
+  assert.equal(res.status, 2, res.stdout + res.stderr);
+  assert.equal(res.json.timedOut, true);
+  assert.ok(elapsed < 10000, `hard timeout took ${elapsed}ms`);
+  const status = runCli(['status', '--data', dir, '--json']);
+  assert.ok(status.json.data.leased + status.json.data.counts.RECON_LOCKED >= 1, 'crashed item must still be visible');
+  const clean = runCli(['clean', '--data', dir, '--json']);
+  assert.equal(clean.status, 0);
+  const after = runCli(['status', '--data', dir, '--json']);
+  assert.equal(after.json.data.counts.RECON_FAILED + after.json.data.counts.NEW, 1, 'sweep must release the lease');
+});
+
+test('pause blocks batches; resume clears both pause files', () => {
+  const dir = tmpDir('pause');
+  seed(dir, 1);
+  assert.equal(runCli(['pause', '--reason', 'test', '--data', dir, '--json']).status, 0);
+  const paused = runCli(['status', '--data', dir, '--json']);
+  assert.equal(paused.json.data.paused.active, true);
+  const blocked = runCli(['run', '--offline', '--limit', '1', '--data', dir, '--json']);
+  assert.equal(blocked.status, 0);
+  assert.equal(blocked.json.summary.paused, 'paused');
+  assert.equal(runCli(['resume', '--data', dir, '--json']).status, 0);
+  assert.equal(runCli(['status', '--data', dir, '--json']).json.data.paused.active, false);
+});
+
+test('clean --auto archives terminal rows and keeps the hot bridge small', () => {
+  const dir = tmpDir('clean');
+  seed(dir, 1);
+  runCli(['run', '--offline', '--limit', '1', '--rate', '20', '--data', dir, '--json']);
+  const dbFile = path.join(dir, 'bridge.db');
+  const bridge = new Bridge(dbFile, {});
+  try {
+    bridge.db.prepare("UPDATE items SET updated_at=? WHERE state='ACTION_DONE'").run(Date.now() - 90 * 86400000);
+  } finally {
+    bridge.close();
+  }
+  const clean = runCli(['clean', '--auto', '--data', dir, '--json'], { timeoutMs: 120000 });
+  assert.equal(clean.status, 0, clean.stdout + clean.stderr);
+  assert.ok(clean.json.summary.archived >= 1);
+  const archiveDir = path.join(dir, 'archive');
+  const files = fs.readdirSync(archiveDir);
+  assert.ok(files.some(f => f.endsWith('.csv')));
+  const status = runCli(['status', '--data', dir, '--json']);
+  assert.equal(status.json.data.items.total, 0);
+});
+
+test('cli never waits on stdin', async () => {
+  const dir = tmpDir('stdin');
+  const child = spawn(process.execPath, [CLI, 'status', '--data', dir, '--json'], {
+    cwd: ROOT, env: { ...process.env, AGENT_JSON: '1' }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
+  });
+  const exited = await new Promise(resolve => {
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch (e) {} resolve(false); }, 8000);
+    child.on('close', code => { clearTimeout(timer); resolve(code === 0); });
+    // Deliberately leave stdin open: no command may block on it.
+  });
+  assert.equal(exited, true);
+});
+
+test('clean --auto never VACUUMs while active; explicit --vacuum does', () => {
+  const dir = tmpDir('vacuum');
+  seed(dir, 1);
+  const auto = runCli(['clean', '--auto', '--data', dir, '--json'], { timeoutMs: 120000 });
+  assert.equal(auto.status, 0, auto.stdout + auto.stderr);
+  assert.equal(auto.json.summary.vacuum, 'skipped_active');
+  const forced = runCli(['clean', '--vacuum', '--data', dir, '--json'], { timeoutMs: 120000 });
+  assert.equal(forced.status, 0, forced.stdout + forced.stderr);
+  assert.equal(forced.json.summary.vacuum, 'yes');
+});
+
+test('import-done locks stage v4 completed pairs as ACTION_DONE and never refires', () => {
+  const stage = tmpDir('stage-src');
+  const src = new Bridge(path.join(stage, 'bridge.db'), { leaseReconMs: 60000, leaseActionMs: 60000 });
+  const completed = [
+    { account: 'old@example.com', target: 'old-biz', encid: 'OLD-1' },
+    { account: 'old2@example.com', target: 'old-biz-2', encid: 'OLD-2' },
+  ];
+  try {
+    for (const c of completed) {
+      const facts = { alias: c.target, biz: `BIZ-${c.encid}`, rating: 5, text: `completed history text for ${c.target} and long enough` };
+      src.seedItems([{ account: c.account, target: c.target, payload: { ...facts, alias: c.target } }]);
+      const recon = src.claim('recon', 'w');
+      src.passRecon(recon.id, {
+        session: { proxy_url: 'direct://', user_agent: 'ua', cookies: [{ name: 'zss', value: 'x' }], created_at: Date.now(), expires_at: Date.now() + 60000 },
+        facts,
+      });
+      const act = src.claim('action', 'w');
+      src.completeAction(act.id, { verdict: 'created', encid: c.encid, status: 200 });
+    }
+  } finally {
+    src.close();
+  }
+
+  const dir = tmpDir('import-dst');
+  // Simulate an already-seeded agent row for one pair: import must UPGRADE it,
+  // not skip it (skipping would leave a NEW row that fires again).
+  const dst = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    dst.seedItems([{ account: 'old@example.com', target: 'old-biz', payload: { alias: 'old-biz', text: 'pending duplicate text that must not fire' } }]);
+  } finally {
+    dst.close();
+  }
+
+  const first = runCli(['import-done', '--from-stage', stage, '--all', '--data', dir, '--json']);
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  assert.equal(first.json.data.added, 1);
+  assert.equal(first.json.data.upgraded, 1);
+  const second = runCli(['import-done', '--from-stage', stage, '--all', '--data', dir, '--json']);
+  assert.equal(second.status, 0, second.stdout + second.stderr);
+  assert.equal(second.json.data.added, 0);
+  assert.equal(second.json.data.upgraded, 0);
+  assert.equal(second.json.data.skippedExisting, 2);
+
+  const status = runCli(['status', '--data', dir, '--json']);
+  assert.equal(status.json.data.counts.ACTION_DONE, 2);
+  assert.equal(status.json.data.counts.NEW, 0);
+  const run = runCli(['run', '--offline', '--limit', '2', '--data', dir, '--json']);
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.equal(run.json.data.action.mutated, 0, 'imported history must never be re-fired');
+});
+
+test('chrome reaper only matches agent-owned login-farm profiles', () => {
+  const own = path.join(ROOT, 'agent', 'data', 'tmp');
+  const valid = `chrome.exe --user-data-dir=${path.join(own, 'yfarm-1-2-ab')} --proxy-server=http://127.0.0.1:25000 --remote-debugging-port=25001`;
+  const personal = 'chrome.exe --user-data-dir=C:\\Users\\me\\AppData\\Local\\Google\\Chrome\\User Data';
+  const foreign = 'chrome.exe --user-data-dir=C:\\Windows\\Temp\\yfarm-1 --proxy-server=http://127.0.0.1:25000 --remote-debugging-port=25001';
+  assert.equal(isAgentChrome({ pid: 1, cmd: valid }, { own: [own], legacy: [] }), true);
+  assert.equal(isAgentChrome({ pid: 2, cmd: personal }, { own: [own], legacy: [] }), false);
+  assert.equal(isAgentChrome({ pid: 3, cmd: foreign }, { own: [own], legacy: [] }), false);
+});
+
+test('profile pruner only removes stale agent profile dirs', () => {
+  const root = tmpDir('profiles');
+  const old = new Date(Date.now() - 3 * 3600e3);
+  for (const name of ['yfarm-old-1', 'agent-chrome-old-1', 'Personal Chrome Data']) {
+    const dir = path.join(root, name);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.utimesSync(dir, old, old);
+  }
+  const removed = pruneProfiles({ ownRoot: root, maxAgeHours: 1 });
+  assert.equal(removed.length, 2);
+  assert.ok(!fs.existsSync(path.join(root, 'yfarm-old-1')));
+  assert.ok(!fs.existsSync(path.join(root, 'agent-chrome-old-1')));
+  assert.ok(fs.existsSync(path.join(root, 'Personal Chrome Data')));
+});
+
+test('chrome TLS fingerprint options are valid and headers ordered', () => {
+  const opts = tlsOptions('chrome', 'www.yelp.com');
+  assert.doesNotThrow(() => tls.createSecureContext(opts));
+  assert.equal(opts.minVersion, 'TLSv1.2');
+  assert.ok(String(opts.ciphers).includes('TLS_AES_128_GCM_SHA256'));
+  const ordered = orderHeaders('chrome', { cookie: 'a=b', accept: '*/*', 'sec-ch-ua': '"x"', 'user-agent': 'ua' });
+  assert.deepEqual(Object.keys(ordered).slice(0, 2), ['sec-ch-ua', 'user-agent']);
+});
+
+test('HTTP 200 without review_id never becomes ACTION_DONE', () => {
+  const dir = tmpDir('noreviewid');
+  seed(dir, 1);
+  const res = runCli(['run', '--offline', '--limit', '1', '--rate', '20', '--data', dir, '--json'], {
+    env: { AGENT_MOCK_MISSING_REVIEW: '1' },
+  });
+  assert.equal(res.status, 3, res.stdout + res.stderr);
+  assert.equal(res.json.code, 'SCHEMA_DRIFT');
+  const status = runCli(['status', '--data', dir, '--json']);
+  assert.equal(status.json.data.counts.ACTION_DONE, 0);
+  assert.equal(status.json.data.counts.QUARANTINE, 1);
+  const meta = JSON.parse(fs.readFileSync(path.join(dir, 'debug_snapshots', 'latest_drift.json'), 'utf8'));
+  assert.ok(meta.missing.some(m => m.includes('encid') || m.includes('review_id')));
+});
+
+test('adapter rejects a 200 success payload without review_id', () => {
+  const a = Object.create(YelpAdapter.prototype);
+  const body = JSON.stringify([{ data: { createReview: { code: 'OK' } } }]);
+  assert.throws(
+    () => a._classify(200, body, false, JSON.parse(body)),
+    e => e.code === 'SCHEMA_DRIFT' && e.missing.some(x => x.includes('review')),
+  );
+  const good = JSON.stringify([{ data: { createReview: { code: 'OK', review: { encid: 'RID-1' } } } }]);
+  const out = a._classify(200, good, false, JSON.parse(good));
+  assert.equal(out.verdict, 'created');
+  assert.equal(out.encid, 'RID-1');
+});
+
+test('platform precheck finds an existing review and skips createReview', () => {
+  const dir = tmpDir('precheck');
+  const seeded = seed(dir, 1);
+  const itemId = seeded.data.sample[0].id;
+  const recon = runCli(['recon', '--offline', '--all', '--data', dir, '--json']);
+  assert.equal(recon.status, 0, recon.stdout + recon.stderr);
+  const res = runCli(['act', '--offline', '--rate', '20', '--data', dir, '--json'], {
+    env: { AGENT_MOCK_EXISTING: 'biz-1:EXIST-REVIEW-1' },
+  });
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(res.json.data.action.done, 1);
+  assert.equal(res.json.data.action.already, 1);
+  assert.equal(res.json.data.action.mutated, 0);
+  const status = runCli(['status', '--data', dir, '--json']);
+  assert.equal(status.json.data.counts.ACTION_DONE, 1);
+  const item = runCli(['inspect', '--id', itemId, '--data', dir, '--json']);
+  assert.equal(item.json.data.result.encid, 'EXIST-REVIEW-1');
+});
+
+test('chrome launch stagger delays overlapping launches', async () => {
+  const dir = tmpDir('stagger');
+  const cfg = {
+    dataDir: dir,
+    chrome: { launchMinMs: 40, launchMaxMs: 80, launchWindowMs: 60000, launchLockTtlMs: 5000 },
+  };
+  const a = await launchStagger({ cfg });
+  const b = await launchStagger({ cfg });
+  assert.equal(a.delayMs, 0);
+  assert.ok(b.delayMs >= 40 && b.delayMs <= 80, `delay=${b.delayMs}`);
+});
+
+test('CDP disconnect errors and profile deletion are handled immediately', async () => {
+  assert.equal(isCdpDisconnectError(new Error('Target closed')), true);
+  assert.equal(isCdpDisconnectError(new Error('Execution context was destroyed.')), true);
+  assert.equal(isCdpDisconnectError(new Error('Session closed')), true);
+  assert.equal(isCdpDisconnectError(new Error('timeout')), false);
+  const root = tmpDir('profiledel');
+  const profile = path.join(root, 'yfarm-test-1');
+  fs.mkdirSync(profile, { recursive: true });
+  fs.writeFileSync(path.join(profile, 'lock'), 'x');
+  assert.equal(await removeProfileDir(profile, { retries: 2, delayMs: 50 }), true);
+  assert.equal(fs.existsSync(profile), false);
+  const personal = path.join(root, 'Personal Chrome Data');
+  fs.mkdirSync(personal, { recursive: true });
+  assert.equal(await removeProfileDir(personal), false);
+  assert.equal(fs.existsSync(personal), true);
+});
+
+test('per-target and per-proxy pacing reserve only one slot', () => {
+  const dir = tmpDir('pacing');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.upsertTarget({ alias: 'biz-pace', biz: 'BIZ', name: 'Pace' });
+    const t1 = bridge.reserveTarget('biz-pace', 60000);
+    const t2 = bridge.reserveTarget('biz-pace', 60000);
+    assert.equal(t1.reserved, true);
+    assert.ok(t2.waitMs > 0);
+    const p1 = bridge.reserveProxy('proxy-a', 60000);
+    const p2 = bridge.reserveProxy('proxy-a', 60000);
+    assert.equal(p1.reserved, true);
+    assert.ok(p2.waitMs > 0);
+  } finally {
+    bridge.close();
+  }
+});
+
+test('SocksNode ensure fetches once, dedupes, and never leaks the key', async () => {
+  const http = require('http');
+  const dir = tmpDir('socks-api');
+  const file = path.join(dir, 'proxies.txt');
+  let calls = 0;
+  const server = http.createServer((req, res) => {
+    if (req.headers.authorization !== 'Bearer test-key') { res.writeHead(401); return res.end('{"error":{"message":"bad key"}}'); }
+    if (req.url === '/api/v1/account') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ balance: { purchasedGb: 5, usedGb: 3, remainingGb: 2 }, creditUsd: 0 }));
+    }
+    if (req.url === '/api/v1/proxies' && req.method === 'POST') {
+      calls++;
+      res.writeHead(201, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ data: [{ id: 'p1', host: 'global.socksnode.com', port: 9000, username: 'user-country-us', password: 'pass', protocol: 'http', country: 'us' }] }));
+    }
+    res.writeHead(404); res.end('{}');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+  try {
+    const { ensure, account } = require('../src/state/proxiesApi');
+    const bal = await account({ apiKey: 'test-key', baseUrl: base });
+    assert.equal(bal.remainingGb, 2);
+    const cfg = { dataDir: dir, proxiesFile: file };
+    const first = await ensure({ cfg, apiKey: 'test-key', baseUrl: base, min: 1, count: 1, force: true });
+    assert.equal(first.added, 1);
+    assert.equal(first.aliveAfter, 1);
+    assert.ok(first.keyHint.includes('***'));
+    assert.ok(!JSON.stringify(first).includes('test-key'));
+    const text = fs.readFileSync(file, 'utf8');
+    assert.ok(text.includes('global.socksnode.com:9000:user-country-us:pass'));
+    const second = await ensure({ cfg, apiKey: 'test-key', baseUrl: base, min: 3, count: 1, force: true });
+    assert.equal(second.added, 0, 'same credential must not be appended twice');
+    assert.equal(calls, 2);
+    const skipped = await ensure({ cfg, apiKey: 'test-key', baseUrl: base, min: 1, count: 1, force: false });
+    assert.equal(skipped.skipped, true);
+    assert.equal(skipped.reason, 'enough_alive');
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
+
+test('alert hook writes a redacted ALERT.json', () => {
+  const dir = tmpDir('alert');
+  const res = spawnSync(process.execPath, [path.join(ROOT, 'agent', 'bin', 'alert.js')], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      AGENT_ALERT_SILENT: '1',
+      AGENT_DATA_DIR: dir,
+      AGENT_EVENT: 'paused_needs_human',
+      AGENT_EXIT: '3',
+      AGENT_CODE: 'SCHEMA_DRIFT',
+      AGENT_SUMMARY: JSON.stringify({ reason: 'drift', cookie: 'zss=SECRET', password: 'hunter2' }),
+    },
+    encoding: 'utf8',
+    timeout: 15000,
+    windowsHide: true,
+  });
+  assert.equal(res.status, 0, res.stderr);
+  const alert = JSON.parse(fs.readFileSync(path.join(dir, 'ALERT.json'), 'utf8'));
+  assert.equal(alert.event, 'paused_needs_human');
+  assert.equal(alert.code, 'SCHEMA_DRIFT');
+  assert.equal(alert.exit, 3);
+  assert.equal(alert.summary.password, '***');
+  assert.ok(!JSON.stringify(alert).includes('SECRET'));
+  assert.ok(fs.existsSync(path.join(dir, 'ALERT.jsonl')));
+});

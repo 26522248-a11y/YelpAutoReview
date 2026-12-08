@@ -7,9 +7,12 @@ hits.txt
 state.txt
 missed.txt
 proxies*.txt
+proxies*.json
+*.health.json
 node_modules/
 config.json
 data/
+agent/data-live*/
 logs/
 sources/
 *.tmp

@@ -1,0 +1,788 @@
+'use strict';
+// Command implementations. Each returns { ok, code, exit, summary, data, next }.
+// Side effects are explicit; every mutating command is idempotent or guarded.
+
+const fs = require('fs');
+const path = require('path');
+const { AppError, CODES, EXIT, decideExit, hintFor } = require('../core/errors');
+const { now, clampInt, formatBytes, truncate, atomicWrite, parseJson } = require('../core/util');
+const { readLock, isStale } = require('../core/lock');
+const { ProxyPool, requireProxies } = require('../state/proxies');
+const { killOrphanChromes, pruneProfiles } = require('../ops/chrome');
+const { Seeder } = require('../state/seed');
+const { planImport } = require('../state/importDone');
+const { ensure: ensureProxies, account: socksAccount, keyHint, readKey } = require('../state/proxiesApi');
+const { Orchestrator } = require('../engines/orchestrator');
+const { createYelpAdapter } = require('../adapters/yelp');
+const { MockAdapter, faultsFromEnv } = require('../adapters/mock');
+const { suggestNext } = require('./output');
+const { usageText } = require('./args');
+const { readLegacy } = require('../state/legacy');
+
+function readPause(cfg) {
+  for (const { file, kind } of [{ file: cfg.pausedHumanFile, kind: 'needs_human' }, { file: cfg.pauseFile, kind: 'paused' }]) {
+    try {
+      if (!fs.existsSync(file)) continue;
+      const raw = parseJson(fs.readFileSync(file, 'utf8'), {}) || {};
+      return {
+        active: true,
+        kind,
+        reason: String(raw.reason || (kind === 'needs_human' ? 'agent loop breaker tripped' : 'operator pause')).slice(0, 200),
+        at: raw.at || null,
+        file,
+      };
+    } catch (e) { /* unreadable pause file is ignored */ }
+  }
+  return { active: false, kind: null, reason: null, at: null, file: null };
+}
+
+function tailJsonl(file, maxBytes = 4096) {
+  try {
+    const st = fs.statSync(file);
+    const start = Math.max(0, st.size - maxBytes);
+    const fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(st.size - start);
+    try { fs.readSync(fd, buf, 0, buf.length, start); } finally { fs.closeSync(fd); }
+    const lines = buf.toString('utf8').split(/\r?\n/).filter(Boolean);
+    return parseJson(lines[lines.length - 1], null);
+  } catch (e) {
+    return null;
+  }
+}
+
+function heartbeatInfo(cfg) {
+  try {
+    const raw = parseJson(fs.readFileSync(cfg.heartbeatFile, 'utf8'), null);
+    if (!raw) return null;
+    const ts = Number(raw.ts || raw.at || 0);
+    return {
+      ts,
+      ageSec: ts ? Math.round((now() - ts) / 1000) : null,
+      stale: ts ? (now() - ts) > 180000 : true,
+      state: raw.state || null,
+      pid: raw.pid || null,
+      childPid: raw.childPid || null,
+    };
+  } catch (e) {
+    return null;
+  }
+}
+
+function statusData(ctx) {
+  const s = ctx.bridge.stats();
+  const drift = ctx.forensics.latest();
+  const lock = readLock(ctx.cfg.lockFile);
+  const px = ctx.proxies.summary();
+  const errorsTop = Object.entries(s.errors || {}).slice(0, 3).map(([code, count]) => ({ code, count }));
+  const paused = readPause(ctx.cfg);
+  return {
+    items: { total: s.total },
+    counts: s.byState,
+    ready: s.ready,
+    progress: s.progress,
+    leased: s.leased,
+    expiredLeases: s.expiredLeases,
+    paused,
+    heartbeat: heartbeatInfo(ctx.cfg),
+    telemetry: tailJsonl(ctx.cfg.telemetryFile),
+    drift: drift ? {
+      open: s.driftOpen > 0,
+      at: drift.at,
+      stage: drift.stage,
+      missing: drift.missing,
+      file: drift.file,
+      metaFile: drift.metaFile,
+    } : { open: false, at: null, missing: [], file: null },
+    errors: errorsTop,
+    accounts: s.accounts,
+    targets: s.targets,
+    proxies: px,
+    lock: lock && !isStale(lock) ? { cmd: lock.cmd, pid: lock.pid, owner: lock.owner, expiresAt: new Date(lock.expiresAt).toISOString() } : null,
+    db: { bytes: s.dbBytes, human: formatBytes(s.dbBytes) },
+    lastRuns: ctx.bridge.recentRuns(3),
+  };
+}
+
+function flatStatus(st) {
+  const c = st.counts || {};
+  return {
+    items: st.items.total,
+    new: c.NEW || 0,
+    reconPassed: c.RECON_PASSED || 0,
+    done: c.ACTION_DONE || 0,
+    quarantine: c.QUARANTINE || 0,
+    readyRecon: st.ready.recon,
+    readyAction: st.ready.action,
+    drift: st.drift.open ? 'OPEN' : 'none',
+    proxies: `${st.proxies.alive}/${st.proxies.total}`,
+    lock: st.lock ? `${st.lock.cmd}:${st.lock.pid}` : 'none',
+    paused: st.paused.active ? st.paused.kind : 'no',
+    heartbeat: st.heartbeat && st.heartbeat.ageSec != null ? `${st.heartbeat.ageSec}s` : 'none',
+  };
+}
+
+function cmdStatus(ctx) {
+  const st = statusData(ctx);
+  return {
+    ok: true, code: CODES.OK, exit: EXIT.OK,
+    summary: flatStatus(st),
+    data: st,
+    next: suggestNext({ status: st }),
+  };
+}
+
+function cmdInspect(ctx) {
+  const f = ctx.args.flags;
+  if (f.snapshot) {
+    const meta = ctx.forensics.latest();
+    if (!meta) {
+      return {
+        ok: true, code: CODES.OK, exit: EXIT.OK,
+        summary: { snapshot: 'none' },
+        data: { present: false, file: path.join(ctx.cfg.snapshot.dir, 'latest_drift.html') },
+        next: ['node agent/bin/cli.js status --json'],
+      };
+    }
+    const head = ctx.forensics.head(f.lines || 40, 6000);
+    return {
+      ok: true, code: CODES.OK, exit: EXIT.OK,
+      summary: { snapshot: 'present', missing: (meta.missing || []).length, stage: meta.stage || '?' },
+      data: { present: true, meta, head: head ? head.text : null, totalLines: head ? head.totalLines : 0 },
+      next: [
+        `# patch agent/src/adapters/yelp.js, then: node --test agent/test/agent.test.js`,
+        'node agent/bin/cli.js retry-dead --code SCHEMA_DRIFT --limit 3 --json',
+      ],
+    };
+  }
+  if (f.id) {
+    const item = ctx.bridge.detail(f.id, { events: f.events == null ? 10 : f.events });
+    if (!item) throw new AppError(CODES.CONFIG_ERROR, `item not found: ${f.id}`, { hint: 'run status --json to list ids' });
+    return {
+      ok: true, code: CODES.OK, exit: EXIT.OK,
+      summary: { id: item.id, state: item.state, account: item.account, target: item.target, error: item.error ? item.error.code : 'none' },
+      data: item,
+      next: item.drift && item.drift.file ? ['node agent/bin/cli.js inspect --snapshot --json'] : ['node agent/bin/cli.js status --json'],
+    };
+  }
+  const items = ctx.bridge.listItems({ state: f.state, accountId: f.accountId, code: f.code, limit: f.limit || 20 });
+  return {
+    ok: true, code: CODES.OK, exit: EXIT.OK,
+    summary: { items: items.length, state: f.state || 'any', account: f.accountId || 'any' },
+    data: { items },
+    next: items.some(x => x.drift) ? ['node agent/bin/cli.js inspect --snapshot --json'] : ['node agent/bin/cli.js status --json'],
+  };
+}
+
+function cmdSeed(ctx) {
+  const f = ctx.args.flags;
+  const fromLegacy = f.noLegacy ? false : (f.fromLegacy !== false);
+  const seeder = new Seeder({ cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log });
+  const plan = seeder.plan({
+    accountsFile: f.accounts,
+    targetsFile: f.targets,
+    fromLegacy,
+    text: f.text,
+    rating: f.rating,
+    limit: f.limit || ctx.cfg.limits.default,
+    all: !!f.all,
+    dryRun: !!f.dryRun,
+  });
+  const ok = plan.items > 0 || plan.dryRun;
+  return {
+    ok,
+    code: CODES.OK,
+    exit: EXIT.OK,
+    summary: {
+      mode: plan.dryRun ? 'dry-run' : 'applied',
+      added: plan.items,
+      skippedExists: plan.skipped.exists,
+      skippedNoText: plan.skipped.noText,
+      skippedNoAccount: plan.skipped.noAccount,
+      source: plan.source,
+      limitHit: plan.limitHit ? 'yes' : 'no',
+    },
+    data: plan,
+    next: plan.items > 0
+      ? ['node agent/bin/cli.js recon --limit 5 --json', 'node agent/bin/cli.js status --json']
+      : ['node agent/bin/cli.js status --json', 'node agent/bin/cli.js doctor --json'],
+  };
+}
+
+function buildAdapterFactory(ctx) {
+  if (ctx.cfg.offline) {
+    return () => new MockAdapter({ cfg: ctx.cfg, log: ctx.log, faults: faultsFromEnv() });
+  }
+  return () => createYelpAdapter({ cfg: ctx.cfg, log: ctx.log });
+}
+
+async function runStages(ctx, mode) {
+  const f = ctx.args.flags;
+  const paused = readPause(ctx.cfg);
+  if (paused.active) {
+    return {
+      ok: true, code: CODES.OK, exit: EXIT.OK,
+      summary: { paused: paused.kind, reason: paused.reason, processed: 0 },
+      data: { paused },
+      next: ['node agent/bin/cli.js resume --json', 'node agent/bin/cli.js status --json'],
+    };
+  }
+  const hardMs = ctx.hardTimeoutMs;
+  const limit = f.all ? Number.MAX_SAFE_INTEGER : (f.limit || ctx.cfg.limits.default);
+  if (!ctx.cfg.offline) requireProxies(ctx.proxies);
+  const orchestrator = new Orchestrator({
+    cfg: ctx.cfg,
+    bridge: ctx.bridge,
+    adapterFactory: buildAdapterFactory(ctx),
+    proxies: ctx.proxies,
+    forensics: ctx.forensics,
+    log: ctx.log,
+    cleanup: ctx.cleanup,
+    signal: ctx.signal,
+    offline: ctx.cfg.offline,
+  });
+  const outcome = await orchestrator.run({
+    mode,
+    limit,
+    all: !!f.all,
+    simulate: !!f.dryRun && (mode === 'action' || mode === 'both'),
+    concurrency: f.concurrency,
+    accountId: f.accountId,
+    rate: f.rate,
+    idleMs: f.idleMs || ctx.cfg.timeouts.idleExitMs,
+    budgetMs: Math.max(1000, hardMs - 750),
+  });
+  const exit = decideExit(outcome);
+  ctx.bridge.recordRun({
+    startedAt: now() - outcome.ms,
+    endedAt: now(),
+    cmd: ctx.args.cmd,
+    mode,
+    processed: outcome.processed,
+    exitCode: exit,
+    counters: outcome,
+  });
+  const st = statusData(ctx);
+  const summary = {
+    mode,
+    ...(f.dryRun ? { dryRun: 1 } : {}),
+    processed: outcome.processed,
+    reconPassed: outcome.recon.passed,
+    done: outcome.action.done,
+    simulated: outcome.action.simulated,
+    already: outcome.action.already,
+    mutated: outcome.action.mutated,
+    retry: outcome.action.retry,
+    quarantine: outcome.recon.quarantined + outcome.action.quarantined,
+    drift: outcome.drift.length,
+    errors: Object.entries(outcome.errors).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k, v]) => `${k}:${v}`).join(' ') || 'none',
+    stopped: outcome.stopped,
+  };
+  const code = exit === EXIT.OK ? CODES.OK
+    : exit === EXIT.DRIFT ? CODES.SCHEMA_DRIFT
+      : exit === EXIT.RESOURCE ? CODES.PROXY_EXHAUSTED
+        : exit === EXIT.TRANSIENT ? (outcome.timedOut ? CODES.TIMEOUT : (outcome.errors.RATE_LIMITED ? CODES.RATE_LIMITED : CODES.CIRCUIT_OPEN))
+          : CODES.CONFIG_ERROR;
+  return {
+    ok: exit === EXIT.OK,
+    code,
+    exit,
+    summary,
+    data: outcome,
+    next: suggestNext({ status: st, outcome }),
+  };
+}
+
+function cmdImportDone(ctx) {
+  const f = ctx.args.flags;
+  const stageDir = f.fromStage ? path.resolve(ctx.root, f.fromStage) : path.join(ctx.root, 'stage', 'data');
+  const plan = planImport({
+    bridge: ctx.bridge,
+    stageDir,
+    limit: f.limit || ctx.cfg.limits.default,
+    all: !!f.all,
+    dryRun: !!f.dryRun,
+  });
+  const st = statusData(ctx);
+  return {
+    ok: true,
+    code: CODES.OK,
+    exit: EXIT.OK,
+    summary: {
+      mode: plan.dryRun ? 'dry-run' : 'applied',
+      scanned: plan.scanned,
+      added: plan.added,
+      upgraded: plan.upgraded,
+      wouldAdd: plan.wouldAdd,
+      wouldUpgrade: plan.wouldUpgrade,
+      skippedExisting: plan.skippedExisting,
+      skippedIdem: plan.skippedIdem,
+      skippedInvalid: plan.skippedInvalid,
+      limitHit: plan.limitHit ? 'yes' : 'no',
+    },
+    data: plan,
+    next: plan.skippedExisting || plan.added
+      ? ['node agent/bin/cli.js status --json', 'node agent/bin/cli.js run --limit 3 --dry-run --json']
+      : ['node agent/bin/cli.js status --json'],
+  };
+}
+
+function cmdRun(ctx, mode) {
+  return runStages(ctx, mode);
+}
+
+function cmdRetryDead(ctx) {
+  const f = ctx.args.flags;
+  const state = f.state || 'QUARANTINE';
+  if (state === 'ACTION_DONE' && !f.all) {
+    throw new AppError(CODES.USAGE_ERROR, 'resetting ACTION_DONE can duplicate a live review; pass --all explicitly', {
+      hint: 'Prefer --state QUARANTINE or --state ACTION_RETRY',
+    });
+  }
+  const limit = f.all ? 100000 : (f.limit || ctx.cfg.limits.default);
+  let rows;
+  if (f.id) {
+    const item = ctx.bridge.get(f.id);
+    if (!item) throw new AppError(CODES.CONFIG_ERROR, `item not found: ${f.id}`);
+    rows = [item];
+  } else {
+    const where = ['state=?'];
+    const args = [state];
+    if (f.accountId) { where.push('account=?'); args.push(f.accountId); }
+    if (f.code) { where.push('error_code=?'); args.push(f.code); }
+    rows = ctx.bridge.db.prepare(`SELECT * FROM items WHERE ${where.join(' AND ')} ORDER BY updated_at ASC LIMIT ?`)
+      .all(...args, limit)
+      .map(r => ctx.bridge.get(r.id));
+  }
+  if (f.dryRun) {
+    return {
+      ok: true, code: CODES.OK, exit: EXIT.OK,
+      summary: { mode: 'dry-run', state, wouldReset: rows.length, limit },
+      data: { ids: rows.map(r => r.id), limitHit: rows.length >= limit },
+      next: [`node agent/bin/cli.js retry-dead --state ${state} --limit ${Math.min(rows.length || 1, limit)} --json`],
+    };
+  }
+  let reset = 0;
+  const failed = [];
+  for (const r of rows) {
+    try { ctx.bridge.reset(r.id); reset++; }
+    catch (e) { failed.push({ id: r.id, code: e.code || 'UNKNOWN_ERROR' }); }
+  }
+  const st = statusData(ctx);
+  return {
+    ok: failed.length === 0,
+    code: failed.length ? CODES.UNKNOWN_ERROR : CODES.OK,
+    exit: EXIT.OK,
+    summary: { state, reset, failed: failed.length, limit, limitHit: rows.length >= limit ? 'yes' : 'no' },
+    data: { ids: rows.map(r => r.id), failed },
+    next: suggestNext({ status: st }),
+  };
+}
+
+function pruneSnapshots(dir, keep, olderThanMs = 0) {
+  let removed = 0;
+  try {
+    const files = fs.readdirSync(dir)
+      .filter(f => /^drift-.*\.(json|html)$/.test(f))
+      .map(f => ({ f, t: fs.statSync(path.join(dir, f)).mtimeMs }))
+      .sort((a, b) => b.t - a.t);
+    const cutoff = olderThanMs > 0 ? now() - olderThanMs : 0;
+    for (let i = 0; i < files.length; i++) {
+      const item = files[i];
+      const tooOld = cutoff > 0 && item.t < cutoff;
+      const tooMany = i >= keep;
+      if (!tooOld && !tooMany) continue;
+      try { fs.unlinkSync(path.join(dir, item.f)); removed++; } catch (e) {}
+    }
+  } catch (e) {}
+  return removed;
+}
+
+function pruneCache(dir, hours) {
+  let removed = 0;
+  try {
+    const cutoff = now() - hours * 3600e3;
+    for (const name of fs.readdirSync(dir)) {
+      const p = path.join(dir, name);
+      try {
+        const st = fs.statSync(p);
+        if (st.mtimeMs < cutoff) {
+          fs.rmSync(p, { recursive: true, force: true });
+          removed++;
+        }
+      } catch (e) { /* skip */ }
+    }
+  } catch (e) {}
+  return removed;
+}
+
+function cmdClean(ctx) {
+  const f = ctx.args.flags;
+  const auto = !!f.auto;
+  const dryRun = !!f.dryRun;
+  const paused = readPause(ctx.cfg);
+  const before = ctx.bridge.dbBytes();
+  const plan = {
+    sweep: 0,
+    events: 0,
+    runs: 0,
+    snapshots: 0,
+    cache: 0,
+    profiles: 0,
+    chromeKilled: 0,
+    archivedDone: 0,
+    archivedQuarantine: 0,
+    staleLock: false,
+    vacuum: false,
+    vacuumState: 'not_due',
+    checkpoint: false,
+  };
+  if (!dryRun) plan.sweep = ctx.bridge.sweep(true);
+  const lock = readLock(ctx.cfg.lockFile);
+  if (!dryRun && lock && isStale(lock) && ctx.lock && !ctx.lock.held) {
+    try { fs.unlinkSync(ctx.cfg.lockFile); plan.staleLock = true; } catch (e) {}
+  }
+  const eventsDays = f.eventsDays == null ? ctx.cfg.retention.eventsDays : f.eventsDays;
+  const runsDays = f.runsDays == null ? ctx.cfg.retention.runsDays : f.runsDays;
+  const keep = f.keepSnapshots == null ? ctx.cfg.snapshot.keep : f.keepSnapshots;
+  if (dryRun) {
+    // A dry-run is also the supervisor's shutdown flush: checkpoint WAL only.
+    plan.checkpoint = ctx.bridge.checkpoint();
+  }
+  if (!dryRun) {
+    const pruned = ctx.bridge.prune({ eventsDays, runsDays });
+    plan.events = pruned.events;
+    plan.runs = pruned.runs;
+    plan.snapshots = pruneSnapshots(
+      ctx.cfg.snapshot.dir,
+      auto ? Math.min(keep, 20) : keep,
+      auto ? ctx.cfg.retention.snapshotsDays * 86400e3 : 0,
+    );
+    plan.cache = pruneCache(path.join(ctx.cfg.cacheDir, 'farm'), ctx.cfg.retention.chromeCacheHours);
+    if (auto) {
+      // Reap only Chrome processes whose --user-data-dir is ours (agent tmp),
+      // then drop stale profiles. Personal Chrome never matches.
+      const killed = killOrphanChromes({
+        ownRoots: [ctx.cfg.tmpDir],
+        legacyRoots: [],
+        log: ctx.log,
+      });
+      plan.chromeKilled = killed.length;
+      const profiles = pruneProfiles({
+        ownRoot: ctx.cfg.tmpDir,
+        maxAgeHours: ctx.cfg.retention.chromeProfileHours,
+        log: ctx.log,
+      });
+      plan.profiles = profiles.length;
+      const archiveDir = path.join(ctx.cfg.dataDir, 'archive');
+      const month = new Date().toISOString().slice(0, 7);
+      const done = ctx.bridge.archiveItems({
+        state: 'ACTION_DONE',
+        olderThan: now() - ctx.cfg.retention.archiveDoneDays * 86400e3,
+        file: path.join(archiveDir, `items-${month}.csv`),
+      });
+      const quarantined = ctx.bridge.archiveItems({
+        state: 'QUARANTINE',
+        olderThan: now() - ctx.cfg.retention.archiveQuarantineDays * 86400e3,
+        file: path.join(archiveDir, `items-${month}.csv`),
+      });
+      plan.archivedDone = done.archived;
+      plan.archivedQuarantine = quarantined.archived;
+    }
+    plan.checkpoint = ctx.bridge.checkpoint();
+    const lastVacuum = Number(ctx.bridge.kvGet('last_vacuum') || 0);
+    const vacuumDue = now() - lastVacuum > ctx.cfg.retention.vacuumDays * 86400e3;
+    // VACUUM rewrites the whole DB and takes an exclusive lock; never do it
+    // while workers may be active. Periodic clean --auto only checkpoints.
+    if (f.vacuum || (paused.active && vacuumDue)) {
+      plan.vacuum = ctx.bridge.vacuum();
+      plan.vacuumState = plan.vacuum ? 'yes' : 'failed';
+      if (plan.vacuum) ctx.bridge.kvSet('last_vacuum', String(now()));
+    } else {
+      plan.vacuumState = paused.active ? 'not_due' : 'skipped_active';
+    }
+    ctx.bridge.kvSet('last_clean', String(now()));
+  }
+  const after = ctx.bridge.dbBytes();
+  return {
+    ok: true, code: CODES.OK, exit: EXIT.OK,
+    summary: {
+      mode: dryRun ? 'dry-run' : (auto ? 'auto' : 'applied'),
+      sweptLeases: plan.sweep,
+      events: plan.events,
+      runs: plan.runs,
+      snapshots: plan.snapshots,
+      cache: plan.cache,
+      profiles: plan.profiles,
+      chromeKilled: plan.chromeKilled,
+      archived: plan.archivedDone + plan.archivedQuarantine,
+      dbBefore: formatBytes(before),
+      dbAfter: formatBytes(after),
+      vacuum: plan.vacuum ? 'yes' : plan.vacuumState,
+    },
+    data: { ...plan, before, after },
+    next: ['node agent/bin/cli.js status --json'],
+  };
+}
+
+async function cmdProxies(ctx) {
+  const f = ctx.args.flags;
+  const action = f.action || 'status';
+  const key = f.apiKey || readKey(ctx.cfg);
+  const file = f.out ? path.resolve(ctx.root, f.out) : (ctx.cfg.proxiesFile || path.join(ctx.root, 'proxies.txt'));
+
+  if (action === 'status') {
+    const pool = ProxyPool.fromFile(file).summary();
+    let balance = null;
+    let balanceError = null;
+    if (key) {
+      try { balance = await socksAccount({ apiKey: key, baseUrl: ctx.cfg.socksnode.baseUrl }); }
+      catch (e) { balanceError = { code: e.code || CODES.NETWORK_TIMEOUT, message: e.message.slice(0, 200) }; }
+    }
+    return {
+      ok: true, code: CODES.OK, exit: EXIT.OK,
+      summary: {
+        action: 'status',
+        configured: key ? 'yes' : 'no',
+        keyHint: keyHint(key) || 'none',
+        alive: pool.alive,
+        total: pool.total,
+        remainingGb: balance ? balance.remainingGb : 'n/a',
+      },
+      data: { file, proxies: pool, balance, balanceError },
+      next: key
+        ? ['node agent/bin/cli.js proxies --action ensure --json']
+        : ['# set SOCKSNODE_API_KEY or agent/data/socksnode.json, then retry'],
+    };
+  }
+
+  const result = await ensureProxies({
+    cfg: ctx.cfg,
+    apiKey: key,
+    file,
+    min: f.min == null ? 3 : f.min,
+    count: f.count || 3,
+    protocol: f.protocol || 'http',
+    country: f.country || 'us',
+    state: f.state,
+    city: f.city,
+    asn: f.asn,
+    session: f.session || 'rotating',
+    minutes: f.minutes,
+    pool: f.pool,
+    gateway: f.gateway,
+    os: f.os,
+    label: f.label || 'agent-auto',
+    force: action === 'fetch' || !!f.force,
+    dryRun: !!f.dryRun,
+    cooldownSec: ctx.cfg.socksnode.cooldownSec,
+  });
+  const pool = ProxyPool.fromFile(file).summary();
+  return {
+    ok: true, code: CODES.OK, exit: EXIT.OK,
+    summary: {
+      action,
+      mode: f.dryRun ? 'dry-run' : 'applied',
+      added: result.added || 0,
+      skipped: result.skipped ? result.reason : 'no',
+      aliveBefore: result.aliveBefore,
+      aliveAfter: result.aliveAfter == null ? pool.alive : result.aliveAfter,
+      remainingGb: result.balance ? result.balance.remainingGb : 'n/a',
+      keyHint: result.keyHint || keyHint(key) || 'none',
+    },
+    data: { file, ...result },
+    next: result.added > 0
+      ? ['node agent/bin/cli.js doctor --probe --json', 'node agent/bin/cli.js status --json']
+      : ['node agent/bin/cli.js proxies --action status --json'],
+  };
+}
+
+function cmdSweep(ctx) {
+  const reclaimed = ctx.bridge.sweep();
+  const st = statusData(ctx);
+  return {
+    ok: true, code: CODES.OK, exit: EXIT.OK,
+    summary: { reclaimed, leased: st.leased, expired: st.expiredLeases },
+    data: { reclaimed },
+    next: suggestNext({ status: st }),
+  };
+}
+
+async function cmdDoctor(ctx) {
+  const checks = [];
+  const add = (name, ok, value, hint = '', fatal = false) => checks.push({ name, ok: !!ok, value: String(value), hint, fatal });
+  const major = Number(process.versions.node.split('.')[0]);
+  const minor = Number((process.versions.node.split('.')[1] || '0'));
+  add('node', major > 22 || (major === 22 && minor >= 5), process.version, 'Install Node 22.5+ (24 LTS recommended)', true);
+  let sqlite = false;
+  try { sqlite = !!require('node:sqlite').DatabaseSync; } catch (e) {}
+  add('sqlite', sqlite, sqlite ? 'node:sqlite ready' : 'missing', 'Upgrade Node', true);
+  add('config', ctx.cfg.errors.length === 0, ctx.cfg.errors.join('; ') || 'OK', 'Fix agent/config.json', true);
+  try {
+    const probeFile = path.join(ctx.cfg.dataDir, `.write-${process.pid}`);
+    fs.writeFileSync(probeFile, '1');
+    fs.unlinkSync(probeFile);
+    add('data_dir', true, ctx.cfg.dataDir, '', true);
+  } catch (e) {
+    add('data_dir', false, `${ctx.cfg.dataDir} (${e.message})`, 'Choose a writable --data directory', true);
+  }
+  try {
+    const st = fs.statfsSync(ctx.cfg.dataDir);
+    const gb = (st.bavail * st.bsize) / 1e9;
+    add('disk', gb > 1, `${gb.toFixed(2)} GB free`, 'Free at least 1 GB', false);
+  } catch (e) { /* statfs unsupported */ }
+  const integrity = ctx.bridge.integrity();
+  add('bridge', integrity.ok, integrity.ok ? 'quick_check ok' : JSON.stringify(integrity.result || integrity.error), 'Restore bridge.db from backup', true);
+  const px = ctx.proxies.summary();
+  add('proxies', px.total > 0, `${px.alive}/${px.total} alive`, 'Add proxies to proxies.txt', false);
+  const acc = ctx.bridge.accountCounts();
+  add('accounts', acc.total > 0, `${acc.total} total / ${acc.valid} usable / ${acc.withSession} with session`, 'Run: seed --accounts inbox.txt', false);
+  add('targets', ctx.bridge.targetCount() > 0, `${ctx.bridge.targetCount()} targets`, 'Run: seed --targets maps.txt', false);
+  const legacy = readLegacy(ctx.cfg.legacy.dir);
+  add('legacy', legacy.accounts.length > 0 || legacy.queue.length > 0, `${legacy.source}: ${legacy.accounts.length} accounts / ${legacy.queue.length} targets`, 'Optional: pass --accounts/--targets', false);
+  let probeResults = null;
+  if (ctx.args.flags.probe) {
+    if (ctx.cfg.offline) {
+      probeResults = [{ proxy: 'offline', ok: true, status: 200 }];
+    } else {
+      const adapter = createYelpAdapter({ cfg: ctx.cfg, log: ctx.log });
+      try {
+        probeResults = [];
+        for (const p of ctx.proxies.all().slice(0, 3)) {
+          const url = require('../state/session').proxyToUrl(p);
+          const r = await adapter.probe(url);
+          probeResults.push({ proxy: `${p.host}:${p.port}`, ...r });
+          ctx.proxies.report(p, r.ok, r.status ? String(r.status) : (r.code || ''));
+        }
+      } finally {
+        adapter.close();
+      }
+      const anyOk = probeResults.some(r => r.ok);
+      add('probe', anyOk, probeResults.map(r => `${r.proxy}:${r.status}`).join(' '), 'Replace failing proxies', false);
+    }
+  }
+  const fatalOk = checks.filter(c => c.fatal).every(c => c.ok);
+  return {
+    ok: fatalOk,
+    code: fatalOk ? CODES.OK : CODES.CONFIG_ERROR,
+    exit: fatalOk ? EXIT.OK : EXIT.CONFIG,
+    summary: {
+      ok: checks.filter(c => c.ok).length,
+      fail: checks.filter(c => !c.ok).length,
+      fatal: checks.filter(c => c.fatal && !c.ok).length,
+      proxies: `${px.alive}/${px.total}`,
+      accounts: acc.valid,
+      offline: ctx.cfg.offline ? 'yes' : 'no',
+    },
+    data: { checks, probes: probeResults },
+    next: fatalOk
+      ? ['node agent/bin/cli.js status --json']
+      : ['# fix the failed fatal checks above', 'node agent/bin/cli.js doctor --json'],
+  };
+}
+
+function cmdSnapshot(ctx) {
+  const meta = ctx.forensics.latest();
+  if (!meta) {
+    return {
+      ok: true, code: CODES.OK, exit: EXIT.OK,
+      summary: { snapshot: 'none' },
+      data: { present: false },
+      next: ['node agent/bin/cli.js status --json'],
+    };
+  }
+  const head = ctx.forensics.head(ctx.args.flags.lines || 40, 8000);
+  return {
+    ok: true, code: CODES.OK, exit: EXIT.OK,
+    summary: { present: 1, stage: meta.stage || '?', missing: (meta.missing || []).length, bytes: meta.bytes },
+    data: { meta, text: head ? head.text : null },
+    next: ['# patch agent/src/adapters/yelp.js', 'node --test agent/test/agent.test.js'],
+  };
+}
+
+function cmdPause(ctx) {
+  const reason = String(ctx.args.flags.reason || 'operator pause').slice(0, 200);
+  atomicWrite(ctx.cfg.pauseFile, JSON.stringify({ at: new Date().toISOString(), reason, by: `pid:${process.pid}` }) + '\n');
+  return {
+    ok: true, code: CODES.OK, exit: EXIT.OK,
+    summary: { paused: 'yes', reason },
+    data: { file: ctx.cfg.pauseFile, reason },
+    next: ['node agent/bin/cli.js status --json', 'node agent/bin/cli.js resume --json'],
+  };
+}
+
+function cmdResume(ctx) {
+  let cleared = 0;
+  const files = [
+    ctx.cfg.pauseFile,
+    ctx.cfg.pausedHumanFile,
+    ctx.cfg.agentLoopFile,
+    path.join(ctx.cfg.dataDir, 'hook-state.json'),
+  ];
+  for (const file of files) {
+    try { fs.unlinkSync(file); cleared++; } catch (e) { /* not present */ }
+  }
+  return {
+    ok: true, code: CODES.OK, exit: EXIT.OK,
+    summary: { paused: 'no', cleared },
+    data: { cleared },
+    next: ['node agent/bin/cli.js status --json'],
+  };
+}
+
+function cmdHelp() {
+  return {
+    ok: true, code: CODES.OK, exit: EXIT.OK,
+    summary: { help: 1 },
+    data: { usage: usageText() },
+    next: ['node agent/bin/cli.js status --json'],
+  };
+}
+
+function cmdVersion(ctx) {
+  let version = '0.0.0';
+  try { version = require(path.join(ctx.root, 'package.json')).version || version; } catch (e) {}
+  return {
+    ok: true, code: CODES.OK, exit: EXIT.OK,
+    summary: { version, node: process.version },
+    data: { version, node: process.version, pid: process.pid },
+    next: ['node agent/bin/cli.js status --json'],
+  };
+}
+
+// Registry consumed by the command context.
+const REGISTRY = {
+  status: { run: cmdStatus, lock: false },
+  inspect: { run: cmdInspect, lock: false },
+  seed: { run: cmdSeed, lock: true, lockUnlessDryRun: true },
+  'import-done': { run: cmdImportDone, lock: true, lockUnlessDryRun: true },
+  proxies: {
+    run: cmdProxies,
+    lock: true,
+    lockWhen: p => (p.flags.action || 'status') !== 'status' && !p.flags.dryRun,
+  },
+  recon: { run: ctx => cmdRun(ctx, 'recon'), lock: true },
+  act: { run: ctx => cmdRun(ctx, 'action'), lock: true },
+  run: { run: ctx => cmdRun(ctx, 'both'), lock: true },
+  'retry-dead': { run: cmdRetryDead, lock: true, lockUnlessDryRun: true },
+  clean: { run: cmdClean, lock: true, lockUnlessDryRun: true },
+  sweep: { run: cmdSweep, lock: true },
+  pause: { run: cmdPause, lock: false },
+  resume: { run: cmdResume, lock: false },
+  doctor: { run: cmdDoctor, lock: false },
+  snapshot: { run: cmdSnapshot, lock: false },
+  help: { run: cmdHelp, lock: false },
+  version: { run: cmdVersion, lock: false },
+};
+
+function needsLock(parsed) {
+  const entry = REGISTRY[parsed.cmd];
+  if (!entry || !entry.lock) return false;
+  if (entry.lockWhen) return !!entry.lockWhen(parsed);
+  if (entry.lockUnlessDryRun && parsed.flags.dryRun) return false;
+  return true;
+}
+
+module.exports = {
+  REGISTRY, needsLock, statusData, flatStatus,
+  cmdStatus, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdRetryDead, cmdClean, cmdSweep, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion,
+};

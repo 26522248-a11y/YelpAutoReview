@@ -1,0 +1,155 @@
+'use strict';
+// Failure taxonomy + semantic exit codes.
+// Every failure must land on exactly one code; "unknown" is never silent.
+
+const EXIT = Object.freeze({
+  OK: 0,        // normal completion
+  CONFIG: 1,    // config / syntax / usage error
+  TRANSIENT: 2, // rate limit, circuit breaker, timeout -> rest or rotate
+  DRIFT: 3,     // schema/DOM drift -> read snapshot, patch parser
+  RESOURCE: 4,  // proxies dead or sessions expired in bulk -> refill / re-auth
+});
+
+const CODES = Object.freeze({
+  OK: 'OK',
+  CONFIG_ERROR: 'CONFIG_ERROR',
+  USAGE_ERROR: 'USAGE_ERROR',
+  LOCKED: 'LOCKED',
+  PROXY_DEAD: 'PROXY_DEAD',
+  PROXY_EXHAUSTED: 'PROXY_EXHAUSTED',
+  NETWORK_TIMEOUT: 'NETWORK_TIMEOUT',
+  TIMEOUT: 'TIMEOUT',
+  RATE_LIMITED: 'RATE_LIMITED',
+  CIRCUIT_OPEN: 'CIRCUIT_OPEN',
+  AUTH_INVALID: 'AUTH_INVALID',
+  SESSION_EXPIRED: 'SESSION_EXPIRED',
+  NEEDS_EMAIL: 'NEEDS_EMAIL',
+  ACCOUNT_BANNED: 'ACCOUNT_BANNED',
+  TARGET_CONDITION_NOT_MET: 'TARGET_CONDITION_NOT_MET',
+  TARGET_COOLDOWN: 'TARGET_COOLDOWN',
+  SCHEMA_DRIFT: 'SCHEMA_DRIFT',
+  RESPONSE_TOO_LARGE: 'RESPONSE_TOO_LARGE',
+  VALIDATION_FAILED: 'VALIDATION_FAILED',
+  LEASE_EXPIRED: 'LEASE_EXPIRED',
+  NO_ACCOUNT: 'NO_ACCOUNT',
+  NO_TEXT: 'NO_TEXT',
+  UNKNOWN_ERROR: 'UNKNOWN_ERROR',
+});
+
+const RETRYABLE = new Set([
+  CODES.NETWORK_TIMEOUT, CODES.TIMEOUT, CODES.RATE_LIMITED, CODES.CIRCUIT_OPEN,
+  CODES.LEASE_EXPIRED, CODES.PROXY_DEAD, CODES.SESSION_EXPIRED, CODES.UNKNOWN_ERROR,
+  CODES.TARGET_COOLDOWN,
+]);
+
+const PERMANENT = new Set([
+  CODES.SCHEMA_DRIFT, CODES.RESPONSE_TOO_LARGE, CODES.ACCOUNT_BANNED, CODES.AUTH_INVALID,
+  CODES.VALIDATION_FAILED, CODES.CONFIG_ERROR, CODES.USAGE_ERROR, CODES.TARGET_CONDITION_NOT_MET,
+]);
+
+class AppError extends Error {
+  constructor(code, message, meta = {}) {
+    super(message || code);
+    this.name = 'AppError';
+    this.code = CODES[code] ? code : CODES.UNKNOWN_ERROR;
+    this.meta = meta || {};
+    this.retryable = RETRYABLE.has(this.code);
+    this.permanent = PERMANENT.has(this.code);
+  }
+}
+
+class DriftError extends AppError {
+  constructor(message, meta = {}) {
+    super(CODES.SCHEMA_DRIFT, message, meta);
+    this.name = 'DriftError';
+    this.missing = Array.isArray(meta.missing) ? meta.missing : [];
+    this.status = meta.status || null;
+    this.body = meta.body;
+    this.url = meta.url || '';
+    this.stage = meta.stage || '';
+  }
+}
+
+function codeOf(e) {
+  if (!e) return CODES.UNKNOWN_ERROR;
+  if (e.code && CODES[e.code]) return e.code;
+  const msg = String(e.message || e).toLowerCase();
+  const status = Number(e.status || (e.meta && e.meta.status) || 0);
+  if (/locked|another (run|command)/.test(msg)) return CODES.LOCKED;
+  if (/proxy exhausted|no .*proxies|proxy pool (is )?empty/.test(msg)) return CODES.PROXY_EXHAUSTED;
+  if (/407|proxy auth|proxy 40\d|dead proxy/.test(msg)) return CODES.PROXY_DEAD;
+  if (status === 407 || status === 403) return CODES.PROXY_DEAD;
+  if (/429|rate.?limit|too many requests/.test(msg)) return CODES.RATE_LIMITED;
+  if (/timeout|etimedout|econnreset|eai_again|enotfound|socket hang|network|aborted/.test(msg)) return CODES.NETWORK_TIMEOUT;
+  if (status === 401 || /unauthor|logged out|log ?in required|no zss|session expired/.test(msg)) return CODES.SESSION_EXPIRED;
+  if (/email|confirm it's really you|require_link|two.factor/.test(msg)) return CODES.NEEDS_EMAIL;
+  if (/incorrect|bad password|closed account|sai pass|banned/.test(msg)) return CODES.ACCOUNT_BANNED;
+  if (/schema|unexpected shape|missing field|missing path|drift|parse/.test(msg)) return CODES.SCHEMA_DRIFT;
+  if (/too large|body limit/.test(msg)) return CODES.RESPONSE_TOO_LARGE;
+  if (/cannot create|not eligible|condition|business closed/.test(msg)) return CODES.TARGET_CONDITION_NOT_MET;
+  if (/config|invalid arg|unknown flag|missing --|requires --/.test(msg)) return CODES.CONFIG_ERROR;
+  return CODES.UNKNOWN_ERROR;
+}
+
+function classifyError(e) {
+  const code = codeOf(e);
+  return {
+    code,
+    message: String((e && e.message) || e || '').slice(0, 400),
+    retryable: RETRYABLE.has(code) || (!PERMANENT.has(code) && code === CODES.UNKNOWN_ERROR),
+    permanent: PERMANENT.has(code),
+    status: (e && (e.status || (e.meta && e.meta.status))) || null,
+    missing: e && Array.isArray(e.missing) ? e.missing : [],
+  };
+}
+
+// Outcome -> exit code. Precedence is intentional and documented in AGENTS.md:
+// config > drift > resource > transient > ok. The agent must fix code before
+// retrying a drifted parser; refilling proxies cannot fix drift.
+function decideExit(outcome) {
+  if (!outcome) return EXIT.OK;
+  const errors = outcome.errors || {};
+  if (errors.CONFIG_ERROR || errors.USAGE_ERROR || errors.LOCKED) return EXIT.CONFIG;
+  if (outcome.timedOut) return errors.CONFIG_ERROR ? EXIT.CONFIG : EXIT.TRANSIENT;
+  if ((outcome.drift && outcome.drift.length) || errors.SCHEMA_DRIFT) return EXIT.DRIFT;
+  if (errors.PROXY_EXHAUSTED || errors.PROXY_DEAD || outcome.resourceExhausted) return EXIT.RESOURCE;
+  const a = outcome.action || {};
+  if (a.sessionExpired >= 2 && a.mutated > 0 && a.sessionExpired >= Math.ceil(a.mutated / 2)) return EXIT.RESOURCE;
+  if ((outcome.proxyDead || 0) >= 3) return EXIT.RESOURCE;
+  if (errors.RATE_LIMITED || (outcome.rateLimited || 0) > 0) return EXIT.TRANSIENT;
+  if (errors.CIRCUIT_OPEN || (outcome.breakers || []).some(b => b.state === 'OPEN')) return EXIT.TRANSIENT;
+  if (errors.UNKNOWN_ERROR) return EXIT.TRANSIENT;
+  return EXIT.OK;
+}
+
+function hintFor(code, outcome) {
+  switch (code) {
+    case CODES.CONFIG_ERROR:
+    case CODES.USAGE_ERROR:
+      return 'Fix config/flags, then run: node agent/bin/cli.js doctor --json';
+    case CODES.LOCKED:
+      return 'Another agent command is running. Run status --json, wait for the lease to expire, or pass --force-lock.';
+    case CODES.SCHEMA_DRIFT:
+      return 'Platform shape changed. Run: node agent/bin/cli.js inspect --snapshot --json, patch agent/src/adapters/yelp.js, then node --test agent/test/agent.test.js';
+    case CODES.PROXY_DEAD:
+    case CODES.PROXY_EXHAUSTED:
+      return 'Add/replace proxies in proxies.txt, then: node agent/bin/cli.js doctor --probe --json';
+    case CODES.SESSION_EXPIRED:
+    case CODES.AUTH_INVALID:
+    case CODES.NEEDS_EMAIL:
+      return 'Sessions expired. Re-auth accounts (login farm) or mark them, then: node agent/bin/cli.js retry-dead --state QUARANTINE --json';
+    case CODES.RATE_LIMITED:
+      return 'Back off and rotate IP: wait, then run with --rate 0.3 --limit 3 --json';
+    case CODES.TIMEOUT:
+      return 'Command hit its hard timeout. Progress is persisted; run status --json, then rerun with a smaller --limit.';
+    default:
+      return outcome && outcome.stopped === 'no_work'
+        ? 'No work is ready. Seed items or inspect status.'
+        : 'Run: node agent/bin/cli.js status --json';
+  }
+}
+
+module.exports = {
+  EXIT, CODES, RETRYABLE, PERMANENT, AppError, DriftError,
+  codeOf, classifyError, decideExit, hintFor,
+};

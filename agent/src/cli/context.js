@@ -1,0 +1,270 @@
+'use strict';
+// Command context: parse -> config -> logger -> bridge -> lock -> command.
+// Owns the hard timeout and guarantees the process exits with a semantic code.
+
+const { parse: parseArgs, usageText } = require('./args');
+const { load: loadConfig, ensureDirs, ROOT } = require('../core/config');
+const { createLogger } = require('../core/log');
+const { Bridge } = require('../state/bridge');
+const { Forensics } = require('../core/forensics');
+const { ProxyPool } = require('../state/proxies');
+const { RunLock, readLock } = require('../core/lock');
+const { Cleanup } = require('../core/cleanup');
+const { AppError, CODES, EXIT, classifyError, hintFor } = require('../core/errors');
+const { now } = require('../core/util');
+const { buildEnvelope, emit } = require('./output');
+const { REGISTRY, needsLock } = require('./commands');
+
+function exitForError(e) {
+  const code = e && e.code ? e.code : classifyError(e).code;
+  if ([CODES.CONFIG_ERROR, CODES.USAGE_ERROR, CODES.LOCKED].includes(code)) return EXIT.CONFIG;
+  if (code === CODES.SCHEMA_DRIFT) return EXIT.DRIFT;
+  if ([CODES.PROXY_EXHAUSTED, CODES.PROXY_DEAD, CODES.SESSION_EXPIRED, CODES.AUTH_INVALID, CODES.NEEDS_EMAIL].includes(code)) return EXIT.RESOURCE;
+  if ([CODES.RATE_LIMITED, CODES.TIMEOUT, CODES.NETWORK_TIMEOUT, CODES.CIRCUIT_OPEN].includes(code)) return EXIT.TRANSIENT;
+  return EXIT.CONFIG;
+}
+
+function errorEnvelope(cmd, e, startedAt) {
+  const info = classifyError(e);
+  const exit = exitForError(e);
+  return buildEnvelope({
+    ok: false,
+    cmd,
+    code: info.code,
+    exit,
+    ms: now() - startedAt,
+    summary: { error: info.code },
+    error: {
+      code: info.code,
+      message: info.message,
+      hint: (e && e.meta && e.meta.hint) || hintFor(info.code),
+      status: info.status || undefined,
+    },
+    next: [
+      (e && e.meta && e.meta.hint) || hintFor(info.code),
+      'node agent/bin/cli.js status --json',
+    ],
+  });
+}
+
+function jsonHintOf(argv) {
+  return argv.includes('--json') || process.env.AGENT_JSON === '1' || !process.stdout.isTTY;
+}
+
+async function runCli(argv) {
+  const startedAt = now();
+  const cleanup = new Cleanup();
+  let parsed = null;
+  let cfg = null;
+  let log = null;
+  let bridge = null;
+  let forensics = null;
+  let lock = null;
+  let jsonMode = jsonHintOf(argv);
+  let finished = false;
+  let hardTimer = null;
+  let sigTimer = null;
+  const controller = new AbortController();
+
+  const finalize = () => {
+    finished = true;
+    if (hardTimer) clearTimeout(hardTimer);
+    if (sigTimer) clearTimeout(sigTimer);
+    process.removeListener('uncaughtException', onFatal);
+    process.removeListener('unhandledRejection', onFatal);
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+  };
+
+  const onFatal = (e) => {
+    if (finished) return;
+    finalize();
+    try { if (lock) lock.release(); } catch (x) {}
+    try { if (bridge) bridge.close(); } catch (x) {}
+    const env = errorEnvelope(parsed ? parsed.cmd : 'unknown', e, startedAt);
+    emit(env, jsonMode);
+    cleanup.forceExit(env.exit || EXIT.CONFIG);
+  };
+
+  const onSignal = () => {
+    if (finished) return;
+    controller.abort();
+    if (log) log.warn('signal', { cmd: parsed && parsed.cmd });
+    if (sigTimer) return;
+    sigTimer = setTimeout(() => {
+      if (finished) return;
+      finalize();
+      try { if (lock) lock.release(); } catch (x) {}
+      try { if (bridge) bridge.close(); } catch (x) {}
+      const env = buildEnvelope({
+        ok: false, cmd: parsed ? parsed.cmd : 'unknown', code: CODES.TIMEOUT, exit: EXIT.TRANSIENT,
+        ms: now() - startedAt, summary: { stopped: 'signal' },
+        error: { code: CODES.TIMEOUT, message: 'interrupted by signal', hint: 'Progress is persisted; run status --json.' },
+        next: ['node agent/bin/cli.js status --json'],
+      });
+      emit(env, jsonMode);
+      cleanup.forceExit(EXIT.TRANSIENT);
+    }, 4000);
+    if (sigTimer.unref) sigTimer.unref();
+  };
+
+  process.once('uncaughtException', onFatal);
+  process.once('unhandledRejection', onFatal);
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+
+  try {
+    try {
+      parsed = parseArgs(argv);
+      jsonMode = parsed.jsonHint || !!parsed.flags.json;
+    } catch (e) {
+      const env = errorEnvelope('unknown', e, startedAt);
+      emit(env, jsonMode);
+      finalize();
+      return { env, exit: env.exit };
+    }
+
+    if (parsed.cmd === 'help' && !jsonMode) {
+      process.stdout.write(usageText() + '\n');
+      finalize();
+      return { env: null, exit: EXIT.OK };
+    }
+
+    try {
+      cfg = loadConfig({
+        configPath: parsed.flags.config,
+        dataDir: parsed.flags.data,
+        proxiesFile: parsed.flags.proxies,
+        offline: !!parsed.flags.offline,
+      });
+      if (parsed.flags.logLevel) cfg.log.level = parsed.flags.logLevel;
+      ensureDirs(cfg);
+      // Force every child (Chrome profile, temp files) under agent/data/tmp so
+      // orphan reaping can target our own processes precisely.
+      process.env.TMP = cfg.tmpDir;
+      process.env.TEMP = cfg.tmpDir;
+      process.env.TMPDIR = cfg.tmpDir;
+      log = createLogger(cfg, { cmd: parsed.cmd, level: cfg.log.level, verbose: !!parsed.flags.verbose });
+    } catch (e) {
+      const env = errorEnvelope(parsed.cmd, e, startedAt);
+      emit(env, jsonMode);
+      finalize();
+      return { env, exit: env.exit };
+    }
+
+    if (cfg.errors.length && parsed.cmd !== 'doctor') {
+      throw new AppError(CODES.CONFIG_ERROR, `config validation failed: ${cfg.errors.join('; ')}`, {
+        hint: 'Fix agent/config.json or the flags you passed.',
+      });
+    }
+
+    const hardMs = Math.max(1000, Number(parsed.flags.timeoutMs || cfg.timeouts.commandMs));
+    bridge = new Bridge(cfg.bridge.file, {
+      leaseReconMs: cfg.bridge.leaseReconMs,
+      leaseActionMs: cfg.bridge.leaseActionMs,
+      busyTimeoutMs: cfg.timeouts.dbBusyMs,
+    });
+    forensics = new Forensics({
+      dir: cfg.snapshot.dir,
+      maxBytes: cfg.snapshot.maxBytes,
+      maxNodes: cfg.snapshot.maxNodes,
+      keep: cfg.snapshot.keep,
+      log,
+    });
+    const proxies = ProxyPool.fromFile(cfg.proxiesFile);
+
+    if (needsLock(parsed)) {
+      lock = new RunLock(cfg.lockFile, {
+        cmd: parsed.cmd,
+        owner: `pid:${process.pid}`,
+        ttlMs: hardMs + 120000,
+        force: !!parsed.flags.forceLock,
+        allowConcurrent: !!parsed.flags.allowConcurrent,
+      }).acquire();
+    }
+
+    const entry = REGISTRY[parsed.cmd];
+    if (!entry) throw new AppError(CODES.USAGE_ERROR, `unknown command "${parsed.cmd}"`);
+
+    const ctx = {
+      root: ROOT,
+      cfg,
+      log,
+      bridge,
+      forensics,
+      proxies,
+      lock,
+      cleanup,
+      args: parsed,
+      jsonMode,
+      startedAt,
+      hardTimeoutMs: hardMs,
+      signal: controller.signal,
+    };
+
+    const hardPromise = new Promise(resolve => {
+      hardTimer = setTimeout(() => {
+        if (finished) return resolve(null);
+        finished = true;
+        controller.abort();
+        if (log) log.error('hard_timeout', { cmd: parsed.cmd, hardMs });
+        const st = (() => {
+          try { return bridge ? bridge.stats() : null; } catch (e) { return null; }
+        })();
+        try { if (lock) lock.release(); } catch (e) {}
+        try { if (bridge) bridge.close(); } catch (e) {}
+        const env = buildEnvelope({
+          ok: false,
+          cmd: parsed.cmd,
+          code: CODES.TIMEOUT,
+          exit: EXIT.TRANSIENT,
+          ms: now() - startedAt,
+          summary: { stopped: 'timeout', state: st ? st.byState : 'unknown' },
+          error: {
+            code: CODES.TIMEOUT,
+            message: `command exceeded hard timeout of ${hardMs}ms`,
+            hint: 'Progress is persisted in SQLite. Rerun with a smaller --limit or a larger --timeout-ms.',
+          },
+          timedOut: true,
+          next: ['node agent/bin/cli.js status --json', `node agent/bin/cli.js ${parsed.cmd} --limit 3 --json`],
+        });
+        emit(env, jsonMode);
+        cleanup.forceExit(EXIT.TRANSIENT);
+        resolve(null);
+      }, hardMs);
+    });
+
+    const result = await Promise.race([entry.run(ctx), hardPromise]);
+    if (result === null || finished) return { env: null, exit: EXIT.TRANSIENT };
+
+    const env = buildEnvelope({
+      ok: result.ok,
+      cmd: parsed.cmd,
+      code: result.code,
+      exit: result.exit,
+      ms: now() - startedAt,
+      summary: result.summary,
+      data: result.data,
+      next: result.next,
+      log: log && log.file ? log.file : undefined,
+    });
+    emit(env, jsonMode);
+    if (log) {
+      log.info('command_finished', { cmd: parsed.cmd, code: env.code, exit: env.exit, ms: env.ms, summary: result.summary });
+    }
+    finalize();
+    return { env, exit: env.exit };
+  } catch (e) {
+    const env = errorEnvelope(parsed ? parsed.cmd : 'unknown', e, startedAt);
+    emit(env, jsonMode);
+    finalize();
+    return { env, exit: env.exit };
+  } finally {
+    try { if (lock) lock.release(); } catch (e) {}
+    try { if (forensics) forensics.close(); } catch (e) {}
+    try { if (bridge) bridge.close(); } catch (e) {}
+    cleanup.dispose();
+  }
+}
+
+module.exports = { runCli, exitForError, errorEnvelope, jsonHintOf, readLock };

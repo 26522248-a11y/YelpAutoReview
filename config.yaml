@@ -1,0 +1,135 @@
+# Single configuration file for the agent pipeline, supervisor and watchdog.
+# Secrets never live here: accounts/proxies are separate files (gitignored).
+# The CLI reads the `agent:` block; runner/watchdog read the `runner:`,
+# `telemetry:` and `watchdog:` blocks. Env overrides: AGENT_DATA, AGENT_PROXIES,
+# AGENT_CONFIG, AGENT_HOOK_COMMAND.
+
+agent:
+  dataDir: agent/data
+  proxiesFile: null                 # null -> root/proxies.txt or autoreview/proxies.txt
+  offline: false
+  limits:
+    default: 10                     # guardrail: agent without --limit cannot blast
+    reconMax: 500
+    actionMax: 500
+  timeouts:
+    commandMs: 120000               # hard ceiling per CLI invocation
+    dbBusyMs: 5000
+    connectMs: 10000
+    resolveMs: 10000
+    profileMs: 10000
+    loginMs: 180000
+    precheckMs: 10000
+    createMs: 20000
+    browserCreateMs: 90000
+    probeMs: 8000
+    idlePollMs: 250
+    idleExitMs: 30000
+  bridge:
+    leaseReconMs: 120000
+    leaseActionMs: 180000
+    sweepMs: 5000
+  recon:
+    concurrency: 6
+    maxAttempts: 3
+    loginConcurrency: 1
+    sessionTtlMs: 1800000           # RECON_PASSED expires after 30 min
+    proxyTtlSec: 1800
+    tz: America/Chicago
+  action:
+    concurrency: 2
+    ratePerSec: 0.8
+    maxAttempts: 4
+    retryBaseMs: 1500
+    retryMaxMs: 120000
+    browserConcurrency: 1
+    targetCooldownMs: 300000      # 5 min / business
+    proxyCooldownMs: 750          # spacing on same proxy
+    proxyJitterMs: 750
+    proxyMaxWaitMs: 5000
+  chrome:
+    launchMinMs: 2000             # stagger when Chrome launches overlap
+    launchMaxMs: 5000
+    launchWindowMs: 15000
+    launchLockTtlMs: 60000
+    cdpConnectMs: 25000
+    cdpNavMs: 20000
+    cdpCreateMs: 30000
+    profileDeleteRetries: 3
+    profileDeleteDelayMs: 250
+  breaker:
+    window: 20
+    minSamples: 8
+    errorRate: 0.25
+    baseMs: 2000
+    maxMs: 120000
+    halfOpenProbes: 1
+  worker:
+    recycleAfter: 40
+  log:
+    level: info
+    maxBytes: 5242880
+    keepFiles: 4
+  snapshot:
+    maxBytes: 200000
+    maxNodes: 600
+    keep: 40
+  retention:
+    eventsDays: 30
+    runsDays: 90
+    vacuumDays: 7
+    chromeCacheHours: 24
+    chromeProfileHours: 6
+    snapshotsDays: 7
+    archiveDoneDays: 30
+    archiveQuarantineDays: 60
+  legacy:
+    dir: null                        # null -> YAR_DATA > autoreview/data > ../YelpAutoReview/data
+    syncReview: false
+  adapters:
+    yelpHost: www.yelp.com
+    protocol: auto                  # auto | h1 | h2
+    fingerprint: chrome             # chrome | node
+    actionTransport: http           # http (Chrome-like TLS/H2) | browser (exact Chrome, slower)
+    maxBodyBytes: 4194304
+
+  socksnode:
+    baseUrl: https://socksnode.com/api/v1
+    cooldownSec: 600
+
+runner:
+  intervalSec: 60                   # idle poll / loop cadence
+  runLimit: 10                      # items per batch (hard guardrail)
+  rate: 0.8                         # action requests per second
+  idleMs: 30000                     # exit a batch when nothing is ready
+  runTimeoutSec: 900                # kill a hung child batch
+  maxConsecutiveFailures: 3
+  backoffMaxSec: 1800
+  majorMilestone: 25                # notify hook every N completed actions
+  maintenanceHour: 3                # daily clean --auto at 03:00 local
+  inboxDir: inbox
+  processedDir: inbox/processed
+  preflightOffline: false
+  # SocksNode API: generate fresh proxies only when the pool is low.
+  autoProxy: true
+  proxyMin: 3
+  proxyCount: 3
+  proxyProtocol: http
+  proxyCountry: us
+  # Local alert hook only (no remote alerting). Exit 2/3/4 and PAUSED_NEEDS_HUMAN
+  # write agent/data/ALERT.json + beep on Windows.
+  hookCommand: "node agent/bin/alert.js"
+  hookTimeoutSec: 30
+  # First real run MUST keep this false: no automatic parser patching.
+  autoFix: false
+
+telemetry:
+  enabled: true
+  intervalSec: 60
+
+watchdog:
+  checkIntervalSec: 30
+  staleAfterSec: 180                # heartbeat older than this = hung
+  killGraceSec: 10
+  restartDelaySec: 5
+  maxRestartsPerHour: 5
