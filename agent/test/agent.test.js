@@ -24,6 +24,8 @@ const { DaemonEngine } = require('../src/engines/daemonEngine');
 const { OutboxWorker } = require('../src/ops/outbox');
 const { BoundedBuffer } = require('../src/core/buffer');
 const { AgentDaemon } = require('../src/ops/daemon');
+const { RunLock } = require('../src/core/lock');
+const { syncReview } = require('../src/state/legacySync');
 const { isAgentChrome, pruneProfiles, launchStagger, removeProfileDir, isCdpDisconnectError } = require('../src/ops/chrome');
 const { tlsOptions, orderHeaders } = require('../src/net/fingerprint');
 const { YelpAdapter } = require('../src/adapters/yelp');
@@ -697,6 +699,54 @@ test('outbox failure never rolls back an ACTION_DONE and retries later', async (
   } finally {
     bridge.close();
   }
+});
+
+test('daemon lock guard reacquires a deleted single-writer lock', () => {
+  const dir = tmpDir('lockguard');
+  const cfg = loadConfig({ dataDir: dir });
+  const d = new AgentDaemon({ cfg, ops: { runner: {}, telemetry: {}, watchdog: {} } });
+  d.log = { info() {}, warn() {}, error() {} };
+  d.engine = { paused: false, pause() { this.paused = true; } };
+  d.lock = new RunLock(cfg.lockFile, { cmd: 'daemon', owner: 'pid:guard', ttlMs: 60000 }).acquire();
+  try {
+    fs.unlinkSync(cfg.lockFile);
+    assert.equal(d._lockGuardOnce(), true);
+    assert.ok(fs.existsSync(cfg.lockFile));
+  } finally {
+    d.lock.release();
+  }
+});
+
+test('legacy outbox sync is idempotent and updates queue/account once', () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const dir = tmpDir('legacy-sync');
+  const legacyDir = path.join(dir, 'legacy');
+  fs.mkdirSync(legacyDir, { recursive: true });
+  const db = new DatabaseSync(path.join(legacyDir, 'state.db'));
+  try {
+    db.exec('CREATE TABLE records (id INTEGER PRIMARY KEY AUTOINCREMENT, store TEXT NOT NULL, key TEXT, json TEXT NOT NULL)');
+    const put = (store, key, obj) => db.prepare('INSERT INTO records(store,key,json) VALUES(?,?,?)').run(store, key, JSON.stringify(obj));
+    put('queue', 'q_biz', { id: 'q_biz', alias: 'biz', done: 1 });
+    put('accounts', 'a@example.com', { email: 'a@example.com', reviewCount: 2 });
+  } finally { db.close(); }
+  const cfg = loadConfig({ dataDir: dir, legacy: { dir: legacyDir, syncReview: true } });
+  cfg.legacy.dir = legacyDir;
+  const entry = {
+    account: 'a@example.com', target: 'biz', rating: 5, text: 'hello',
+    result: { verdict: 'created', encid: 'REV-1' },
+  };
+  syncReview(cfg, entry, { info() {} });
+  syncReview(cfg, entry, { info() {} });
+  const check = new DatabaseSync(path.join(legacyDir, 'state.db'));
+  try {
+    const reviews = check.prepare("SELECT json FROM records WHERE store='reviews'").all().map(r => JSON.parse(r.json));
+    const queue = JSON.parse(check.prepare("SELECT json FROM records WHERE store='queue' AND key='q_biz'").get().json);
+    const acc = JSON.parse(check.prepare("SELECT json FROM records WHERE store='accounts' AND key='a@example.com'").get().json);
+    assert.equal(reviews.length, 1);
+    assert.equal(reviews[0].encid, 'REV-1');
+    assert.equal(queue.done, 2);
+    assert.equal(acc.reviewCount, 3);
+  } finally { check.close(); }
 });
 
 test('bounded buffer caps memory and keeps newest data', () => {

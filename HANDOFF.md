@@ -11,12 +11,15 @@
 - Daemon: `agent/bin/daemon.js` (1 SQLite, continuous slot pool, control port 4789, hot-reload config, maintenance/telemetry/outbox, hook cục bộ khi exit 2/3/4).
 - Watchdog: `agent/bin/watchdog.js` (stale >180s → kill tree → release lock → restart; `--once` cho cron).
 - `runner.py`/`watchdog.py` là launcher tương thích, exec sang Node (máy này không có Python).
-- Remote alerting (Telegram/Discord, `/status` từ xa) **đã bỏ theo yêu cầu**; chỉ còn hook cục bộ + log + `PAUSED_NEEDS_HUMAN`.
+- Remote alerting: opt-in `alerting.enabled`, token đọc từ env hoặc `agent/data/notify.json` (gitignored); chat_id tự dò qua `getUpdates` sau khi operator nhắn bot.
+- Outbox `review_done` ghi thật vào legacy `state.db` (`reviews/queue/accounts`) qua `agent/src/state/legacySync.js`; lỗi sync chỉ retry outbox.
 
 ## Đã kiểm chứng
 
-- `node --test agent/test/agent.test.js` → **39/39 pass** (offline, không mạng/Chrome).
-- `npm test` → **93/93 pass** (toàn repo, gồm 54 test cũ + 22 test agent).
+- Soak 24h: daemon đang chạy nền; automation `aut_255535f8b001JIjmDjpCkN7ud5` sẽ chạy `agent/bin/soak.js` sau 24h và ghi `agent/data/soak-report.json`. PASS khi RSS không tăng >2 MB/h, lag max <100ms, WAL <32MB sau maintenance.
+
+- `node --test agent/test/agent.test.js` → **41/41 pass** (offline, không mạng/Chrome).
+- `npm test` → **95/95 pass** (toàn repo, gồm 54 test stage/pipeline + 41 test agent).
 - Exit code đã test thật: `0`, `2` (rate + hard timeout), `3` (drift + snapshot sạch), `4` (proxy dead).
 - Guardrail: `act` không `--limit` dừng đúng 10 mutation; `--all`/`--limit` loại trừ nhau.
 - Crash safety: hard timeout giết lệnh, item còn `RECON_LOCKED` + lease; `clean` sweep ngay, `status` thấy lease.

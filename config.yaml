@@ -92,7 +92,7 @@ agent:
     backupKeep: 7
   legacy:
     dir: null                        # null -> YAR_DATA > autoreview/data > ../YelpAutoReview/data
-    syncReview: false
+    syncReview: true                 # outbox writes reviews/queue/accounts back to legacy DB
   adapters:
     yelpHost: www.yelp.com
     protocol: auto                  # auto | h1 | h2
@@ -116,7 +116,7 @@ agent:
     minFreeGb: 2.0
 
   alerting:
-    enabled: false                  # tokens via env, never in git
+    enabled: true                   # token/chat via env or agent/data/notify.json (gitignored)
     webhookEnv: AGENT_WEBHOOK_URL
     telegramTokenEnv: AGENT_TELEGRAM_BOT_TOKEN
     telegramChatEnv: AGENT_TELEGRAM_CHAT_ID

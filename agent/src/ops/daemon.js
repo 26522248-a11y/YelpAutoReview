@@ -11,12 +11,13 @@ const { load, loadOps, ensureDirs, ROOT } = require('../core/config');
 const { Bridge } = require('../state/bridge');
 const { Forensics } = require('../core/forensics');
 const { ProxyPool } = require('../state/proxies');
-const { RunLock } = require('../core/lock');
+const { RunLock, readLock } = require('../core/lock');
 const { DaemonEngine } = require('../engines/daemonEngine');
 const { createYelpAdapter } = require('../adapters/yelp');
 const { MockAdapter, faultsFromEnv } = require('../adapters/mock');
 const { startControl } = require('./control');
 const { OutboxWorker } = require('./outbox');
+const { syncReview } = require('../state/legacySync');
 const { compressLogs } = require('./maintenance');
 const { cmdClean } = require('../cli/commands');
 const { now, sleep, atomicWrite } = require('../core/util');
@@ -95,32 +96,36 @@ class AgentDaemon {
 
   async _telemetryLoop() {
     while (!this.stopping) {
+      this._telemetryOnce();
       await sleep(Math.max(10, Number(this.cfg.daemon.telemetrySec || this.ops.telemetry.intervalSec || 300)) * 1000, this.controller.signal).catch(() => {});
-      if (this.stopping) break;
-      const mem = process.memoryUsage();
-      const db = this.bridge ? this.bridge.dbSizes() : { db: 0, wal: 0, bytes: 0 };
-      const lag = this.loopMonitor ? Math.round((this.loopMonitor.mean / 1e6) * 10) / 10 : null;
-      try { if (this.loopMonitor) this.loopMonitor.reset(); } catch (e) {}
-      this.lastTelemetry = {
-        at: new Date().toISOString(),
-        pid: process.pid,
-        state: this.engine && this.engine.paused ? 'paused' : 'running',
-        rss_mb: Math.round((mem.rss / 1024 / 1024) * 10) / 10,
-        heap_used_mb: Math.round((mem.heapUsed / 1024 / 1024) * 10) / 10,
-        event_loop_lag_ms: lag,
-        db_bytes: db.db,
-        wal_bytes: db.wal,
-        disk_free_gb: (() => { const g = this._diskFreeGb(); return g == null ? null : Math.round(g * 100) / 100; })(),
-        counters: this.engine ? this.engine.counters : null,
-        latency: this.engine ? { recon: this.engine.latency.recon.percentiles(), action: this.engine.latency.action.percentiles() } : null,
-      };
-      this.telemetryHistory.push(this.lastTelemetry);
-      try {
-        this.bridge.db.prepare("INSERT INTO kv(k,v) VALUES('daemon:telemetry',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v")
-          .run(JSON.stringify(this.lastTelemetry));
-      } catch (e) { /* ignore */ }
-      if (this.log) this.log.info('telemetry', this.lastTelemetry);
     }
+  }
+
+  _telemetryOnce() {
+    if (this.stopping) return;
+    const mem = process.memoryUsage();
+    const db = this.bridge ? this.bridge.dbSizes() : { db: 0, wal: 0, bytes: 0 };
+    const lag = this.loopMonitor ? Math.round((this.loopMonitor.mean / 1e6) * 10) / 10 : null;
+    try { if (this.loopMonitor) this.loopMonitor.reset(); } catch (e) {}
+    this.lastTelemetry = {
+      at: new Date().toISOString(),
+      pid: process.pid,
+      state: this.engine && this.engine.paused ? 'paused' : 'running',
+      rss_mb: Math.round((mem.rss / 1024 / 1024) * 10) / 10,
+      heap_used_mb: Math.round((mem.heapUsed / 1024 / 1024) * 10) / 10,
+      event_loop_lag_ms: lag,
+      db_bytes: db.db,
+      wal_bytes: db.wal,
+      disk_free_gb: (() => { const g = this._diskFreeGb(); return g == null ? null : Math.round(g * 100) / 100; })(),
+      counters: this.engine ? this.engine.counters : null,
+      latency: this.engine ? { recon: this.engine.latency.recon.percentiles(), action: this.engine.latency.action.percentiles() } : null,
+    };
+    this.telemetryHistory.push(this.lastTelemetry);
+    try {
+      this.bridge.db.prepare("INSERT INTO kv(k,v) VALUES('daemon:telemetry',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v")
+        .run(JSON.stringify(this.lastTelemetry));
+    } catch (e) { /* ignore */ }
+    if (this.log) this.log.info('telemetry', this.lastTelemetry);
   }
 
   _adaptiveLoop() {
@@ -222,6 +227,33 @@ class AgentDaemon {
     const hb = setInterval(() => { if (!this.stopping) this._writeHeartbeat(); }, 30000);
     if (hb.unref) hb.unref();
     this.timers.push(hb);
+    this._lockGuardLoop();
+  }
+
+  _lockGuardOnce() {
+    if (this.stopping || !this.lock) return true;
+    try {
+      const cur = readLock(this.cfg.lockFile);
+      if (!cur || cur.owner !== this.lock.owner) {
+        this.lock = new RunLock(this.cfg.lockFile, {
+          cmd: 'daemon', owner: this.lock.owner, ttlMs: 86400000, force: false,
+        }).acquire();
+        this.log.warn('daemon_lock_reacquired', { owner: this.lock.owner });
+      } else {
+        this.lock.refresh();
+      }
+      return true;
+    } catch (e) {
+      this.log.error('daemon_lock_lost', { error: String(e.message || e).slice(0, 200) });
+      if (this.engine) this.engine.pause();
+      return false;
+    }
+  }
+
+  _lockGuardLoop() {
+    const id = setInterval(() => { this._lockGuardOnce(); }, 15000);
+    if (id.unref) id.unref();
+    this.timers.push(id);
   }
 
   _maintenanceLoop() {
@@ -275,7 +307,13 @@ class AgentDaemon {
       this.log.info('outbox_sync', { id: row.id, type: row.type });
       if (row.type === 'review_done') {
         const p = row.payload || {};
-        await notify(this.cfg, 'review_done', { key: p.result && p.result.encid, code: 'OK', summary: { target: p.target, account: p.account, encid: p.result && p.result.encid } });
+        let sync = { skipped: 'sync_disabled' };
+        if (this.cfg.legacy && this.cfg.legacy.syncReview) sync = syncReview(this.cfg, p, this.log);
+        const encid = p.result && p.result.encid;
+        await notify(this.cfg, 'review_done', {
+          key: encid, code: 'OK',
+          summary: { target: p.target, account: p.account, encid, legacy: sync },
+        });
       }
     };
   }
@@ -330,6 +368,7 @@ class AgentDaemon {
       },
     });
     this.outbox = new OutboxWorker({ bridge: this.bridge, handler: this._outboxHandler(), log: this.log, intervalMs: 5000 });
+    notify(this.cfg, 'daemon_started', { code: 'OK', summary: { pid: process.pid, port: this.cfg.daemon.port, dataDir: this.cfg.dataDir } }).catch(() => {});
     const runPromise = this.engine.run();
     const outboxPromise = this.outbox.run(this.controller.signal);
     this._adaptiveLoop();

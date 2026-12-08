@@ -56,7 +56,7 @@ agent/
       chrome.js             diệt Chrome mồ côi + dọn profile tạm
       util.js               spawn/capture/kill tree/JSONL
   test/
-    agent.test.js           39 test offline (không mạng, không Chrome)
+    agent.test.js           41 test offline (không mạng, không Chrome)
 ```
 
 ## Lệnh nhanh
@@ -66,6 +66,7 @@ node agent/bin/cli.js status --json
 node agent/bin/cli.js health --json
 node agent/bin/daemon.js
 node agent/bin/cli.js doctor --probe --json
+node agent/bin/soak.js --json --hours 24
 node agent/bin/cli.js seed --from-legacy --dry-run --json
 node agent/bin/cli.js import-done --from-stage stage/data --all --json
 node agent/bin/cli.js run --offline --limit 3 --dry-run --json

@@ -71,7 +71,8 @@ Nếu bước 1–3 lỗi: **dừng**, đọc `error.hint` + snapshot, sửa tay
 | `node agent/bin/daemon.js` | **long-lived daemon 24/7** | 1 SQLite, 1 pool, continuous slots |
 | `node agent/bin/cli.js health --json` | health daemon nóng | fallback SQLite nếu daemon tắt |
 | `node agent/bin/watchdog.js` | giám sát ngoài | `--once` cho cron |
-| `npm run test:agent` | 39 test offline | phải xanh trước khi commit |
+| `node agent/bin/soak.js --json --hours 24` | đọc telemetry 24h | PASS/FAIL: RSS trend, lag <100ms, WAL drain |
+| `npm run test:agent` | 41 test offline | phải xanh trước khi commit |
 
 Flags chung: `--json --offline --data DIR --proxies FILE --config FILE --timeout-ms N --force-lock --allow-concurrent`.
 `--offline` dùng mock adapter, không mạng/Chrome — dùng để test logic.

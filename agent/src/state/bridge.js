@@ -18,6 +18,10 @@ const RECON_STATES = ['NEW', 'RECON_FAILED'];
 const ACTION_STATES = ['RECON_PASSED', 'ACTION_RETRY'];
 const ALL_STATES = ['NEW', 'RECON_LOCKED', 'RECON_PASSED', 'RECON_FAILED', 'ACTION_LOCKED', 'ACTION_DONE', 'ACTION_RETRY', 'QUARANTINE'];
 
+function jsonOr(raw, fallback) {
+  try { return raw ? JSON.parse(raw) : fallback; } catch (e) { return fallback; }
+}
+
 const TRANSITIONS = {
   NEW: ['RECON_LOCKED'],
   RECON_LOCKED: ['RECON_PASSED', 'RECON_FAILED', 'QUARANTINE', 'NEW'],
@@ -575,8 +579,14 @@ class Bridge {
         encid: result && result.encid, verdict: result && result.verdict, simulated: !!(result && result.simulated),
       });
       try {
+        const payload = jsonOr(r.payload_json, {});
+        const recon = jsonOr(r.recon_json, {});
+        const session = jsonOr(r.session_json, {});
         this._outboxInsert('review_done', {
           itemId: id, account: r.account, target: r.target, result: result || {},
+          rating: payload.rating || recon.rating || 5,
+          text: payload.text || recon.text || '',
+          ip: session.ip || null,
         }, Number(this.outboxMax || 1000));
       } catch (e) { /* outbox must not break action transaction */ }
       return r;
