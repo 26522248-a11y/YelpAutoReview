@@ -19,6 +19,7 @@ class DaemonEngine {
     this.log = opts.log || { debug() {}, info() {}, warn() {}, error() {} };
     this.offline = !!opts.offline;
     this.signal = opts.signal || null;
+    this.alert = opts.alert || null;
     this.owner = ownerId();
     this.maxRecon = Math.max(1, Number(this.cfg.daemon.maxReconSlots || 8));
     this.maxAction = Math.max(1, Number(this.cfg.daemon.maxActionSlots || 4));
@@ -73,7 +74,16 @@ class DaemonEngine {
 
   _record(kind, res) {
     const ok = (kind === 'recon' && res.state === 'RECON_PASSED') || (kind === 'action' && res.state === 'ACTION_DONE');
+    const prevTrips = this.breakers[kind].trips;
     this.breakers[kind].record(ok, res.code || (ok ? 'OK' : 'UNKNOWN_ERROR'));
+    if (this.breakers[kind].trips > prevTrips && this.alert) {
+      try {
+        this.alert('breaker_open', {
+          key: `${kind}:${this.breakers[kind].trips}`, code: res.code || 'CIRCUIT_OPEN',
+          summary: { stage: kind, trips: this.breakers[kind].trips, errorRate: this.breakers[kind].snapshot().errorRate },
+        });
+      } catch (e) { /* ignore */ }
+    }
     this._persistBreakers();
     if (res.code) this.counters.errors[res.code] = (this.counters.errors[res.code] || 0) + 1;
     if (kind === 'recon') {
@@ -130,6 +140,9 @@ class DaemonEngine {
           this.breakers[kind].record(false, e.code || 'UNKNOWN_ERROR');
           this._persistBreakers();
           this.log.error('daemon_engine_crash', { kind, err: String(e.message || e).slice(0, 240) });
+          if (this.alert) {
+            try { this.alert('engine_crash', { key: `${kind}:${e.code || ''}`, code: e.code || 'ENGINE_CRASH', summary: { kind, error: String(e.message || e).slice(0, 200) } }); } catch (x) { /* ignore */ }
+          }
           try { adapter.close(); } catch (x) {}
           await sleep(jitter(500, 0.4), this.signal || undefined).catch(() => {});
           adapter = this.adapterFactory(kind);

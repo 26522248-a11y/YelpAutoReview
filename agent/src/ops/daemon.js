@@ -302,6 +302,12 @@ class AgentDaemon {
     this.timers.push(id);
   }
 
+  _alert(event, payload) {
+    try {
+      return notify(this.cfg, event, payload).catch(() => {});
+    } catch (e) { return Promise.resolve(); }
+  }
+
   _outboxHandler() {
     return async row => {
       this.log.info('outbox_sync', { id: row.id, type: row.type });
@@ -354,6 +360,7 @@ class AgentDaemon {
       cfg: this.cfg, bridge: this.bridge, adapterFactory: kind => this._adapterFactory(kind),
       proxies: this.proxies, forensics: this.forensics, log: this.log,
       offline: this.cfg.offline, signal: this.controller.signal,
+      alert: (event, payload) => this._alert(event, payload),
     });
     atomicWrite(this.cfg.pidFile, JSON.stringify({ pid: process.pid, role: 'daemon', startedAt: new Date().toISOString() }, null, 1) + '\n');
     this._startTimers();
@@ -367,7 +374,18 @@ class AgentDaemon {
         try { return this._reloadConfig(); } catch (e) { this.log.warn('config_reload_failed', { error: String(e.message || e).slice(0, 200) }); return false; }
       },
     });
-    this.outbox = new OutboxWorker({ bridge: this.bridge, handler: this._outboxHandler(), log: this.log, intervalMs: 5000 });
+    this.outbox = new OutboxWorker({
+      bridge: this.bridge, handler: this._outboxHandler(), log: this.log, intervalMs: 5000,
+      onFailed: (row, e, attempts) => {
+        if (attempts >= 5) {
+          return this._alert('outbox_failed', {
+            key: `${row.type}:${row.id}`, code: 'OUTBOX_FAILED',
+            summary: { id: row.id, type: row.type, attempts, error: String(e.message || e).slice(0, 200) },
+          });
+        }
+        return null;
+      },
+    });
     notify(this.cfg, 'daemon_started', { code: 'OK', summary: { pid: process.pid, port: this.cfg.daemon.port, dataDir: this.cfg.dataDir } }).catch(() => {});
     const runPromise = this.engine.run();
     const outboxPromise = this.outbox.run(this.controller.signal);

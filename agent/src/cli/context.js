@@ -3,6 +3,8 @@
 // Owns the hard timeout and guarantees the process exits with a semantic code.
 
 const { parse: parseArgs, usageText } = require('./args');
+const path = require('path');
+const { spawn } = require('child_process');
 const { load: loadConfig, ensureDirs, ROOT } = require('../core/config');
 const { createLogger } = require('../core/log');
 const { Bridge } = require('../state/bridge');
@@ -69,6 +71,28 @@ function hardTimeoutFor(parsed, cfg) {
   return Math.min(Number(cfg.timeouts.maxCommandMs || 7200000), Math.max(Number(cfg.timeouts.commandMs || 120000), computed));
 }
 
+function spawnAlert(cfg, cmd, env) {
+  if (!cfg || !env || !env.exit || env.exit === 0 || env.code === 'LOCKED') return;
+  try {
+    const child = spawn(process.execPath, [path.join(ROOT, 'agent', 'bin', 'alert.js')], {
+      cwd: ROOT,
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: {
+        ...process.env,
+        AGENT_ALERT_SILENT: '1',
+        AGENT_DATA_DIR: cfg.dataDir,
+        AGENT_EVENT: 'cli_error',
+        AGENT_EXIT: String(env.exit),
+        AGENT_CODE: String(env.code || ''),
+        AGENT_SUMMARY: JSON.stringify({ cmd, error: env.error && env.error.message, hint: env.error && env.error.hint }),
+      },
+    });
+    child.unref();
+  } catch (e) { /* alerting is best effort */ }
+}
+
 async function runCli(argv) {
   const startedAt = now();
   const cleanup = new Cleanup();
@@ -101,6 +125,7 @@ async function runCli(argv) {
     try { if (bridge) bridge.close(); } catch (x) {}
     const env = errorEnvelope(parsed ? parsed.cmd : 'unknown', e, startedAt);
     emit(env, jsonMode);
+    spawnAlert(cfg, parsed ? parsed.cmd : 'unknown', env);
     cleanup.forceExit(env.exit || EXIT.CONFIG);
   };
 
@@ -248,6 +273,7 @@ async function runCli(argv) {
           next: ['node agent/bin/cli.js status --json', `node agent/bin/cli.js ${parsed.cmd} --limit 3 --json`],
         });
         emit(env, jsonMode);
+        spawnAlert(cfg, parsed.cmd, env);
         cleanup.forceExit(EXIT.TRANSIENT);
         resolve(null);
       }, hardMs);
@@ -276,6 +302,7 @@ async function runCli(argv) {
   } catch (e) {
     const env = errorEnvelope(parsed ? parsed.cmd : 'unknown', e, startedAt);
     emit(env, jsonMode);
+    spawnAlert(cfg, parsed ? parsed.cmd : 'unknown', env);
     finalize();
     return { env, exit: env.exit };
   } finally {

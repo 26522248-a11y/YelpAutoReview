@@ -11,6 +11,7 @@ class OutboxWorker {
     this.log = opts.log || { info() {}, warn() {}, error() {} };
     this.intervalMs = Math.max(200, Number(opts.intervalMs || 5000));
     this.batch = Math.max(1, Math.min(100, Number(opts.batch || 20)));
+    this.onFailed = opts.onFailed || null;
     this.stopped = false;
   }
 
@@ -27,6 +28,9 @@ class OutboxWorker {
         const delay = backoffMs(attempts, 5000, 300000);
         this.bridge.failOutbox(row.id, String(e.message || e), now() + delay);
         this.log.warn('outbox_failed', { id: row.id, type: row.type, attempts, error: String(e.message || e).slice(0, 160) });
+        if (this.onFailed) {
+          try { await this.onFailed(row, e, attempts); } catch (x) { /* alerting must not stop the drainer */ }
+        }
       }
     }
     return rows.length;
