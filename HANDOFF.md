@@ -15,8 +15,8 @@
 
 ## Đã kiểm chứng
 
-- `node --test agent/test/agent.test.js` → **28/28 pass** (offline, không mạng/Chrome).
-- `npm test` → **82/82 pass** (toàn repo, gồm 54 test cũ + 22 test agent).
+- `node --test agent/test/agent.test.js` → **33/33 pass** (offline, không mạng/Chrome).
+- `npm test` → **87/87 pass** (toàn repo, gồm 54 test cũ + 22 test agent).
 - Exit code đã test thật: `0`, `2` (rate + hard timeout), `3` (drift + snapshot sạch), `4` (proxy dead).
 - Guardrail: `act` không `--limit` dừng đúng 10 mutation; `--all`/`--limit` loại trừ nhau.
 - Crash safety: hard timeout giết lệnh, item còn `RECON_LOCKED` + lease; `clean` sweep ngay, `status` thấy lease.
@@ -29,6 +29,8 @@
 - **Legacy sync 08/12**: đã cập nhật `YelpAutoReview/data/state.db` + `db --rebuild`: queue Ling Ling’s `done=1/status=done`, job queued → `cancelled`, review encid `zsfgCqZE_YSP8zRv-Pfb-w` state `recommended`, account `cweldon` reviewCount 3. Backup: `YelpAutoReview/data/backups/state-before-agent-sync-2026-12-08T03-40-06-634Z.db`. `sheet-push` đã chạy; `report` ra `hung:0`, maps done 3, reviews recommended 18.
 - Test live-test bugs: `require('../../../pipeline/lib/loginfarm')`, seed state merge, session_json NULL.
 - 6 chốt chặn flakiness (08/12): chỉ `ACTION_DONE` khi có review_id thật; precheck `myReviews` trước create; Chrome launch stagger 2–5s; timeout CDP theo chặng + fast-fail `Target closed`; xoá profile `yfarm-*` ngay sau kill (retry 3); per-target cooldown 5 phút + per-proxy jitter.
+- Hardening P0/P1 (08/12): lease Recon tự nâng ≥ loginMs+60s; hard timeout CLI tính theo lô; claim độc quyền theo account; account cooldown 24h sau đăng; backpressure `actionWatermark`; breaker lưu SQLite kv; magic link tối đa 2 proxy rồi `needs_email` + quarantine; precheck HTML chỉ chạy trên item retry/lease-recovered và fail-closed. OS hardening: IPv4-first DNS, TCP keepalive, `wal_autocheckpoint`, atomic-write retry.
+- P2 (08/12): Action mặc định `actionTransport=impit` (Chrome TLS thật, fallback http/browser); lease thêm `lease_until_mono` + `lease_boot_id` chống NTP; log rotation có lock đa tiến trình.
 
 ## Chưa làm / cần biết
 

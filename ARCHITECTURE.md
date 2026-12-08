@@ -252,5 +252,5 @@ WantedBy=multi-user.target
 3. `runner.py`/`watchdog.py` là launcher vì máy này không có Python; logic nằm ở Node.
 4. Telemetry đo process supervisor; số socket của Chrome do Chrome quản lý (watchdog kill theo cây).
 5. Throughput thật chưa đo; bench mock chỉ phản ánh overhead.
-6. TLS/H2 fingerprint của `actionTransport: http` là Chrome-like (cipher/curve/ALPN/SETTINGS/header order), không phải JA3 byte-identical. Dùng `actionTransport: browser` nếu cần đúng fingerprint Chrome.
+6. `actionTransport: impit` (mặc định) dùng Chrome TLS thật (impit) cho `createReview`; `http` là Chrome-like Node OpenSSL (không JA3 byte-identical); `browser` chạy trong Chrome nếu cần kiểm chứng độc lập.
 7. `import-done` chỉ đọc `stage/data/bridge.db` trạng thái `ACTION_DONE`; chạy `--dry-run` trước, `--all` khi đã đối chiếu.

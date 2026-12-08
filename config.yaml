@@ -13,7 +13,8 @@ agent:
     reconMax: 500
     actionMax: 500
   timeouts:
-    commandMs: 120000               # hard ceiling per CLI invocation
+    commandMs: 120000               # base; computed from batch size for recon/act/run
+    maxCommandMs: 7200000
     dbBusyMs: 5000
     connectMs: 10000
     resolveMs: 10000
@@ -26,8 +27,8 @@ agent:
     idlePollMs: 250
     idleExitMs: 30000
   bridge:
-    leaseReconMs: 120000
-    leaseActionMs: 180000
+    leaseReconMs: 240000            # must exceed loginMs + 60s
+    leaseActionMs: 240000           # must exceed create/browser create + 60s
     sweepMs: 5000
   recon:
     concurrency: 6
@@ -36,6 +37,8 @@ agent:
     sessionTtlMs: 1800000           # RECON_PASSED expires after 30 min
     proxyTtlSec: 1800
     tz: America/Chicago
+    actionWatermark: 4              # stop recon when action backlog >= this
+    linkMaxAttempts: 2              # 2 clean proxies hit link => NEEDS_EMAIL + quarantine
   action:
     concurrency: 2
     ratePerSec: 0.8
@@ -44,6 +47,7 @@ agent:
     retryMaxMs: 120000
     browserConcurrency: 1
     targetCooldownMs: 300000      # 5 min / business
+    accountCooldownMs: 86400000   # 24h / account
     proxyCooldownMs: 750          # spacing on same proxy
     proxyJitterMs: 750
     proxyMaxWaitMs: 5000
@@ -90,7 +94,7 @@ agent:
     yelpHost: www.yelp.com
     protocol: auto                  # auto | h1 | h2
     fingerprint: chrome             # chrome | node
-    actionTransport: http           # http (Chrome-like TLS/H2) | browser (exact Chrome, slower)
+    actionTransport: impit          # impit (Chrome TLS) | http (Node OpenSSL) | browser (exact Chrome)
     maxBodyBytes: 4194304
 
   socksnode:
@@ -102,7 +106,7 @@ runner:
   runLimit: 10                      # items per batch (hard guardrail)
   rate: 0.8                         # action requests per second
   idleMs: 30000                     # exit a batch when nothing is ready
-  runTimeoutSec: 900                # kill a hung child batch
+  runTimeoutSec: 3600               # kill a hung child batch
   maxConsecutiveFailures: 3
   backoffMaxSec: 1800
   majorMilestone: 25                # notify hook every N completed actions

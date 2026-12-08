@@ -89,6 +89,30 @@ class CircuitBreaker {
       openForMs: this.state === 'OPEN' ? Math.max(0, this.openUntil - now()) : 0,
     };
   }
+
+  toJSON() {
+    return {
+      state: this.state,
+      trips: this.trips,
+      openedAt: this.openedAt,
+      openUntil: this.openUntil,
+      probes: this.probes,
+      lastCode: this.lastCode,
+      buf: this.window.buf.slice(-this.windowSize),
+    };
+  }
+
+  restore(o) {
+    if (!o || typeof o !== 'object') return this;
+    this.state = ['CLOSED', 'OPEN', 'HALF_OPEN'].includes(o.state) ? o.state : 'CLOSED';
+    this.trips = Number(o.trips) || 0;
+    this.openedAt = Number(o.openedAt) || 0;
+    this.openUntil = Number(o.openUntil) || 0;
+    this.probes = Number(o.probes) || 0;
+    this.lastCode = o.lastCode || null;
+    this.window.buf = Array.isArray(o.buf) ? o.buf.slice(-this.windowSize) : [];
+    return this;
+  }
 }
 
 module.exports = { CircuitBreaker };

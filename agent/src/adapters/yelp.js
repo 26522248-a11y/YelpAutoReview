@@ -71,6 +71,7 @@ class YelpAdapter {
       maxBodyBytes: this.cfg.adapters.maxBodyBytes,
     });
     this.browserSem = new Semaphore(Math.max(1, Number(this.cfg.action.browserConcurrency || 1)));
+    this.impitPools = new Map();
     this.closed = false;
   }
 
@@ -275,7 +276,15 @@ class YelpAdapter {
     if (ctx && p.headers['set-cookie']) ctx.absorb(p.headers['set-cookie']);
     this._guardStatus(p, 'myReviews');
     const m = (p.text || '').match(/user_details\?userid=([A-Za-z0-9_-]+)/);
-    if (!m) return [];
+    if (!m) {
+      if (/Log In|hcaptcha|We need to confirm/i.test(p.text || '')) {
+        throw new AppError(CODES.SESSION_EXPIRED, 'myReviews: profile requires login/challenge', { status: p.status });
+      }
+      throw new DriftError('myReviews: profile layout has no user_details link', {
+        stage: 'action', status: p.status, body: p.text,
+        missing: ['user_details?userid', 'profile review list'],
+      });
+    }
     const h = await pool.request({
       method: 'GET',
       path: '/user_details?userid=' + m[1],
@@ -297,6 +306,9 @@ class YelpAdapter {
 
   async create(ctx, job) {
     const input = this._createInput(job);
+    if (this.cfg.adapters.actionTransport === 'impit') {
+      return this._createWithImpit(ctx, input);
+    }
     if (this.cfg.adapters.actionTransport === 'browser') {
       // Exact Chrome TLS/HTTP2 + cookies: execute the mutation inside the page.
       return this.browserSem.use(() => withTimeout(
@@ -307,6 +319,69 @@ class YelpAdapter {
     }
     const r = await this._gql(ctx, 'CreateReview', DOC_CREATE, { input }, 'mutation', this.cfg.timeouts.createMs);
     return this._classify(r.res.status, r.res.text, r.html, r.json);
+  }
+
+  _impit(ctx) {
+    const key = `${ctx.proxy_url || 'direct://'}|${ctx.user_agent || ''}`;
+    if (this.impitPools.has(key)) return this.impitPools.get(key);
+    let Impit;
+    try { ({ Impit } = require('impit')); }
+    catch (e) {
+      throw new AppError(CODES.CONFIG_ERROR, `impit transport unavailable: ${e.message}`, {
+        hint: 'Run npm install impit',
+      });
+    }
+    const opts = {
+      browser: 'chrome',
+      timeout: Number(this.cfg.timeouts.createMs || 20000),
+      followRedirects: false,
+    };
+    if (ctx.proxy_url && ctx.proxy_url !== 'direct://') opts.proxyUrl = ctx.proxy_url;
+    const inst = new Impit(opts);
+    this.impitPools.set(key, inst);
+    return inst;
+  }
+
+  async _createWithImpit(ctx, input) {
+    const body = JSON.stringify([{
+      operationName: 'CreateReview',
+      variables: { input },
+      extensions: { operationType: 'mutation', documentId: DOC_CREATE },
+    }]);
+    let res;
+    let text;
+    try {
+      res = await this._impit(ctx).fetch(`https://${HOST}/gql/batch`, {
+        method: 'POST',
+        headers: this._headers(ctx, {
+          'content-type': 'application/json',
+          'x-apollo-operation-name': 'CreateReview',
+        }),
+        body,
+        timeout: Number(this.cfg.timeouts.createMs || 20000),
+      });
+      text = await res.text();
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      if (/proxy|tunnel|407/i.test(msg)) throw new AppError(CODES.PROXY_DEAD, `impit proxy failed: ${truncate(msg, 180)}`);
+      if (/timeout|timed out|EOF|ECONNRESET|connection/i.test(msg)) throw new AppError(CODES.NETWORK_TIMEOUT, `impit request failed: ${truncate(msg, 180)}`);
+      throw new AppError(CODES.NETWORK_TIMEOUT, `impit error: ${truncate(msg, 180)}`);
+    }
+    if (Buffer.byteLength(text || '') > this.cfg.adapters.maxBodyBytes) {
+      throw new AppError(CODES.RESPONSE_TOO_LARGE, 'impit response exceeded maxBodyBytes');
+    }
+    this._guardStatus({ status: res.status, headers: res.headers }, 'impitCreate');
+    const setc = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : res.headers.get('set-cookie');
+    if (setc) ctx.absorb(setc);
+    let json = null;
+    try { json = JSON.parse(text); } catch (e) { json = null; }
+    if (json === null) {
+      throw new DriftError('impit create: response is not JSON', {
+        stage: 'action', status: res.status, body: text,
+        missing: ['json body', '0.data.createReview', '0.errors'],
+      });
+    }
+    return this._classify(res.status, text, false, json);
   }
 
   async _createInBrowser(ctx, input) {
@@ -455,6 +530,7 @@ class YelpAdapter {
     if (this.closed) return;
     this.closed = true;
     this.pools.close();
+    this.impitPools.clear();
   }
 }
 

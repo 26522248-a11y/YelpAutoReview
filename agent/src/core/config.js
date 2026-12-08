@@ -18,7 +18,8 @@ const DEFAULTS = {
     actionMax: 500,
   },
   timeouts: {
-    commandMs: 120000,    // hard ceiling for one CLI invocation
+    commandMs: 120000,    // base; real limit is computed from batch size
+    maxCommandMs: 7200000,
     dbBusyMs: 5000,
     connectMs: 10000,
     resolveMs: 10000,
@@ -36,19 +37,8 @@ const DEFAULTS = {
     leaseActionMs: 180000,
     sweepMs: 5000,
   },
-  recon: { concurrency: 6, maxAttempts: 3, loginConcurrency: 1, sessionTtlMs: 1800000, proxyTtlSec: 1800, tz: 'America/Chicago' },
-  action: {
-    concurrency: 2,
-    ratePerSec: 0.8,
-    maxAttempts: 4,
-    retryBaseMs: 1500,
-    retryMaxMs: 120000,
-    browserConcurrency: 1,
-    targetCooldownMs: 300000,
-    proxyCooldownMs: 750,
-    proxyJitterMs: 750,
-    proxyMaxWaitMs: 5000,
-  },
+  recon: { concurrency: 6, maxAttempts: 3, loginConcurrency: 1, sessionTtlMs: 1800000, proxyTtlSec: 1800, tz: 'America/Chicago', actionWatermark: 4, linkMaxAttempts: 2 },
+  action: { concurrency: 2, ratePerSec: 0.8, maxAttempts: 4, retryBaseMs: 1500, retryMaxMs: 120000, browserConcurrency: 1, targetCooldownMs: 300000, accountCooldownMs: 86400000, proxyCooldownMs: 750, proxyJitterMs: 750, proxyMaxWaitMs: 5000 },
   chrome: {
     launchMinMs: 2000,
     launchMaxMs: 5000,
@@ -73,7 +63,7 @@ const DEFAULTS = {
     yelpHost: 'www.yelp.com',
     protocol: 'auto',
     fingerprint: 'chrome',           // chrome | node (TLS/HTTP2 shape)
-    actionTransport: 'http',         // http (Chrome-like stack) | browser (exact Chrome TLS)
+    actionTransport: 'impit',        // impit | http | browser
     maxBodyBytes: 4 * 1024 * 1024,
   },
   socksnode: {
@@ -192,6 +182,14 @@ function load(opts = {}) {
   cfg.targetsCache = path.join(cfg.dataDir, 'targets.json');
   cfg.legacy.dir = resolveLegacyDir(cfg.legacy.dir);
 
+  // Leases must outlive the slowest operation in their stage; otherwise the
+  // sweeper can reclaim an item while Chrome is still logging in.
+  cfg.bridge.leaseReconMs = Math.max(Number(cfg.bridge.leaseReconMs) || 0, Number(cfg.timeouts.loginMs || 0) + 60000);
+  cfg.bridge.leaseActionMs = Math.max(
+    Number(cfg.bridge.leaseActionMs) || 0,
+    Math.max(Number(cfg.timeouts.createMs || 0), Number(cfg.timeouts.browserCreateMs || 0)) + 60000,
+  );
+
   cfg.errors = validate(cfg);
   return cfg;
 }
@@ -216,7 +214,7 @@ function validate(cfg) {
   if (Number(cfg.limits.default) > Number(cfg.limits.reconMax)) errors.push('limits.default > limits.reconMax');
   if (!['auto', 'h1', 'h2'].includes(String(cfg.adapters.protocol))) errors.push('adapters.protocol must be auto|h1|h2');
   if (!['chrome', 'node'].includes(String(cfg.adapters.fingerprint))) errors.push('adapters.fingerprint must be chrome|node');
-  if (!['http', 'browser'].includes(String(cfg.adapters.actionTransport))) errors.push('adapters.actionTransport must be http|browser');
+  if (!['impit', 'http', 'browser'].includes(String(cfg.adapters.actionTransport))) errors.push('adapters.actionTransport must be impit|http|browser');
   return errors;
 }
 
@@ -232,7 +230,7 @@ const OPS_DEFAULTS = {
     runLimit: 10,
     rate: 0.8,
     idleMs: 30000,
-    runTimeoutSec: 900,
+    runTimeoutSec: 3600,
     maxConsecutiveFailures: 3,
     backoffMaxSec: 1800,
     hookCommand: '',

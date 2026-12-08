@@ -19,7 +19,7 @@ function keyFile(cfg) {
 function readKey(cfg) {
   if (process.env.SOCKSNODE_API_KEY) return process.env.SOCKSNODE_API_KEY.trim();
   try {
-    const raw = JSON.parse(fs.readFileSync(keyFile(cfg), 'utf8'));
+    const raw = JSON.parse(fs.readFileSync(keyFile(cfg), 'utf8').replace(/^\uFEFF/, ''));
     return raw && raw.apiKey ? String(raw.apiKey).trim() : null;
   } catch (e) {
     return null;

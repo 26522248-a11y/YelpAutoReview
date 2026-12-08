@@ -41,6 +41,9 @@ class ReconEngine {
     if (/dead|banned|closed|removed/i.test(String(acc.state || ''))) {
       throw new AppError(CODES.ACCOUNT_BANNED, `account state is ${acc.state}`);
     }
+    if (/needs_email/i.test(String(acc.state || ''))) {
+      throw new AppError(CODES.NEEDS_EMAIL, 'account requires email confirmation');
+    }
     if (!acc.pass) throw new AppError(CODES.CONFIG_ERROR, 'account has no password');
     return acc;
   }
@@ -87,7 +90,15 @@ class ReconEngine {
         this.bridge.upsertAccount({ email: acc.email, state: 'dead' });
         throw new AppError(CODES.ACCOUNT_BANNED, `login rejected: ${st}`);
       }
-      if (st === 'link') throw new AppError(CODES.PROXY_DEAD, 'magic link / email verification required', { status: 200 });
+      if (st === 'link') {
+        const attempts = this.bridge.noteLinkAttempt(acc.email, fresh && fresh.key);
+        const max = Math.max(1, Number(this.cfg.recon.linkMaxAttempts || 2));
+        if (attempts >= max) {
+          this.bridge.upsertAccount({ email: acc.email, state: 'needs_email', session: null });
+          throw new AppError(CODES.NEEDS_EMAIL, `magic link ${attempts}/${max} on clean exits: require email confirmation`);
+        }
+        throw new AppError(CODES.PROXY_DEAD, `magic link ${attempts}/${max}: retry on another proxy`, { status: 200, noProxyPenalty: true });
+      }
       if (st === 'tokfail' || st === 'noise' || st === 'block') {
         throw new AppError(CODES.NETWORK_TIMEOUT, `login could not mint a token: ${st}`);
       }
@@ -103,6 +114,7 @@ class ReconEngine {
       lastIp: row.session.ip || acc.last_ip || null,
       reviewCount: acc.review_count || (row.stats && row.stats.reviews) || 0,
     });
+    this.bridge.resetLinkAttempts(acc.email);
     if (fresh) this.proxies.report(fresh, true, '200');
     return { ctx, profile: row.stats || null, proxy: fresh, reused: false };
   }

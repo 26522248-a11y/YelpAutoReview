@@ -21,6 +21,7 @@ function faultsFromEnv(env = process.env) {
     sessionExpired: parseBool(env.AGENT_MOCK_SESSION_EXPIRED, false),
     needsEmail: parseBool(env.AGENT_MOCK_NEEDS_EMAIL, false),
     missingReview: parseBool(env.AGENT_MOCK_MISSING_REVIEW, false),
+    link: parseBool(env.AGENT_MOCK_LINK, false),
     existing: String(env.AGENT_MOCK_EXISTING || '').split(',').filter(Boolean).map(x => {
       const i = x.indexOf(':');
       return i > 0 ? { alias: x.slice(0, i), encid: x.slice(i + 1) } : null;
@@ -66,6 +67,9 @@ class MockAdapter {
   async login({ email, tz }) {
     await this._delay();
     if (this.faults.proxyDead) throw new AppError(CODES.PROXY_DEAD, 'mock: proxy rejected CONNECT (407)', { status: 407 });
+    if (this.faults.link) {
+      return { row: { email, state: 'link', session: null, body: 'confirm it\'s really you' }, stats: {}, ms: 5 };
+    }
     this.seq++;
     return {
       row: {

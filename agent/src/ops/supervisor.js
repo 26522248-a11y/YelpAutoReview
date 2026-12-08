@@ -217,12 +217,21 @@ class Supervisor {
 
   async _runBatch(status) {
     const ready = status && status.ready ? status.ready : { recon: 0, action: 0 };
+    const runLimit = Math.max(1, Number(this.ops.runner.runLimit || 10));
+    const perItem = Number(this.cfg?.timeouts?.loginMs || 180000)
+      + Number(this.cfg?.timeouts?.createMs || 20000)
+      + Number(this.cfg?.timeouts?.precheckMs || 10000) * 2 + 25000;
+    const computedRunMs = Math.min(
+      Number(this.cfg?.timeouts?.maxCommandMs || 7200000),
+      120000 + runLimit * perItem,
+    );
+    const runTimeoutMs = Math.max(Number(this.ops.runner.runTimeoutSec || 3600) * 1000, computedRunMs);
     const args = [
       'run',
-      '--limit', String(this.ops.runner.runLimit),
+      '--limit', String(runLimit),
       '--rate', String(this.ops.runner.rate),
       '--idle-ms', String(this.ops.runner.idleMs),
-      '--timeout-ms', String(Math.max(60000, Number(this.ops.runner.runTimeoutSec || 900) * 1000 - 5000)),
+      '--timeout-ms', String(Math.max(60000, runTimeoutMs - 5000)),
       '--json',
     ];
     this._heartbeat('running', { ready });

@@ -9,6 +9,8 @@ const tls = require('tls');
 const zlib = require('zlib');
 const http2 = require('http2');
 const https = require('https');
+const dns = require('dns');
+try { dns.setDefaultResultOrder('ipv4first'); } catch (e) { /* older Node */ }
 const { now, withTimeout, abortError } = require('../core/util');
 const { AppError, CODES } = require('../core/errors');
 const { tlsOptions, h2Settings, baseHeaders, orderHeaders } = require('./fingerprint');
@@ -89,7 +91,10 @@ function connectTcp(host, port, timeoutMs, signal) {
       if (err) { sock.destroy(); reject(err); rescue(); } else resolve(sock);
     };
     const rescue = () => {};
-    const onConnect = () => done(null);
+    const onConnect = () => {
+      try { sock.setKeepAlive(true, 30000); } catch (e) { /* best effort */ }
+      done(null);
+    };
     const onError = e => done(taggedError(`tcp connect ${host}:${port} failed: ${e.message}`, CODES.NETWORK_TIMEOUT));
     const onAbort = () => done(abortError());
     timer = setTimeout(() => done(taggedError(`tcp connect timeout ${host}:${port} after ${timeoutMs}ms`, CODES.NETWORK_TIMEOUT)), Math.max(1, timeoutMs));

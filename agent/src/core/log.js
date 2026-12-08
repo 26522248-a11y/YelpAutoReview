@@ -46,6 +46,21 @@ class Logger {
     const day = dayKey(util.now());
     if (day !== this._day) { this._open(); return; }
     if (this._size + nextLen <= this.maxBytes) return;
+    // Cross-process rotation lock: supervisor/CLI/status may write the same
+    // daily file. If another process is rotating, append to the current file
+    // instead of racing renames.
+    const lock = `${this.file}.rotate.lock`;
+    let locked = false;
+    try {
+      fs.closeSync(fs.openSync(lock, 'wx'));
+      locked = true;
+    } catch (e) {
+      try {
+        const st = fs.statSync(lock);
+        if (util.now() - st.mtimeMs > 15000) { fs.unlinkSync(lock); fs.closeSync(fs.openSync(lock, 'wx')); locked = true; }
+      } catch (x) { /* lock vanished or still active */ }
+    }
+    if (!locked) return;
     try {
       for (let i = this.keep - 1; i >= 1; i--) {
         const from = `${this.file}.${i}`;
@@ -57,6 +72,7 @@ class Logger {
       }
       try { fs.renameSync(this.file, `${this.file}.1`); } catch (e) {}
     } catch (e) { /* never fail a command because rotation failed */ }
+    finally { try { fs.unlinkSync(lock); } catch (e) {} }
     this._size = 0;
   }
 

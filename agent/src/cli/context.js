@@ -51,6 +51,24 @@ function jsonHintOf(argv) {
   return argv.includes('--json') || process.env.AGENT_JSON === '1' || !process.stdout.isTTY;
 }
 
+function hardTimeoutFor(parsed, cfg) {
+  if (parsed.flags.timeoutMs) return Math.max(1000, Number(parsed.flags.timeoutMs));
+  const cmd = parsed.cmd;
+  if (!['recon', 'act', 'run'].includes(cmd)) return cfg.timeouts.commandMs;
+  const f = parsed.flags;
+  const limit = f.all ? Math.min(100, Number(cfg.limits.reconMax || 100)) : Number(f.limit || cfg.limits.default);
+  let per = 0;
+  if (cmd === 'recon' || cmd === 'run') per += Number(cfg.timeouts.loginMs || 180000) + 15000;
+  if (cmd === 'act' || cmd === 'run') {
+    const create = cfg.adapters.actionTransport === 'browser'
+      ? Number(cfg.timeouts.browserCreateMs || 90000)
+      : Number(cfg.timeouts.createMs || 20000);
+    per += create + Number(cfg.timeouts.precheckMs || 10000) * 2 + 10000;
+  }
+  const computed = Number(cfg.timeouts.commandMs || 120000) + Math.max(1, limit) * per;
+  return Math.min(Number(cfg.timeouts.maxCommandMs || 7200000), Math.max(Number(cfg.timeouts.commandMs || 120000), computed));
+}
+
 async function runCli(argv) {
   const startedAt = now();
   const cleanup = new Cleanup();
@@ -158,7 +176,7 @@ async function runCli(argv) {
       });
     }
 
-    const hardMs = Math.max(1000, Number(parsed.flags.timeoutMs || cfg.timeouts.commandMs));
+    const hardMs = hardTimeoutFor(parsed, cfg);
     bridge = new Bridge(cfg.bridge.file, {
       leaseReconMs: cfg.bridge.leaseReconMs,
       leaseActionMs: cfg.bridge.leaseActionMs,

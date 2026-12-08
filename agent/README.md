@@ -51,7 +51,7 @@ agent/
       chrome.js             diệt Chrome mồ côi + dọn profile tạm
       util.js               spawn/capture/kill tree/JSONL
   test/
-    agent.test.js           28 test offline (không mạng, không Chrome)
+    agent.test.js           33 test offline (không mạng, không Chrome)
 ```
 
 ## Lệnh nhanh

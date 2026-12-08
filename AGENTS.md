@@ -70,7 +70,7 @@ Nếu bước 1–3 lỗi: **dừng**, đọc `error.hint` + snapshot, sửa tay
 | `node agent/bin/cli.js pause --reason "..."` / `resume` | dừng/tiếp | supervisor đọc file này |
 | `node agent/bin/runner.js` | supervisor 24/7 | heartbeat 30s |
 | `node agent/bin/watchdog.js` | giám sát ngoài | `--once` cho cron |
-| `npm run test:agent` | 28 test offline | phải xanh trước khi commit |
+| `npm run test:agent` | 33 test offline | phải xanh trước khi commit |
 
 Flags chung: `--json --offline --data DIR --proxies FILE --config FILE --timeout-ms N --force-lock --allow-concurrent`.
 `--offline` dùng mock adapter, không mạng/Chrome — dùng để test logic.
@@ -112,7 +112,7 @@ Sau MỌI thay đổi: `node --test agent/test/agent.test.js` và `node agent/bi
 
 - `clean --auto` **không VACUUM** khi hệ thống active (chỉ `wal_checkpoint(TRUNCATE)`). VACUUM chỉ chạy khi `pause` + đáo hạn, hoặc `clean --vacuum` thủ công.
 - `clean --auto` diệt Chrome mồ côi có `--user-data-dir` nằm trong `agent/data/tmp` + `--proxy-server=127.0.0.1` + `--remote-debugging-port`; không đụng Chrome cá nhân.
-- `adapters.actionTransport: http` dùng TLS/H2 giả lập Chrome (`agent/src/net/fingerprint.js`). Nếu vẫn lệch fingerprint, đổi sang `browser` để chạy `createReview` ngay trong Chrome (chậm hơn, cần desktop session).
+- `adapters.actionTransport: impit` (mặc định) dùng Chrome TLS thật qua `impit`; `http` là Node OpenSSL + fingerprint giả lập; `browser` chạy `createReview` trong Chrome (chậm hơn, cần desktop session).
 - Cảnh báo cục bộ: `runner.hookCommand: "node agent/bin/alert.js"` → `agent/data/ALERT.json` + beep khi exit 2/3/4 hoặc `PAUSED_NEEDS_HUMAN`.
 - SocksNode: key nằm ở `agent/data/socksnode.json` (gitignored) hoặc env `SOCKSNODE_API_KEY`. Supervisor tự gọi `proxies --action ensure` khi pool sống < `runner.proxyMin` (mặc định 3); không in key ra log. `--action status` xem balance (không tốn GB).
 

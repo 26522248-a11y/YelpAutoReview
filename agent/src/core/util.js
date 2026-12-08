@@ -6,6 +6,8 @@ const crypto = require('crypto');
 const os = require('os');
 
 const now = () => Date.now();
+// Monotonic-ish system uptime in ms. NTP changes wall clock but not uptime.
+const monoNow = () => Math.round(os.uptime() * 1000);
 
 function abortError(code = 'ABORTED', message = 'operation aborted') {
   const e = new Error(message);
@@ -207,11 +209,23 @@ function atomicWrite(file, data, fsMod) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
   fs.writeFileSync(tmp, data);
+  let lastErr = null;
+  for (let i = 0; i < 4; i++) {
+    try {
+      fs.renameSync(tmp, file);
+      return;
+    } catch (e) {
+      lastErr = e;
+      if (!['EBUSY', 'EPERM', 'EACCES', 'EEXIST'].includes(e.code)) break;
+      const sab = new SharedArrayBuffer(4);
+      try { Atomics.wait(new Int32Array(sab), 0, 0, 25 * (i + 1)); } catch (x) { /* ignore */ }
+    }
+  }
   try {
-    fs.renameSync(tmp, file);
-  } catch (e) {
     fs.writeFileSync(file, data);
-    try { fs.unlinkSync(tmp); } catch (x) { /* best effort */ }
+    try { fs.unlinkSync(tmp); } catch (e) { /* ignore */ }
+  } catch (e) {
+    throw lastErr || e;
   }
 }
 
@@ -229,7 +243,7 @@ function parseBool(v, fallback = false) {
 }
 
 module.exports = {
-  now, abortError, sleep, jitter, withTimeout, deadline, Semaphore, RateLimiter,
+  now, monoNow, abortError, sleep, jitter, withTimeout, deadline, Semaphore, RateLimiter,
   SlidingWindow, backoffMs, sha1, sha256, clampInt, truncate, formatBytes,
   ownerId, pidAlive, atomicWrite, parseJson, parseBool,
 };

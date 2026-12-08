@@ -5,8 +5,9 @@
 
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const crypto = require('crypto');
-const { now, sha256, truncate } = require('../core/util');
+const { now, monoNow, sha256, truncate, pidAlive, atomicWrite } = require('../core/util');
 const { redactDeep } = require('../core/redact');
 const { AppError, CODES } = require('../core/errors');
 
@@ -32,6 +33,7 @@ const JSON_COLS = ['payload_json', 'session_json', 'recon_json', 'result_json', 
 const PATCH_COLS = new Set([
   'payload_json', 'session_json', 'recon_json', 'result_json', 'drift_json',
   'error_code', 'error_msg', 'next_run_at', 'lease_owner', 'lease_until',
+  'lease_until_mono', 'lease_boot_id',
   'attempts_recon', 'attempts_action', 'priority',
 ]);
 
@@ -65,9 +67,12 @@ class Bridge {
     this.db = new DatabaseSync(file);
     this.db.exec('PRAGMA journal_mode=WAL');
     this.db.exec('PRAGMA synchronous=NORMAL');
+    this.db.exec('PRAGMA wal_autocheckpoint=1000');
+    this.db.exec('PRAGMA journal_size_limit=67108864');
     this.db.exec(`PRAGMA busy_timeout=${Math.max(1000, Number(opts.busyTimeoutMs || 5000))}`);
     this.db.exec('PRAGMA foreign_keys=ON');
     this.init();
+    this.bootId = this._bootId();
   }
 
   init() {
@@ -83,6 +88,8 @@ class Bridge {
         attempts_action INTEGER NOT NULL DEFAULT 0,
         lease_owner TEXT,
         lease_until INTEGER,
+        lease_until_mono INTEGER,
+        lease_boot_id TEXT,
         next_run_at INTEGER NOT NULL DEFAULT 0,
         payload_json TEXT,
         session_json TEXT,
@@ -110,6 +117,7 @@ class Bridge {
         last_ip TEXT,
         review_count INTEGER NOT NULL DEFAULT 0,
         last_review_at INTEGER,
+        last_action_at INTEGER,
         updated_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS targets (
@@ -147,6 +155,22 @@ class Bridge {
       PRAGMA user_version=1;
     `);
     try { this.db.exec('ALTER TABLE targets ADD COLUMN last_action_at INTEGER'); } catch (e) { /* already migrated */ }
+    try { this.db.exec('ALTER TABLE accounts ADD COLUMN last_action_at INTEGER'); } catch (e) { /* already migrated */ }
+    try { this.db.exec('ALTER TABLE items ADD COLUMN lease_until_mono INTEGER'); } catch (e) { /* already migrated */ }
+    try { this.db.exec('ALTER TABLE items ADD COLUMN lease_boot_id TEXT'); } catch (e) { /* already migrated */ }
+  }
+
+  _bootId() {
+    const file = path.join(path.dirname(this.file), 'boot.json');
+    const uptime = Math.round(os.uptime() * 1000);
+    let cur = null;
+    try { cur = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { cur = null; }
+    // Uptime going backwards by >60s means the host rebooted; old monotonic
+    // deadlines are then meaningless and the boot id must rotate.
+    if (cur && cur.id && Number(cur.uptime) > 0 && uptime + 60000 >= Number(cur.uptime)) return cur.id;
+    const id = crypto.randomBytes(8).toString('hex');
+    try { atomicWrite(file, JSON.stringify({ id, uptime }, null, 1) + '\n'); } catch (e) { /* best effort */ }
+    return id;
   }
 
   close() {
@@ -245,6 +269,19 @@ class Bridge {
 
   getTarget(alias) {
     return this.db.prepare('SELECT * FROM targets WHERE alias=?').get(String(alias)) || null;
+  }
+
+  // Per-account pacing: read-only wait check before create; successful actions
+  // call touchAccountAction so failures do not impose a 24h penalty.
+  accountCooldownWait(email, cooldownMs = 0, jitterMs = 0) {
+    const a = this.db.prepare('SELECT last_action_at FROM accounts WHERE email=?').get(String(email));
+    if (!a) return 0;
+    const wait = Math.max(0, Number(a.last_action_at || 0) + Math.max(0, Number(cooldownMs) || 0) - now());
+    return wait > 0 ? wait + Math.floor(Math.random() * (Math.max(0, Number(jitterMs) || 0) + 1)) : 0;
+  }
+
+  touchAccountAction(email) {
+    try { this.db.prepare('UPDATE accounts SET last_action_at=? WHERE email=?').run(now(), String(email)); } catch (e) { /* ignore */ }
   }
 
   // Per-target pacing: reserve the next action slot atomically. Returns the
@@ -385,12 +422,23 @@ class Bridge {
     for (let tries = 0; tries < 4; tries++) {
       const claimed = this._tx(() => {
         const row = this.db.prepare(`SELECT * FROM items
-          WHERE state IN (?,?) AND next_run_at<=? AND (lease_until IS NULL OR lease_until<?)${accountClause}
+          WHERE state IN (?,?) AND next_run_at<=?
+          AND (
+            lease_until IS NULL
+            OR (lease_boot_id = ? AND lease_until_mono IS NOT NULL AND lease_until_mono < ?)
+            OR ((lease_boot_id IS NULL OR lease_boot_id <> ?) AND lease_until < ?)
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM items x
+            WHERE x.account = items.account AND x.id <> items.id
+              AND x.state IN ('RECON_LOCKED','ACTION_LOCKED')
+              AND (x.lease_until > ? OR (x.lease_boot_id = ? AND x.lease_until_mono > ?))
+          )${accountClause}
           ORDER BY priority DESC, next_run_at ASC, updated_at ASC LIMIT 1`)
-          .get(states[0], states[1], t, t, ...accountArgs);
+          .get(states[0], states[1], t, this.bootId, monoNow(), this.bootId, t, t, this.bootId, monoNow(), ...accountArgs);
         if (!row) return null;
-        const r = this.db.prepare(`UPDATE items SET state=?, lease_owner=?, lease_until=?, ${attemptCol}=${attemptCol}+1, updated_at=?
-          WHERE id=? AND state=?`).run(lock, owner, t + leaseMs, t, row.id, row.state);
+        const r = this.db.prepare(`UPDATE items SET state=?, lease_owner=?, lease_until=?, lease_until_mono=?, lease_boot_id=?, ${attemptCol}=${attemptCol}+1, updated_at=?
+          WHERE id=? AND state=?`).run(lock, owner, t + leaseMs, monoNow() + leaseMs, this.bootId, t, row.id, row.state);
         if (!r.changes) return null;
         return row.id;
       });
@@ -407,6 +455,9 @@ class Bridge {
   }
 
   _transition(id, fromStates, to, patch = {}) {
+    if (Object.prototype.hasOwnProperty.call(patch, 'lease_until') && patch.lease_until === null) {
+      patch = { ...patch, lease_until_mono: null, lease_boot_id: null };
+    }
     const cols = ['state = ?', 'updated_at = ?'];
     const vals = [to, now()];
     for (const [k, v] of Object.entries(patch)) {
@@ -546,14 +597,31 @@ class Bridge {
     });
   }
 
+  _ownerAlive(owner) {
+    const parts = String(owner || '').split(':');
+    if (parts.length < 3) return false;
+    const host = parts.slice(0, parts.length - 2).join(':');
+    const pid = Number(parts[parts.length - 2]);
+    if (host !== os.hostname()) return false;
+    return pidAlive(pid);
+  }
+
   sweep(force = false) {
     const t = now();
     const sql = force
       ? 'SELECT id,state,lease_owner FROM items WHERE lease_until IS NOT NULL'
-      : 'SELECT id,state,lease_owner FROM items WHERE lease_until IS NOT NULL AND lease_until < ?';
-    const rows = force ? this.db.prepare(sql).all() : this.db.prepare(sql).all(t);
+      : `SELECT id,state,lease_owner FROM items WHERE lease_until IS NOT NULL AND (
+           (lease_boot_id = ? AND lease_until_mono IS NOT NULL AND lease_until_mono < ?)
+           OR ((lease_boot_id IS NULL OR lease_boot_id <> ?) AND lease_until < ?)
+         )`;
+    const rows = force
+      ? this.db.prepare(sql).all()
+      : this.db.prepare(sql).all(this.bootId, monoNow(), this.bootId, t);
     let recovered = 0;
     for (const row of rows) {
+      // A wall-clock jump (NTP) must not steal a lease from a live worker on
+      // this host. A genuinely hung worker is still reaped by `clean`/watchdog.
+      if (!force && this._ownerAlive(row.lease_owner)) continue;
       try {
         this._tx(() => {
           if (row.state === 'RECON_LOCKED') {
@@ -576,6 +644,29 @@ class Bridge {
   }
 
   // ---------- reporting ----------
+
+  actionBacklog() {
+    try {
+      return Number(this.db.prepare("SELECT COUNT(*) n FROM items WHERE state IN ('RECON_PASSED','ACTION_RETRY')").get().n || 0);
+    } catch (e) {
+      return 0;
+    }
+  }
+
+  noteLinkAttempt(email, proxyKey) {
+    const key = `link:${String(email)}`;
+    let list = [];
+    try { list = JSON.parse(this.kvGet(key) || '[]'); } catch (e) { list = []; }
+    const cutoff = now() - 24 * 3600e3;
+    list = (Array.isArray(list) ? list : []).filter(x => x && Number(x.at) > cutoff);
+    list.push({ at: now(), proxy: String(proxyKey || '') });
+    this.kvSet(key, JSON.stringify(list.slice(-20)));
+    return list.length;
+  }
+
+  resetLinkAttempts(email) {
+    try { this.db.prepare('DELETE FROM kv WHERE k=?').run(`link:${String(email)}`); } catch (e) { /* ignore */ }
+  }
 
   stats() {
     const t = now();

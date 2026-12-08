@@ -50,8 +50,13 @@ class ActionEngine {
       const live = list.find(x => x && x.state === 'recommended');
       if (live) return { done: true, encid: live.encid || null, verdict: 'already' };
     }
-    // Platform-side check: list this account's reviews and look for the target.
-    // This is the only reliable guard after a create timed out mid-flight.
+    // Platform-side check: only on items that may have been sent before
+    // (retry/recovered lease/dry-run), not on every fresh create. This keeps
+    // the hot path at 1 request instead of 2 extra HTML GETs.
+    const risky = !!item.result
+      || Number(item.attempts_action || 0) > 1
+      || ['LEASE_EXPIRED', 'NETWORK_TIMEOUT', 'RATE_LIMITED', 'SESSION_EXPIRED', 'PROXY_DEAD'].includes(String(item.error_code || ''));
+    if (!risky) return { done: false };
     const mine = await withTimeout(this.adapter.listMyReviews(ctx), this.cfg.timeouts.precheckMs, CODES.NETWORK_TIMEOUT);
     const hit = (Array.isArray(mine) ? mine : []).find(x => x && x.alias === item.target && x.encid);
     if (hit) return { done: true, encid: hit.encid, verdict: 'already' };
@@ -60,8 +65,10 @@ class ActionEngine {
 
   async _pace(item, ctx) {
     const a = this.cfg.action;
+    const accountWait = this.bridge.accountCooldownWait(item.account, a.accountCooldownMs, 0);
+    if (accountWait > 0) return { skip: true, waitMs: accountWait, reason: CODES.ACCOUNT_COOLDOWN };
     const target = this.bridge.reserveTarget(item.target, a.targetCooldownMs, 0);
-    if (target.waitMs > 0) return { skip: true, waitMs: target.waitMs, reason: 'TARGET_COOLDOWN' };
+    if (target.waitMs > 0) return { skip: true, waitMs: target.waitMs, reason: CODES.TARGET_COOLDOWN };
     const px = ctx.proxy ? ctx.proxy() : null;
     const proxyKey = px && px.key ? px.key : 'direct';
     const proxy = this.bridge.reserveProxy(proxyKey, a.proxyCooldownMs, a.proxyJitterMs);
@@ -106,6 +113,7 @@ class ActionEngine {
       const pre = await this._precheck(item, ctx);
       if (pre.done) {
         this.bridge.completeAction(item.id, { verdict: 'already', encid: pre.encid, status: 200, precheck: true, simulated: simulate });
+        this.bridge.touchAccountAction(item.account);
         this.log.info('action_already', { id: item.id, account: item.account });
         return { id: item.id, state: 'ACTION_DONE', code: CODES.OK, verdict: 'already', ms: now() - t0, mutated: false };
       }
@@ -141,12 +149,12 @@ class ActionEngine {
       if (pace.skip) {
         const next = now() + pace.waitMs;
         this.bridge.retryAction(item.id, {
-          code: CODES.TARGET_COOLDOWN,
+          code: pace.reason,
           message: `${pace.reason}: wait ${pace.waitMs}ms`,
           nextRunAt: next,
         });
         this.log.info('action_paced', { id: item.id, reason: pace.reason, waitMs: pace.waitMs });
-        return { id: item.id, state: 'ACTION_RETRY', code: CODES.TARGET_COOLDOWN, ms: now() - t0, mutated: false };
+        return { id: item.id, state: 'ACTION_RETRY', code: pace.reason, ms: now() - t0, mutated: false };
       }
 
       mutated = true;
@@ -167,6 +175,7 @@ class ActionEngine {
         const result = { verdict: res.verdict, encid: res.encid, reviewId: res.encid, status: res.status, code: res.code || null, shape: res.shape };
         this.bridge.completeAction(item.id, result);
         this._bumpAccount(item, res.verdict === 'created');
+        this.bridge.touchAccountAction(item.account);
         this._reportProxy(ctx, true, String(res.status));
         this.log.info('action_done', { id: item.id, account: item.account, alias: item.target, verdict: res.verdict, encid: res.encid });
         return { id: item.id, state: 'ACTION_DONE', code: CODES.OK, verdict: res.verdict, ms: now() - t0, mutated: true };

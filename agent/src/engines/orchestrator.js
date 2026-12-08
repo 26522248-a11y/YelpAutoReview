@@ -38,8 +38,20 @@ class Orchestrator {
       recon: new CircuitBreaker('recon', this.cfg.breaker),
       action: new CircuitBreaker('action', this.cfg.breaker),
     };
+    for (const name of ['recon', 'action']) {
+      try {
+        const raw = this.bridge.kvGet(`breaker:${name}`);
+        if (raw) this.breakers[name].restore(JSON.parse(raw));
+      } catch (e) { /* corrupt state: start clean */ }
+    }
     this.limiter = new RateLimiter(this.cfg.action.ratePerSec, 1);
     this.loginSem = new Semaphore(this.cfg.recon.loginConcurrency);
+  }
+
+  _persistBreakers() {
+    try {
+      for (const name of ['recon', 'action']) this.bridge.kvSet(`breaker:${name}`, JSON.stringify(this.breakers[name].toJSON()));
+    } catch (e) { /* breaker persistence is best effort */ }
   }
 
   _recordError(code) {
@@ -52,6 +64,7 @@ class Orchestrator {
     const ok = (kind === 'recon' && res.state === 'RECON_PASSED' && !res.code)
       || (kind === 'action' && ((res.state === 'ACTION_DONE' && (!res.code || res.code === 'OK')) || (res.simulated && !res.code)));
     this.breakers[kind].record(ok, res.code || (ok ? 'OK' : 'UNKNOWN_ERROR'));
+    this._persistBreakers();
     if (res.drift) {
       this.counters.drift.push({ file: res.drift.file, missing: res.drift.missing, at: res.drift.at });
       if (this.counters.drift.length > 5) this.counters.drift.shift();
@@ -116,6 +129,12 @@ class Orchestrator {
         if (now() >= opts.endAt) { this._stop('timeout'); break; }
         if (kind === 'recon' && this.reconTicks >= opts.reconBudget) break;
         if (kind === 'action' && this.actionCount >= opts.actionBudget) { this._stop('budget'); break; }
+        if (kind === 'recon' && this.activeStages.action && Number(this.cfg.recon.actionWatermark) > 0) {
+          if (this.bridge.actionBacklog() >= Number(this.cfg.recon.actionWatermark)) {
+            await sleep(jitter(this.cfg.timeouts.idlePollMs, 0.4), this.signal || undefined).catch(() => {});
+            continue;
+          }
+        }
         if (!this._reserve(kind, opts)) break;
         if (!breaker.allow()) {
           const remain = Math.max(50, Math.min(1000, (breaker.snapshot().openForMs || 1000)));

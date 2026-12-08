@@ -121,10 +121,20 @@ class Seeder {
     }
 
     const cutoff = now() - COOLDOWN_HOURS * 3600e3;
+    const bridgeAccounts = new Map();
+    for (const r of this.bridge.db.prepare('SELECT email,state,last_review_at FROM accounts').all()) {
+      bridgeAccounts.set(r.email, { state: r.state, lastReviewAt: Number(r.last_review_at || 0) });
+    }
     const pool = [...accounts.values()].filter(a => {
       if (!a.email || !a.pass) return false;
       if (/dead|banned|closed|removed|sai pass/i.test(String(a.state || ''))) return false;
+      if (/needs_email/i.test(String(a.state || ''))) return false;
       if (Number(a.lastReviewAt || 0) > cutoff) return false;
+      const live = bridgeAccounts.get(a.email);
+      if (live) {
+        if (/needs_email|dead|banned|closed|removed/i.test(String(live.state || ''))) return false;
+        if (live.lastReviewAt > cutoff) return false;
+      }
       return true;
     });
     pool.sort((a, b) => {

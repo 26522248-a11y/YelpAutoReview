@@ -16,6 +16,10 @@ const { parse, usageText } = require('../src/cli/args');
 const { redactText, redactDeep, sanitizeHtml, shapeOf } = require('../src/core/redact');
 const { Bridge } = require('../src/state/bridge');
 const { SessionContext } = require('../src/state/session');
+const { monoNow } = require('../src/core/util');
+const { CircuitBreaker } = require('../src/core/breaker');
+const { load: loadConfig } = require('../src/core/config');
+const { Logger } = require('../src/core/log');
 const { isAgentChrome, pruneProfiles, launchStagger, removeProfileDir, isCdpDisconnectError } = require('../src/ops/chrome');
 const { tlsOptions, orderHeaders } = require('../src/net/fingerprint');
 const { YelpAdapter } = require('../src/adapters/yelp');
@@ -144,7 +148,11 @@ test('bridge: idempotent seed, exclusive claim, lease sweep, atomic completion',
     // Simulate a crashed worker: lease expires and the sweeper recovers the row.
     bridge.seedItems([{ account: 'c@d.e', target: 'biz-2', payload: { text: 'another suitable review body text' } }]);
     const leased = bridge.claim('recon', 'w3');
+    // NTP wall-clock jump alone must not steal a live lease.
     bridge.db.prepare('UPDATE items SET lease_until=? WHERE id=?').run(Date.now() - 5000, leased.id);
+    assert.equal(bridge.sweep(), 0);
+    // The monotonic deadline is what actually expires the lease.
+    bridge.db.prepare('UPDATE items SET lease_until_mono=? WHERE id=?').run(monoNow() - 5000, leased.id);
     assert.equal(bridge.sweep(), 1);
     assert.equal(bridge.get(leased.id).state, 'NEW');
   } finally {
@@ -451,6 +459,12 @@ test('platform precheck finds an existing review and skips createReview', () => 
   const itemId = seeded.data.sample[0].id;
   const recon = runCli(['recon', '--offline', '--all', '--data', dir, '--json']);
   assert.equal(recon.status, 0, recon.stdout + recon.stderr);
+  const prep = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    prep.db.prepare("UPDATE items SET error_code='NETWORK_TIMEOUT', attempts_action=2 WHERE id=?").run(itemId);
+  } finally {
+    prep.close();
+  }
   const res = runCli(['act', '--offline', '--rate', '20', '--data', dir, '--json'], {
     env: { AGENT_MOCK_EXISTING: 'biz-1:EXIST-REVIEW-1' },
   });
@@ -506,9 +520,87 @@ test('per-target and per-proxy pacing reserve only one slot', () => {
     const p2 = bridge.reserveProxy('proxy-a', 60000);
     assert.equal(p1.reserved, true);
     assert.ok(p2.waitMs > 0);
+    bridge.upsertAccount({ email: 'pace@example.com', pass: 'x', state: 'valid' });
+    bridge.touchAccountAction('pace@example.com');
+    assert.ok(bridge.accountCooldownWait('pace@example.com', 60000) > 0);
   } finally {
     bridge.close();
   }
+});
+
+test('same account cannot be claimed by two workers at once', () => {
+  const dir = tmpDir('account-lock');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.seedItems([
+      { account: 'same@example.com', target: 'biz-a', payload: { text: 'first valid review text here' } },
+      { account: 'same@example.com', target: 'biz-b', payload: { text: 'second valid review text here' } },
+    ]);
+    const first = bridge.claim('recon', 'w1');
+    const second = bridge.claim('recon', 'w2');
+    assert.ok(first);
+    assert.equal(second, null, 'same account must not be leased twice');
+    assert.equal(bridge.actionBacklog(), 0);
+    bridge.passRecon(first.id, {
+      session: { proxy_url: 'direct://', user_agent: 'ua', cookies: [{ name: 'zss', value: 'x' }], created_at: Date.now(), expires_at: Date.now() + 60000 },
+      facts: { alias: first.target, biz: 'BIZ', rating: 5, text: 'first valid review text here' },
+    });
+    assert.equal(bridge.actionBacklog(), 1);
+    assert.ok(bridge.claim('recon', 'w2'), 'after release, the second item is claimable');
+  } finally {
+    bridge.close();
+  }
+});
+
+test('two magic links mark the account needs_email and quarantine the item', async () => {
+  const dir = tmpDir('linkcap');
+  seed(dir, 1);
+  const first = runCli(['recon', '--offline', '--limit', '1', '--data', dir, '--json'], { env: { AGENT_MOCK_LINK: '1' } });
+  assert.equal(first.status, 4, first.stdout + first.stderr);
+  let status = runCli(['status', '--data', dir, '--json']);
+  assert.equal(status.json.data.counts.RECON_FAILED, 1);
+  await new Promise(resolve => setTimeout(resolve, 1200));
+  const second = runCli(['recon', '--offline', '--limit', '1', '--data', dir, '--json'], { env: { AGENT_MOCK_LINK: '1' } });
+  assert.equal(second.status, 0, second.stdout + second.stderr);
+  status = runCli(['status', '--data', dir, '--json']);
+  assert.equal(status.json.data.counts.QUARANTINE, 1);
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    assert.equal(bridge.getAccount('user1@example.com').state, 'needs_email');
+  } finally {
+    bridge.close();
+  }
+});
+
+test('config forces leases above login/create timeouts', () => {
+  const cfg = loadConfig({ dataDir: tmpDir('cfg-lease') });
+  assert.ok(cfg.bridge.leaseReconMs >= cfg.timeouts.loginMs + 60000);
+  assert.ok(cfg.bridge.leaseActionMs >= Math.max(cfg.timeouts.createMs, cfg.timeouts.browserCreateMs) + 60000);
+  assert.equal(cfg.adapters.actionTransport, 'impit');
+});
+
+test('logger rotation lock prevents a multi-process rename race', () => {
+  const dir = tmpDir('loglock');
+  const logger = new Logger({ dir, maxBytes: 120, keep: 2, level: 'info' });
+  assert.ok(logger.file);
+  const lock = `${logger.file}.rotate.lock`;
+  fs.writeFileSync(lock, 'held');
+  assert.doesNotThrow(() => logger.info('big_event', { value: 'x'.repeat(400) }));
+  assert.equal(fs.existsSync(lock), true, 'foreign lock must not be deleted');
+  fs.unlinkSync(lock);
+  assert.doesNotThrow(() => logger.info('rotate_now', { value: 'y'.repeat(400) }));
+});
+
+test('circuit breaker state survives a process restart', () => {
+  const first = new CircuitBreaker('action', { window: 3, minSamples: 3, errorRate: 0.5, baseMs: 1000 });
+  first.record(false, 'NETWORK_TIMEOUT');
+  first.record(false, 'NETWORK_TIMEOUT');
+  first.record(false, 'NETWORK_TIMEOUT');
+  assert.equal(first.state, 'OPEN');
+  const second = new CircuitBreaker('action', { window: 3, minSamples: 3, errorRate: 0.5 });
+  second.restore(JSON.parse(JSON.stringify(first.toJSON())));
+  assert.equal(second.state, 'OPEN');
+  assert.equal(second.snapshot().samples, 3);
 });
 
 test('SocksNode ensure fetches once, dedupes, and never leaks the key', async () => {
