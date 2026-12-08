@@ -1,4 +1,4 @@
-# Single configuration file for the agent pipeline, supervisor and watchdog.
+# Single configuration file for the agent pipeline, daemon and watchdog.
 # Secrets never live here: accounts/proxies are separate files (gitignored).
 # The CLI reads the `agent:` block; runner/watchdog read the `runner:`,
 # `telemetry:` and `watchdog:` blocks. Env overrides: AGENT_DATA, AGENT_PROXIES,
@@ -30,6 +30,7 @@ agent:
     leaseReconMs: 240000            # must exceed loginMs + 60s
     leaseActionMs: 240000           # must exceed create/browser create + 60s
     sweepMs: 5000
+    outboxMax: 1000
   recon:
     concurrency: 6
     maxAttempts: 3
@@ -74,6 +75,7 @@ agent:
     level: info
     maxBytes: 5242880
     keepFiles: 4
+    maxTotalBytes: 209715200
   snapshot:
     maxBytes: 200000
     maxNodes: 600
@@ -87,6 +89,7 @@ agent:
     snapshotsDays: 7
     archiveDoneDays: 30
     archiveQuarantineDays: 60
+    backupKeep: 7
   legacy:
     dir: null                        # null -> YAR_DATA > autoreview/data > ../YelpAutoReview/data
     syncReview: false
@@ -100,6 +103,24 @@ agent:
   socksnode:
     baseUrl: https://socksnode.com/api/v1
     cooldownSec: 600
+
+  daemon:
+    host: 127.0.0.1
+    port: 4789
+    maxReconSlots: 8
+    maxActionSlots: 4
+    adaptive: true
+    lagMaxMs: 250
+    heapMaxMb: 600
+    history: 120
+    minFreeGb: 2.0
+
+  alerting:
+    enabled: false                  # tokens via env, never in git
+    webhookEnv: AGENT_WEBHOOK_URL
+    telegramTokenEnv: AGENT_TELEGRAM_BOT_TOKEN
+    telegramChatEnv: AGENT_TELEGRAM_CHAT_ID
+    dedupeSec: 900
 
 runner:
   intervalSec: 60                   # idle poll / loop cadence
@@ -126,14 +147,21 @@ runner:
   hookTimeoutSec: 30
   # First real run MUST keep this false: no automatic parser patching.
   autoFix: false
+  backupHour: 2                  # VACUUM INTO daily backup
+  recycleDay: 0                  # weekly graceful recycle (0=Sunday)
+  recycleHour: 4
+  shutdownGraceSec: 90
 
 telemetry:
   enabled: true
-  intervalSec: 60
+  intervalSec: 300
 
 watchdog:
   checkIntervalSec: 30
   staleAfterSec: 180                # heartbeat older than this = hung
   killGraceSec: 10
   restartDelaySec: 5
+  restartBaseSec: 5                 # exponential restart backoff
+  restartMaxSec: 600
   maxRestartsPerHour: 5
+  stableAfterSec: 300               # reset backoff after stable heartbeat

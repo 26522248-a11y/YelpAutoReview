@@ -46,7 +46,7 @@ class Logger {
     const day = dayKey(util.now());
     if (day !== this._day) { this._open(); return; }
     if (this._size + nextLen <= this.maxBytes) return;
-    // Cross-process rotation lock: supervisor/CLI/status may write the same
+    // Cross-process rotation lock: daemon/CLI/status may write the same
     // daily file. If another process is rotating, append to the current file
     // instead of racing renames.
     const lock = `${this.file}.rotate.lock`;

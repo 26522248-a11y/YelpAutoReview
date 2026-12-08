@@ -181,6 +181,7 @@ async function runCli(argv) {
       leaseReconMs: cfg.bridge.leaseReconMs,
       leaseActionMs: cfg.bridge.leaseActionMs,
       busyTimeoutMs: cfg.timeouts.dbBusyMs,
+      outboxMax: cfg.bridge.outboxMax,
     });
     forensics = new Forensics({
       dir: cfg.snapshot.dir,

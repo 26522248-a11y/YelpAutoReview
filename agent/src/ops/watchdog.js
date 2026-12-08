@@ -17,7 +17,29 @@ class Watchdog {
     this.once = !!opts.once;
     this.stopping = false;
     this.lock = null;
+    this.stateFile = path.join(this.ops.dataDir, 'watchdog-state.json');
     this.restarts = [];
+    this.flapCount = 0;
+    this.lastSpawnAt = 0;
+    this.suppressUntil = 0;
+    this._loadState();
+  }
+
+  _loadState() {
+    const s = U.readJson(this.stateFile, {}) || {};
+    this.restarts = Array.isArray(s.restarts) ? s.restarts : [];
+    this.flapCount = Number(s.flapCount || 0);
+    this.lastSpawnAt = Number(s.lastSpawnAt || 0);
+    this.suppressUntil = Number(s.suppressUntil || 0);
+  }
+
+  _saveState() {
+    U.writeJson(this.stateFile, {
+      restarts: this.restarts.slice(-100),
+      flapCount: this.flapCount,
+      lastSpawnAt: this.lastSpawnAt,
+      suppressUntil: this.suppressUntil,
+    });
   }
 
   _log(event, data) {
@@ -57,14 +79,32 @@ class Watchdog {
 
   _canRestart() {
     this.restarts = this.restarts.filter(t => now() - t < 3600e3);
-    return this.restarts.length < Math.max(1, Number(this.ops.watchdog.maxRestartsPerHour || 5));
+    if (now() < this.suppressUntil) return false;
+    if (this.restarts.length < Math.max(1, Number(this.ops.watchdog.maxRestartsPerHour || 5))) return true;
+    this.suppressUntil = now() + 30 * 60e3;
+    this._saveState();
+    return false;
+  }
+
+  _restartDelayMs() {
+    const base = Math.max(1, Number(this.ops.watchdog.restartBaseSec || 5));
+    const max = Math.max(base, Number(this.ops.watchdog.restartMaxSec || 600));
+    // Flapping = previous child died before it could stay healthy.
+    const stableMs = Math.max(10, Number(this.ops.watchdog.stableAfterSec || 300)) * 1000;
+    if (this.lastSpawnAt && now() - this.lastSpawnAt < stableMs) this.flapCount++;
+    else this.flapCount = 0;
+    const delay = Math.min(max, base * Math.pow(2, Math.min(10, this.flapCount)));
+    this._saveState();
+    return Math.round((delay * (0.85 + Math.random() * 0.3)) * 1000);
   }
 
   _spawnRunner() {
     this.restarts.push(now());
+    this.lastSpawnAt = now();
+    this._saveState();
     this._releaseStaleAgentLock();
     try { fs.unlinkSync(this.ops.runner.pidFile); } catch (e) { /* not present */ }
-    const child = spawn(process.execPath, [this.ops.runner.runnerEntry], {
+    const child = spawn(process.execPath, [this.ops.watchdog.entry || path.join(__dirname, '..', '..', 'bin', 'daemon.js')], {
       cwd: ROOT,
       env: { ...process.env, AGENT_SUPERVISED: '1' },
       detached: true,
@@ -72,7 +112,7 @@ class Watchdog {
       windowsHide: true,
     });
     child.unref();
-    this._log('runner_spawned', { pid: child.pid, restartsPerHour: this.restarts.length });
+    this._log('runner_spawned', { pid: child.pid, restartsPerHour: this.restarts.length, flapCount: this.flapCount });
     return child.pid;
   }
 
@@ -94,6 +134,11 @@ class Watchdog {
 
     if (alive && age <= staleMs) {
       this._log('healthy', { pid: info.pid, ageSec: Math.round(age / 1000) });
+      const startedAt = Date.parse((info.raw && info.raw.startedAt) || '') || 0;
+      if (startedAt && now() - startedAt > Math.max(60, Number(this.ops.watchdog.stableAfterSec || 300)) * 1000 && this.flapCount > 0) {
+        this.flapCount = 0;
+        this._saveState();
+      }
       return { action: 'none', pid: info.pid, ageSec: Math.round(age / 1000) };
     }
 
@@ -119,6 +164,12 @@ class Watchdog {
       return { action: 'suppressed', restarts: this.restarts.length };
     }
 
+    const delay = this._restartDelayMs();
+    if (delay > 0) {
+      this._log('restart_backoff', { delayMs: delay, flapCount: this.flapCount });
+      await U.sleep(delay);
+      if (this.stopping) return { action: 'stopped' };
+    }
     const pid = this._spawnRunner();
     await U.sleep(Math.max(1000, Number(this.ops.watchdog.restartDelaySec || 5) * 1000));
     return { action: 'restarted', pid };

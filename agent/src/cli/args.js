@@ -34,6 +34,11 @@ const COMMANDS = {
     flags: {},
     positional: 0,
   },
+  health: {
+    summary: 'daemon health endpoint (falls back to SQLite status)',
+    flags: {},
+    positional: 0,
+  },
   inspect: {
     summary: 'show compact items or the latest drift snapshot',
     flags: {
@@ -151,7 +156,7 @@ const COMMANDS = {
     mutating: true,
   },
   pause: {
-    summary: 'stop the supervisor from claiming work (agent/human switch)',
+    summary: 'stop the daemon from claiming work (agent/human switch)',
     flags: { reason: { type: 'string' } },
     positional: 0,
   },

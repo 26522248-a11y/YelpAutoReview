@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 'use strict';
-// Local alert hook for the supervisor. Writes a redacted ALERT.json/ALERT.jsonl
+// Local alert hook for the daemon. Writes a redacted ALERT.json/ALERT.jsonl
 // and plays a short console beep on Windows. No network, no secrets.
 
 const fs = require('fs');
@@ -31,10 +31,10 @@ function atomicWrite(file, text) {
     const tmp = `${file}.tmp-${process.pid}`;
     fs.writeFileSync(tmp, text);
     fs.renameSync(tmp, file);
-  } catch (e) { /* alerting must never crash the supervisor */ }
+  } catch (e) { /* alerting must never crash the daemon */ }
 }
 
-function main() {
+async function main() {
   const dir = dataDir();
   const summary = parseSummary(process.env.AGENT_SUMMARY);
   const record = {
@@ -58,6 +58,11 @@ function main() {
 
   process.stderr.write(`[ALERT] ${safe.event} code=${safe.code || '-'} exit=${safe.exit == null ? '-' : safe.exit} -> ${path.join(dir, 'ALERT.json')}\n`);
 
+  try {
+    const cfg = require(path.join(__dirname, '..', 'src', 'core', 'config')).load({ dataDir: dir });
+    await require(path.join(__dirname, '..', 'src', 'ops', 'notify')).send(cfg, safe.event, safe);
+  } catch (e) { /* remote alert is optional */ }
+
   if (process.platform === 'win32' && process.env.AGENT_ALERT_SILENT !== '1') {
     try {
       const child = spawn('powershell.exe', [
@@ -70,4 +75,4 @@ function main() {
   return 0;
 }
 
-process.exitCode = main();
+main().then(code => { process.exitCode = code; }).catch(() => { process.exitCode = 1; });

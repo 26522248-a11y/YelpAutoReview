@@ -36,6 +36,7 @@ const DEFAULTS = {
     leaseReconMs: 120000,
     leaseActionMs: 180000,
     sweepMs: 5000,
+    outboxMax: 1000,
   },
   recon: { concurrency: 6, maxAttempts: 3, loginConcurrency: 1, sessionTtlMs: 1800000, proxyTtlSec: 1800, tz: 'America/Chicago', actionWatermark: 4, linkMaxAttempts: 2 },
   action: { concurrency: 2, ratePerSec: 0.8, maxAttempts: 4, retryBaseMs: 1500, retryMaxMs: 120000, browserConcurrency: 1, targetCooldownMs: 300000, accountCooldownMs: 86400000, proxyCooldownMs: 750, proxyJitterMs: 750, proxyMaxWaitMs: 5000 },
@@ -52,9 +53,9 @@ const DEFAULTS = {
   },
   breaker: { window: 20, minSamples: 8, errorRate: 0.25, baseMs: 2000, maxMs: 120000, halfOpenProbes: 1 },
   worker: { recycleAfter: 40 },
-  log: { level: 'info', maxBytes: 5 * 1024 * 1024, keepFiles: 4 },
+  log: { level: 'info', maxBytes: 5 * 1024 * 1024, keepFiles: 4, maxTotalBytes: 200 * 1024 * 1024 },
   snapshot: { maxBytes: 200000, maxNodes: 600, keep: 40 },
-  retention: { eventsDays: 30, runsDays: 90, vacuumDays: 7, chromeCacheHours: 24, chromeProfileHours: 6, snapshotsDays: 7, archiveDoneDays: 30, archiveQuarantineDays: 60 },
+  retention: { eventsDays: 30, runsDays: 90, vacuumDays: 7, chromeCacheHours: 24, chromeProfileHours: 6, snapshotsDays: 7, archiveDoneDays: 30, archiveQuarantineDays: 60, backupKeep: 7 },
   legacy: {
     dir: null,            // null -> env YAR_DATA > autoreview/data > sibling YelpAutoReview/data
     syncReview: false,    // agent mode never writes to the legacy Sheet DB by default
@@ -69,6 +70,24 @@ const DEFAULTS = {
   socksnode: {
     baseUrl: 'https://socksnode.com/api/v1',
     cooldownSec: 600,
+  },
+  daemon: {
+    host: '127.0.0.1',
+    port: 4789,
+    maxReconSlots: 8,
+    maxActionSlots: 4,
+    adaptive: true,
+    lagMaxMs: 250,
+    heapMaxMb: 600,
+    history: 120,
+    minFreeGb: 2.0,
+  },
+  alerting: {
+    enabled: false,
+    webhookEnv: 'AGENT_WEBHOOK_URL',
+    telegramTokenEnv: 'AGENT_TELEGRAM_BOT_TOKEN',
+    telegramChatEnv: 'AGENT_TELEGRAM_CHAT_ID',
+    dedupeSec: 900,
   },
 };
 
@@ -177,6 +196,7 @@ function load(opts = {}) {
   cfg.heartbeatFile = path.join(cfg.dataDir, 'heartbeat.json');
   cfg.pidFile = path.join(cfg.dataDir, 'runner.pid');
   cfg.telemetryFile = path.join(cfg.dataDir, 'telemetry.jsonl');
+  cfg.controlTokenFile = path.join(cfg.dataDir, 'control.token');
   cfg.alertsFile = path.join(cfg.dataDir, 'alerts.json');
   cfg.agentLoopFile = path.join(cfg.dataDir, 'agent-loop.json');
   cfg.targetsCache = path.join(cfg.dataDir, 'targets.json');
@@ -248,9 +268,22 @@ const OPS_DEFAULTS = {
     proxyCount: 3,
     proxyProtocol: 'http',
     proxyCountry: 'us',
+    backupHour: 2,
+    recycleDay: 0,
+    recycleHour: 4,
+    shutdownGraceSec: 90,
   },
-  telemetry: { enabled: true, intervalSec: 60 },
-  watchdog: { checkIntervalSec: 30, staleAfterSec: 180, killGraceSec: 10, restartDelaySec: 5, maxRestartsPerHour: 5 },
+  telemetry: { enabled: true, intervalSec: 300 },
+  watchdog: {
+    checkIntervalSec: 30,
+    staleAfterSec: 180,
+    killGraceSec: 10,
+    restartDelaySec: 5,
+    restartBaseSec: 5,
+    restartMaxSec: 600,
+    maxRestartsPerHour: 5,
+    stableAfterSec: 300,
+  },
 };
 
 function loadOps(opts = {}) {
@@ -269,7 +302,7 @@ function loadOps(opts = {}) {
   const dataDir = agentCfg.dataDir || path.join('agent', 'data');
   ops.dataDir = path.isAbsolute(dataDir) ? dataDir : path.resolve(ROOT, dataDir);
   ops.runner.entry = path.join(AGENT_ROOT, 'bin', 'cli.js');
-  ops.runner.runnerEntry = path.join(AGENT_ROOT, 'bin', 'runner.js');
+  ops.watchdog.entry = path.join(AGENT_ROOT, 'bin', 'daemon.js');
   ops.runner.heartbeatFile = path.join(ops.dataDir, 'heartbeat.json');
   ops.runner.pidFile = path.join(ops.dataDir, 'runner.pid');
   ops.runner.pauseFile = path.join(ops.dataDir, 'PAUSED');

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Compatibility launcher for the 24/7 supervisor.
+"""Compatibility launcher for the long-lived daemon.
 
-The supervisor is implemented in Node (agent/src/ops/supervisor.js) because the
+The daemon is implemented in Node (agent/src/ops/daemon.js) because the
 pipeline, SQLite bridge and CLI are Node-native and the production host has no
 Python runtime. This file exists so systemd/NSSM templates can use the
 canonical `runner.py` name; it execs the Node entry point with the same argv.
@@ -12,7 +12,7 @@ import shutil
 import sys
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
-SCRIPT = os.path.join(ROOT, "agent", "bin", "runner.js")
+SCRIPT = os.path.join(ROOT, "agent", "bin", "daemon.js")
 
 
 def main() -> int:

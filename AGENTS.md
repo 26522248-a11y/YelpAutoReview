@@ -7,7 +7,7 @@
 
 Hai tầng tách rời qua SQLite WAL (`agent/data/bridge.db`):
 `Recon` (login/validate session + resolve target, read-only) → `Action` (post review, chậm, có rate limit).
-Supervisor (`agent/bin/runner.js`) chạy batch 24/7; watchdog (`agent/bin/watchdog.js`) kill/restart khi treo.
+Long-lived daemon (`agent/bin/daemon.js`) chạy 24/7 với continuous slot pool; watchdog (`agent/bin/watchdog.js`) kill/restart khi treo.
 CLI là giao diện duy nhất cho agent. Không có prompt, không có stdin, không có "yes/no".
 
 ## 2. Luật cứng
@@ -38,12 +38,12 @@ node agent/bin/cli.js run --limit 1 --json           # phải exit 0
 node agent/bin/cli.js inspect --state ACTION_DONE --limit 1 --json
 # đối chiếu review trên Yelp (đúng biz/rating/text, không bị lọc ngay)
 
-# 4) chỉ khi (2)+(3) sạch mới bật supervisor
-node agent/bin/runner.js
+# 4) chỉ khi (2)+(3) sạch mới bật daemon
+node agent/bin/daemon.js
 node agent/bin/watchdog.js
 ```
 
-Nếu bước 1–3 lỗi: **dừng**, đọc `error.hint` + snapshot, sửa tay, test, rồi làm lại từ (1). Không bật `runner.js` khi chưa qua (3).
+Nếu bước 1–3 lỗi: **dừng**, đọc `error.hint` + snapshot, sửa tay, test, rồi làm lại từ (1). Không bật `daemon.js` khi chưa qua (3).
 
 ## 3. Bảng lệnh
 
@@ -67,10 +67,11 @@ Nếu bước 1–3 lỗi: **dừng**, đọc `error.hint` + snapshot, sửa tay
 | `node agent/bin/cli.js proxies --action ensure --json` | tự lấy proxy khi pool < min | tốn bandwidth API |
 | `node agent/bin/cli.js proxies --action fetch --count 3 --json` | lấy thêm proxy | dùng `--dry-run` trước |
 | `node agent/bin/alert.js` | hook cảnh báo cục bộ | ghi `ALERT.json` + beep Windows |
-| `node agent/bin/cli.js pause --reason "..."` / `resume` | dừng/tiếp | supervisor đọc file này |
-| `node agent/bin/runner.js` | supervisor 24/7 | heartbeat 30s |
+| `node agent/bin/cli.js pause --reason "..."` / `resume` | dừng/tiếp | daemon nhận qua control port |
+| `node agent/bin/daemon.js` | **long-lived daemon 24/7** | 1 SQLite, 1 pool, continuous slots |
+| `node agent/bin/cli.js health --json` | health daemon nóng | fallback SQLite nếu daemon tắt |
 | `node agent/bin/watchdog.js` | giám sát ngoài | `--once` cho cron |
-| `npm run test:agent` | 33 test offline | phải xanh trước khi commit |
+| `npm run test:agent` | 39 test offline | phải xanh trước khi commit |
 
 Flags chung: `--json --offline --data DIR --proxies FILE --config FILE --timeout-ms N --force-lock --allow-concurrent`.
 `--offline` dùng mock adapter, không mạng/Chrome — dùng để test logic.
@@ -104,7 +105,9 @@ Flags chung: `--json --offline --data DIR --proxies FILE --config FILE --timeout
 | Timeout/backoff/rate/concurrency | `agent/src/engines/orchestrator.js` + `config.yaml` |
 | Log/redaction/snapshot | `agent/src/core/{log,redact,forensics,cpu}.js` |
 | CLI/flags/exit code | `agent/src/cli/{args,commands,context,output}.js` |
-| Supervisor/watchdog | `agent/src/ops/{supervisor,watchdog}.js` |
+| Daemon/watchdog | `agent/src/ops/{daemon,watchdog}.js` |
+| Long-lived daemon/control | `agent/src/ops/{daemon,control,outbox,notify,maintenance}.js` |
+| Continuous slots | `agent/src/engines/daemonEngine.js` |
 
 Sau MỌI thay đổi: `node --test agent/test/agent.test.js` và `node agent/bin/cli.js run --offline --limit 2 --dry-run --json`.
 
@@ -114,7 +117,7 @@ Sau MỌI thay đổi: `node --test agent/test/agent.test.js` và `node agent/bi
 - `clean --auto` diệt Chrome mồ côi có `--user-data-dir` nằm trong `agent/data/tmp` + `--proxy-server=127.0.0.1` + `--remote-debugging-port`; không đụng Chrome cá nhân.
 - `adapters.actionTransport: impit` (mặc định) dùng Chrome TLS thật qua `impit`; `http` là Node OpenSSL + fingerprint giả lập; `browser` chạy `createReview` trong Chrome (chậm hơn, cần desktop session).
 - Cảnh báo cục bộ: `runner.hookCommand: "node agent/bin/alert.js"` → `agent/data/ALERT.json` + beep khi exit 2/3/4 hoặc `PAUSED_NEEDS_HUMAN`.
-- SocksNode: key nằm ở `agent/data/socksnode.json` (gitignored) hoặc env `SOCKSNODE_API_KEY`. Supervisor tự gọi `proxies --action ensure` khi pool sống < `runner.proxyMin` (mặc định 3); không in key ra log. `--action status` xem balance (không tốn GB).
+- SocksNode: key nằm ở `agent/data/socksnode.json` (gitignored) hoặc env `SOCKSNODE_API_KEY`. Daemon tự gọi `proxies --action ensure` khi pool sống < `runner.proxyMin` (mặc định 3); không in key ra log. `--action status` xem balance (không tốn GB).
 
 ## 6. Quy trình tự sửa lỗi (bắt buộc, 4 bước)
 
@@ -133,7 +136,7 @@ git reset --hard HEAD
 ```
 
 Chỉ khi exit 0 mới được chạy thật `act --limit 1 --json`.
-**Loop breaker:** tối đa 2 lần tự sửa cùng một mã lỗi trong 1 giờ. Lần thứ 3 → `pause --reason "loop breaker"` và báo người vận hành. Supervisor tự tạo `PAUSED_NEEDS_HUMAN` sau 2 lần `SCHEMA_DRIFT` trong 1 giờ.
+**Loop breaker:** tối đa 2 lần tự sửa cùng một mã lỗi trong 1 giờ. Lần thứ 3 → `pause --reason "loop breaker"` và báo người vận hành. Daemon tự tạo `PAUSED_NEEDS_HUMAN` sau 2 lần `SCHEMA_DRIFT` trong 1 giờ.
 **Lần chạy thật đầu tiên:** `runner.autoFix: false` (mặc định). Drift chỉ tạo `PAUSED_NEEDS_HUMAN` + `ALERT.json`, **không tự gọi hook sửa code**. Bật `autoFix: true` chỉ sau khi batch thật 1 item đã pass.
 
 ## 7. Sửa `SCHEMA_DRIFT` (quy trình chuẩn)

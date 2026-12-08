@@ -12,13 +12,13 @@ Phiên bản: 1.0 (2026-12-08). Mã nguồn: `agent/`. Cấu hình: `config.yaml
                   └───────────────┬───────────────────────────────┬──────────────────────┘
                                   │                               │
                  ┌────────────────▼───────────────┐   ┌───────────▼──────────────────────┐
-                 │ Watchdog (process riêng)        │   │ Supervisor 24/7                  │
-                 │ • heartbeat > 180s = treo       │   │ • preflight (doctor)             │
-                 │ • kill process tree (Chrome)    │   │ • inbox watcher                  │
-                 │ • xoá lock chết, spawn lại      │   │ • clean --auto hằng ngày         │
-                 │ • giới hạn restart/giờ          │   │ • hook cục bộ khi exit 2/3/4     │
+                 │ Watchdog (process riêng)        │   │ Long-lived daemon 24/7                  │
+                 │ • heartbeat > 180s = treo       │   │ • 1 SQLite WAL + 1 slot pool      │
+                 │ • kill process tree (Chrome)    │   │ • outbox + maintenance + backup   │
+                 │ • xoá lock chết, spawn lại      │   │ • control HTTP 127.0.0.1:4789     │
+                 │ • giới hạn restart/giờ          │   │ • adaptive slots + telemetry      │
                  └────────────────┬───────────────┘   └───────────┬──────────────────────┘
-                                  │ spawn                         │ spawn batch (--json)
+                                  │ spawn                         │ engine trực tiếp   
                                   └───────────────┬───────────────┘
                                                   ▼
                                     CLI nguyên tử (agent/bin/cli.js)
@@ -116,31 +116,32 @@ Ví dụ envelope drift:
 
 ---
 
-## 5. Supervisor + Watchdog
+## 5. Long-lived Daemon + Watchdog
 
-**Supervisor** (`agent/bin/runner.js`)
-- Preflight `doctor --json` trước batch đầu; fail → exit 1, watchdog restart có giới hạn.
-- Vòng lặp: reload config (mtime) → kiểm pause → quét `inbox/*.txt` → `status` → maintenance → `run --limit N --json`.
-- Exit 0: reset failure streak; mốc mỗi 25 action → hook.
-- Exit 2: backoff `60s × 2^n` (trần 30 phút), hook có dedup 15 phút.
-- Exit 3: ghi `agent-loop.json`; lần 1 gọi hook; lần 2 trong 1 giờ → `PAUSED_NEEDS_HUMAN`.
-- Exit 4: hook dedup, backoff.
-- Exit 1: `PAUSED_NEEDS_HUMAN` ngay (config sai không tự khỏi).
-- Heartbeat JSON mỗi 30s; telemetry RSS/CPU/handles/throughput mỗi 60s.
-- Graceful: SIGINT/SIGTERM → kill child tree (grace 10s) → `clean --dry-run` (checkpoint WAL) → xoá pid.
+**Daemon** (gent/bin/daemon.js + gent/src/ops/daemon.js)
+- 1 process, 1 SQLite WAL connection, 1 continuous slot pool cho cả Recon và Action.
+- Mỗi slot claim item kế tiếp ngay khi rảnh; task chậm chỉ chiếm slot của nó.
+- Adaptive concurrency: giảm slot khi event-loop lag/heap vượt ngưỡng, tăng lại sau 60s ổn định.
+- Control HTTP W.0.0.1:4789: /health /status /metrics /pause /resume /stop /reload; ghi state kèm X-Control-Token.
+- Outbox: ACTION_DONE ghi outbox trong cùng transaction; worker riêng retry, lỗi sync không rollback trạng thái.
+- Maintenance: PRAGMA optimize, quick_check, VACUUM INTO backup hằng ngày, prune backup, gzip/cap log.
+- Disk guard 60s: dưới daemon.minFreeGb → pause + PAUSED_NEEDS_HUMAN; hồi phục thì resume.
+- Telemetry 5 phút: RSS, heap, event-loop lag, DB/WAL size, disk free, p50/p95/p99.
+- Graceful stop: ngừng claim → chờ in-flight tối đa unner.shutdownGraceSec (mặc định 90s) → outbox flush → WAL checkpoint → đóng DB.
+- Hot-reload /reload: validate config mới trước, lỗi thì giữ nguyên config cũ.
 
-**Watchdog** (`agent/bin/watchdog.js`)
-- Singleton lock `watchdog.lock`; vòng 30s.
-- Heartbeat cũ >180s hoặc pid chết → `taskkill /T /F` (Windows) / kill group (POSIX) → xoá `agent.lock` chết → spawn runner detached.
-- Không restart nếu không có pid file và heartbeat `state=stopped` (tôn trọng lệnh dừng của người).
+**Watchdog** (gent/bin/watchdog.js)
+- Singleton lock watchdog.lock; vòng 30s.
+- Heartbeat cũ >180s hoặc pid chết → 	askkill /T /F (Windows) / kill group (POSIX) → xoá gent.lock chết → spawn daemon detached.
+- Không restart nếu không có pid file và heartbeat state=stopped (tôn trọng lệnh dừng của người).
 - Giới hạn 5 restart/giờ; vượt → log, chờ (tránh loop).
-- `--once` để chạy bằng cron/Task Scheduler.
+- --once để chạy bằng cron/Task Scheduler.
 
 ---
 
 ## 6. Bảo trì dài hạn
 
-`clean --auto` (supervisor gọi mỗi ngày sau `maintenanceHour`):
+`clean --auto` (daemon gọi mỗi ngày sau `maintenanceHour`):
 1. Sweep toàn bộ lease còn lại (an toàn vì đang giữ lock).
 2. Xoá events > 30 ngày, runs > 90 ngày.
 3. Xoá snapshot drift > 7 ngày hoặc vượt 20 file.
@@ -161,10 +162,10 @@ Ví dụ envelope drift:
 | 4 | 12–16 | `net/pool.js` (h2/keep-alive), API-first adapter, `core/cpu.js`, hard timeouts, worker recycle + watchdog kill tree |
 | 5 | 17–19 | `core/schema.js`, `core/errors.js`, `core/forensics.js` |
 | 6 | 20–23 | `cli/args.js`, `cli/output.js`, `core/errors.js`/exit, `core/redact.js` |
-| 7 | 24–29 | `ops/supervisor.js` (hook, loop breaker), `AGENTS.md`, `HANDOFF.md` |
+| 7 | 24–29 | `ops/daemon.js` (hook, loop breaker, control), `AGENTS.md`, `HANDOFF.md` |
 | 8 | 30–34 | `ops/watchdog.js`, signal/hot-reload, inbox watcher, `clean --auto`, `doctor` + telemetry |
 
-Ghi chú: **remote alerting (Telegram/Discord) đã bỏ theo yêu cầu**; thay bằng hook cục bộ (`runner.hookCommand`), log, và `PAUSED_NEEDS_HUMAN`.
+Ghi chú: **remote alerting là opt-in qua env** (`AGENT_WEBHOOK_URL`, `AGENT_TELEGRAM_*`); mặc định chỉ hook cục bộ (`runner.hookCommand`), log, và `PAUSED_NEEDS_HUMAN`.
 
 ---
 
@@ -207,19 +208,19 @@ Chạy 24/7:
 
 ```powershell
 # console
-node agent/bin/runner.js
+node agent/bin/daemon.js
 node agent/bin/watchdog.js
 
 # Windows Task Scheduler (2 task, chạy khi logon)
-schtasks /create /tn "AgentRunner"  /tr "node C:\Users\Administrator\yelp-VPS1-test\agent\bin\runner.js"   /sc onlogon /rl highest /f
+schtasks /create /tn "AgentDaemon"  /tr "node C:\Users\Administrator\yelp-VPS1-test\agent\bin\daemon.js"   /sc onlogon /rl highest /f
 schtasks /create /tn "AgentWatchdog" /tr "node C:\Users\Administrator\yelp-VPS1-test\agent\bin\watchdog.js" /sc minute /mo 5 /rl highest /f
 ```
 
 NSSM:
 
 ```powershell
-nssm install AgentRunner   "C:\Program Files\nodejs\node.exe" "agent\bin\runner.js"
-nssm set AgentRunner AppDirectory "C:\Users\Administrator\yelp-VPS1-test"
+nssm install AgentDaemon   "C:\Program Files\nodejs\node.exe" "agent\bin\daemon.js"
+nssm set AgentDaemon AppDirectory "C:\Users\Administrator\yelp-VPS1-test"
 nssm install AgentWatchdog "C:\Program Files\nodejs\node.exe" "agent\bin\watchdog.js"
 ```
 
@@ -232,7 +233,7 @@ After=network.target
 
 [Service]
 WorkingDirectory=/opt/yelp-VPS1-test
-ExecStart=/usr/bin/node agent/bin/runner.js
+ExecStart=/usr/bin/node agent/bin/daemon.js
 Restart=always
 RestartSec=5
 KillMode=control-group
@@ -250,7 +251,7 @@ WantedBy=multi-user.target
 1. Adapter Yelp thật chưa được bắn trong phiên này; chỉ mock/offline test. Phải dry-run với proxy sống trước.
 2. Login lạnh cần Chrome headful (kế thừa `pipeline/lib/loginfarm.js`); không chạy Session 0/headless.
 3. `runner.py`/`watchdog.py` là launcher vì máy này không có Python; logic nằm ở Node.
-4. Telemetry đo process supervisor; số socket của Chrome do Chrome quản lý (watchdog kill theo cây).
+4. Telemetry đo process daemon; số socket của Chrome do Chrome quản lý (watchdog kill theo cây).
 5. Throughput thật chưa đo; bench mock chỉ phản ánh overhead.
 6. `actionTransport: impit` (mặc định) dùng Chrome TLS thật (impit) cho `createReview`; `http` là Chrome-like Node OpenSSL (không JA3 byte-identical); `browser` chạy trong Chrome nếu cần kiểm chứng độc lập.
 7. `import-done` chỉ đọc `stage/data/bridge.db` trạng thái `ACTION_DONE`; chạy `--dry-run` trước, `--all` khi đã đối chiếu.

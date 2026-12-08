@@ -16,10 +16,14 @@ const { parse, usageText } = require('../src/cli/args');
 const { redactText, redactDeep, sanitizeHtml, shapeOf } = require('../src/core/redact');
 const { Bridge } = require('../src/state/bridge');
 const { SessionContext } = require('../src/state/session');
-const { monoNow } = require('../src/core/util');
+const { monoNow, sleep } = require('../src/core/util');
 const { CircuitBreaker } = require('../src/core/breaker');
 const { load: loadConfig } = require('../src/core/config');
 const { Logger } = require('../src/core/log');
+const { DaemonEngine } = require('../src/engines/daemonEngine');
+const { OutboxWorker } = require('../src/ops/outbox');
+const { BoundedBuffer } = require('../src/core/buffer');
+const { AgentDaemon } = require('../src/ops/daemon');
 const { isAgentChrome, pruneProfiles, launchStagger, removeProfileDir, isCdpDisconnectError } = require('../src/ops/chrome');
 const { tlsOptions, orderHeaders } = require('../src/net/fingerprint');
 const { YelpAdapter } = require('../src/adapters/yelp');
@@ -125,6 +129,7 @@ test('bridge: idempotent seed, exclusive claim, lease sweep, atomic completion',
   const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 1000, leaseActionMs: 1000 });
   try {
     const items = [{ account: 'a@b.c', target: 'biz-1', payload: { alias: 'biz-1', rating: 5, text: 'hello world this is text' } }];
+    assert.equal(bridge.schemaVersion(), 4);
     assert.deepEqual(bridge.seedItems(items), { added: 1, skipped: 0 });
     assert.deepEqual(bridge.seedItems(items), { added: 0, skipped: 1 });
 
@@ -309,6 +314,9 @@ test('clean --auto archives terminal rows and keeps the hot bridge small', () =>
   const clean = runCli(['clean', '--auto', '--data', dir, '--json'], { timeoutMs: 120000 });
   assert.equal(clean.status, 0, clean.stdout + clean.stderr);
   assert.ok(clean.json.summary.archived >= 1);
+  assert.equal(clean.json.summary.integrity, 'ok');
+  assert.equal(clean.json.summary.backup, 'ok');
+  assert.ok(fs.existsSync(path.join(dir, 'backups')));
   const archiveDir = path.join(dir, 'archive');
   const files = fs.readdirSync(archiveDir);
   assert.ok(files.some(f => f.endsWith('.csv')));
@@ -601,6 +609,146 @@ test('circuit breaker state survives a process restart', () => {
   second.restore(JSON.parse(JSON.stringify(first.toJSON())));
   assert.equal(second.state, 'OPEN');
   assert.equal(second.snapshot().samples, 3);
+});
+
+test('continuous slots run two slow actions in parallel', async () => {
+  const dir = tmpDir('slots');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  cfg.action.concurrency = 2;
+  cfg.action.proxyCooldownMs = 0;
+  cfg.action.targetCooldownMs = 0;
+  cfg.action.accountCooldownMs = 0;
+  cfg.action.ratePerSec = 100;
+  cfg.daemon.maxReconSlots = 1;
+  cfg.daemon.maxActionSlots = 2;
+  cfg.recon.concurrency = 1;
+  cfg.timeouts.idlePollMs = 50;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 60000, leaseActionMs: 60000 });
+  const active = { n: 0, max: 0 };
+  const adapter = {
+    listMyReviews: async () => [],
+    verify: async () => [],
+    create: async () => {
+      active.n++;
+      active.max = Math.max(active.max, active.n);
+      await sleep(300);
+      active.n--;
+      return { status: 200, verdict: 'created', encid: 'R-' + Math.random().toString(36).slice(2), shape: {} };
+    },
+    close() {},
+  };
+  const engine = new DaemonEngine({
+    cfg, bridge, adapterFactory: () => adapter, proxies: null,
+    forensics: null, log: { debug() {}, info() {}, warn() {}, error() {} }, offline: true,
+  });
+  try {
+    for (let i = 0; i < 2; i++) {
+      bridge.upsertTarget({ alias: `biz-slot-${i}`, biz: `BIZ${i}`, name: 'Slot' });
+      bridge.seedItems([{ account: `slot${i}@example.com`, target: `biz-slot-${i}`, payload: { text: `valid review text number ${i}` } }]);
+      const it = bridge.claim('recon', 'setup');
+      bridge.passRecon(it.id, {
+        session: { proxy_url: 'direct://', user_agent: 'ua', cookies: [{ name: 'zss', value: 'x' }], created_at: Date.now(), expires_at: Date.now() + 600000 },
+        facts: { alias: it.target, biz: `BIZ${i}`, rating: 5, text: `valid review text number ${i}` },
+      });
+    }
+    const run = engine.run();
+    const until = Date.now() + 6000;
+    while (bridge.stats().byState.ACTION_DONE < 2 && Date.now() < until) await sleep(50);
+    engine.stop();
+    await run;
+    assert.equal(bridge.stats().byState.ACTION_DONE, 2);
+    assert.equal(active.max, 2, 'two action slots must overlap');
+  } finally {
+    engine.stop();
+    bridge.close();
+  }
+});
+
+test('outbox failure never rolls back an ACTION_DONE and retries later', async () => {
+  const dir = tmpDir('outbox');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 60000, leaseActionMs: 60000 });
+  try {
+    bridge.upsertTarget({ alias: 'biz-out', biz: 'BIZ', name: 'Out' });
+    bridge.seedItems([{ account: 'out@example.com', target: 'biz-out', payload: { text: 'valid outbox review text' } }]);
+    const recon = bridge.claim('recon', 'w');
+    bridge.passRecon(recon.id, {
+      session: { proxy_url: 'direct://', user_agent: 'ua', cookies: [{ name: 'zss', value: 'x' }], created_at: Date.now(), expires_at: Date.now() + 60000 },
+      facts: { alias: 'biz-out', biz: 'BIZ', rating: 5, text: 'valid outbox review text' },
+    });
+    const action = bridge.claim('action', 'w');
+    bridge.completeAction(action.id, { verdict: 'created', encid: 'OUT-1', status: 200 });
+    assert.equal(bridge.get(action.id).state, 'ACTION_DONE');
+    assert.equal(bridge.outboxBacklog(), 1);
+
+    let fail = true;
+    const worker = new OutboxWorker({
+      bridge,
+      handler: async () => { if (fail) throw new Error('network down'); },
+      log: { info() {}, warn() {}, error() {} },
+    });
+    await worker.drainOnce();
+    assert.equal(bridge.get(action.id).state, 'ACTION_DONE');
+    assert.equal(bridge.outboxBacklog(), 1);
+    bridge.db.prepare('UPDATE outbox SET next_at=0').run();
+    fail = false;
+    await worker.drainOnce();
+    assert.equal(bridge.outboxBacklog(), 0);
+  } finally {
+    bridge.close();
+  }
+});
+
+test('bounded buffer caps memory and keeps newest data', () => {
+  const b = new BoundedBuffer(3);
+  for (let i = 0; i < 6; i++) b.push(i);
+  assert.equal(b.length, 3);
+  assert.deepEqual(b.drain(), [3, 4, 5]);
+  assert.equal(b.snapshot().dropped, 3);
+});
+
+test('schema migration version and claim index are present', () => {
+  const dir = tmpDir('schema');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    assert.equal(bridge.schemaVersion(), 4);
+    const plan = bridge.queryPlan(
+      "SELECT id FROM items WHERE state IN ('NEW','RECON_FAILED') AND next_run_at<=? AND (lease_until IS NULL OR lease_until<?) ORDER BY priority DESC, next_run_at ASC LIMIT 1",
+      [Date.now(), Date.now()],
+    );
+    const text = JSON.stringify(plan);
+    assert.ok(/idx_items_claim4/.test(text), text);
+  } finally {
+    bridge.close();
+  }
+});
+
+test('atomic config reload rejects an invalid file and keeps old config', () => {
+  const dir = tmpDir('reload');
+  const file = path.join(dir, 'config.yaml');
+  fs.writeFileSync(file, 'runner:\n  intervalSec: 60\n');
+  const d = new AgentDaemon({
+    cfg: loadConfig({ dataDir: dir, configPath: file }),
+    ops: { configPath: file, runner: { intervalSec: 60 }, telemetry: { intervalSec: 60 }, watchdog: {} },
+  });
+  d.lastConfigMtime = 0;
+  fs.writeFileSync(file, 'runner: [broken yaml');
+  assert.equal(d._reloadConfig(), false);
+  assert.equal(d.ops.runner.intervalSec, 60);
+});
+
+test('disk guard pauses before ENOSPC', async () => {
+  const dir = tmpDir('diskg');
+  const d = new AgentDaemon({
+    cfg: loadConfig({ dataDir: dir }),
+    ops: { runner: { shutdownGraceSec: 90, intervalSec: 60 }, telemetry: { intervalSec: 60 }, watchdog: {}, dataDir: dir },
+  });
+  d.engine = { pause() { this.paused = true; }, resume() { this.paused = false; }, paused: false };
+  d.log = { info() {}, warn() {}, error() {} };
+  d._diskFreeGb = () => 1.0;
+  assert.equal(await d._diskGuardOnce(), false);
+  assert.equal(d.engine.paused, true);
+  assert.ok(fs.existsSync(d.cfg.pausedHumanFile));
 });
 
 test('SocksNode ensure fetches once, dedupes, and never leaks the key', async () => {

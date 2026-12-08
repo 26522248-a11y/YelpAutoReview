@@ -1,5 +1,5 @@
 'use strict';
-// Shared helpers for the long-running supervisor and watchdog. Zero deps:
+// Shared helpers for the long-running daemon and watchdog. Zero deps:
 // child_process + fs only, so it runs on the same Node as the CLI.
 
 const fs = require('fs');
@@ -29,7 +29,7 @@ function appendJsonl(file, obj, maxBytes = 5 * 1024 * 1024) {
       }
     } catch (e) { /* new file */ }
     fs.appendFileSync(file, JSON.stringify(obj) + '\n');
-  } catch (e) { /* logging must never crash the supervisor */ }
+  } catch (e) { /* logging must never crash the daemon */ }
 }
 
 function log(file, event, data = {}) {

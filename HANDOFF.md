@@ -8,21 +8,21 @@
 - Nhánh `harden/control-plane-v2`. Code mới nằm trong `agent/`, không sửa `stage/`/`pipeline/`.
 - Cấu hình duy nhất: `config.yaml` (agent + runner + telemetry + watchdog). Không chứa secret.
 - CLI: `recon`, `act`, `run`, `status`, `inspect`, `retry-dead`, `clean`, `seed`, `doctor`, `snapshot`, `sweep`, `pause`, `resume`.
-- Supervisor: `agent/bin/runner.js` (heartbeat 30s, hot-reload config, inbox watcher, `clean --auto` hằng ngày, hook cục bộ khi exit 2/3/4 hoặc mốc 25 action).
+- Daemon: `agent/bin/daemon.js` (1 SQLite, continuous slot pool, control port 4789, hot-reload config, maintenance/telemetry/outbox, hook cục bộ khi exit 2/3/4).
 - Watchdog: `agent/bin/watchdog.js` (stale >180s → kill tree → release lock → restart; `--once` cho cron).
 - `runner.py`/`watchdog.py` là launcher tương thích, exec sang Node (máy này không có Python).
 - Remote alerting (Telegram/Discord, `/status` từ xa) **đã bỏ theo yêu cầu**; chỉ còn hook cục bộ + log + `PAUSED_NEEDS_HUMAN`.
 
 ## Đã kiểm chứng
 
-- `node --test agent/test/agent.test.js` → **33/33 pass** (offline, không mạng/Chrome).
-- `npm test` → **87/87 pass** (toàn repo, gồm 54 test cũ + 22 test agent).
+- `node --test agent/test/agent.test.js` → **39/39 pass** (offline, không mạng/Chrome).
+- `npm test` → **93/93 pass** (toàn repo, gồm 54 test cũ + 22 test agent).
 - Exit code đã test thật: `0`, `2` (rate + hard timeout), `3` (drift + snapshot sạch), `4` (proxy dead).
 - Guardrail: `act` không `--limit` dừng đúng 10 mutation; `--all`/`--limit` loại trừ nhau.
 - Crash safety: hard timeout giết lệnh, item còn `RECON_LOCKED` + lease; `clean` sweep ngay, `status` thấy lease.
 - Idempotency: chạy lại `run` không tạo mutation mới; seed lại không nhân đôi item.
 - Snapshot drift: không còn `<script>`, base64, `csrf` value; có `missing` + outline `<form>`.
-- Supervisor smoke: preflight OK, heartbeat ghi, maintenance `clean --auto` chạy, config nạp từ `config.yaml`.
+- Daemon smoke: preflight OK, heartbeat/pid ghi, maintenance `clean --auto` chạy, config nạp từ `config.yaml`, `/health` + `status --json` qua control port.
 - **SocksNode API**: key lưu `agent/data/socksnode.json` (gitignored); `proxies --action status` báo balance **2,31 GB** còn lại; `proxies --action fetch` tạo + append proxy thành công vào file test; `--action ensure` tự chạy khi pool < 3. Không in key/password.
 - **LIVE POST 08/12 03:33 UTC**: `cweldon@staminacapitalllc.com` đăng 1 review cho Ling Ling’s (Norfolk) qua proxy SocksNode sticky Cox Norfolk `70.174.116.186`; encid `zsfgCqZE_YSP8zRv-Pfb-w`, verify trả `recommended`.
 - Magic link xử lý đúng tài liệu: đổi IP sticky mới liên tục (token `session-*` mới) đến khi login pass; không đổi account state. Các session SocksNode đầu bị `link`, session Cox thứ 2 pass.
@@ -31,6 +31,7 @@
 - 6 chốt chặn flakiness (08/12): chỉ `ACTION_DONE` khi có review_id thật; precheck `myReviews` trước create; Chrome launch stagger 2–5s; timeout CDP theo chặng + fast-fail `Target closed`; xoá profile `yfarm-*` ngay sau kill (retry 3); per-target cooldown 5 phút + per-proxy jitter.
 - Hardening P0/P1 (08/12): lease Recon tự nâng ≥ loginMs+60s; hard timeout CLI tính theo lô; claim độc quyền theo account; account cooldown 24h sau đăng; backpressure `actionWatermark`; breaker lưu SQLite kv; magic link tối đa 2 proxy rồi `needs_email` + quarantine; precheck HTML chỉ chạy trên item retry/lease-recovered và fail-closed. OS hardening: IPv4-first DNS, TCP keepalive, `wal_autocheckpoint`, atomic-write retry.
 - P2 (08/12): Action mặc định `actionTransport=impit` (Chrome TLS thật, fallback http/browser); lease thêm `lease_until_mono` + `lease_boot_id` chống NTP; log rotation có lock đa tiến trình.
+- **Long-lived daemon refactor (08/12)**: thêm `agent/bin/daemon.js` + `daemonEngine` continuous slots, control port 127.0.0.1:4789, outbox async, adaptive slots, disk guard, telemetry 5 phút, weekly recycle, backup/optimize/quick_check, install-service.ps1. `cli.js` dùng control nếu daemon sống, fallback SQLite.
 
 ## Chưa làm / cần biết
 
@@ -50,7 +51,7 @@
 4. `node agent/bin/cli.js seed --from-legacy --limit 10 --json`
 5. `node agent/bin/cli.js recon --limit 3 --json` → phải `RECON_PASSED`.
 6. `node agent/bin/cli.js act --limit 1 --json` với 1 account thật; đối chiếu Yelp + `inspect`.
-7. Chạy `node agent/bin/runner.js` + `node agent/bin/watchdog.js`, cài Task Scheduler/NSSM. Lần đầu giữ `runner.autoFix: false`.
+7. Chạy `node agent/bin/daemon.js` + `node agent/bin/watchdog.js`, cài Task Scheduler/NSSM. Lần đầu giữ `runner.autoFix: false`.
 8. Đo telemetry 2–4 giờ, điền throughput thật vào `ARCHITECTURE.md`.
 
 ## Lệnh rollback

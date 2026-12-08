@@ -68,6 +68,31 @@ function heartbeatInfo(cfg) {
   }
 }
 
+function controlUrl(cfg, path) {
+  const host = cfg.daemon && cfg.daemon.host ? cfg.daemon.host : '127.0.0.1';
+  const port = cfg.daemon && cfg.daemon.port ? cfg.daemon.port : 4789;
+  return `http://${host}:${port}${path}`;
+}
+
+async function controlRequest(cfg, path, method = 'GET') {
+  if (process.env.AGENT_NO_DAEMON === '1') return null;
+  let token = process.env.AGENT_DAEMON_TOKEN || '';
+  if (!token) {
+    try { token = fs.readFileSync(cfg.controlTokenFile, 'utf8').trim(); } catch (e) { token = ''; }
+  }
+  try {
+    const res = await fetch(controlUrl(cfg, path), {
+      method,
+      headers: { 'x-control-token': token, 'x-agent-token': token },
+      signal: AbortSignal.timeout(300),
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch (e) {
+    return null;
+  }
+}
+
 function statusData(ctx) {
   const s = ctx.bridge.stats();
   const drift = ctx.forensics.latest();
@@ -121,17 +146,69 @@ function flatStatus(st) {
   };
 }
 
-function cmdStatus(ctx) {
+async function cmdStatus(ctx) {
+  const live = await controlRequest(ctx.cfg, '/status');
+  if (live && live.stats) {
+    const s = live.stats;
+    const snap = live.daemon || {};
+    const st = {
+      source: 'daemon',
+      items: { total: s.total },
+      counts: s.byState,
+      ready: s.ready,
+      progress: s.progress,
+      leased: s.leased,
+      expiredLeases: s.expiredLeases,
+      paused: { active: !!(live.engine && live.engine.paused), kind: live.engine && live.engine.paused ? 'paused' : null, reason: null, at: null, file: null },
+      heartbeat: snap.telemetry || null,
+      telemetry: snap.telemetry || null,
+      drift: { open: s.driftOpen > 0, at: null, missing: [], file: null },
+      errors: Object.entries(s.errors || {}).slice(0, 3).map(([code, count]) => ({ code, count })),
+      accounts: s.accounts,
+      targets: s.targets,
+      proxies: snap.proxies || { total: 0, alive: 0, dead: 0 },
+      lock: snap.control ? { cmd: 'daemon', pid: snap.pid, owner: `pid:${snap.pid}`, expiresAt: null } : null,
+      db: { bytes: s.dbBytes, human: formatBytes(s.dbBytes) },
+      lastRuns: [],
+      engine: live.engine,
+      outbox: snap.outbox,
+    };
+    return {
+      ok: true, code: CODES.OK, exit: EXIT.OK,
+      summary: { ...flatStatus(st), daemon: 'up' },
+      data: st,
+      next: suggestNext({ status: st }),
+    };
+  }
   const st = statusData(ctx);
   return {
     ok: true, code: CODES.OK, exit: EXIT.OK,
-    summary: flatStatus(st),
+    summary: { ...flatStatus(st), daemon: 'down' },
     data: st,
     next: suggestNext({ status: st }),
   };
 }
 
-function cmdInspect(ctx) {
+async function cmdHealth(ctx) {
+  const live = await controlRequest(ctx.cfg, '/health');
+  if (live) {
+    return {
+      ok: true, code: CODES.OK, exit: EXIT.OK,
+      summary: { daemon: 'up', paused: live.paused ? 'yes' : 'no', slots: `${live.slots.recon}/${live.slots.action}`, outbox: live.outbox },
+      data: live,
+      next: ['node agent/bin/cli.js status --json'],
+    };
+  }
+  const st = statusData(ctx);
+  return {
+    ok: true, code: CODES.OK, exit: EXIT.OK,
+    summary: { daemon: 'down', paused: st.paused.active ? 'yes' : 'no', slots: '0/0', outbox: 0 },
+    data: { daemon: 'down', status: st },
+    next: ['node agent/bin/daemon.js', 'node agent/bin/cli.js status --json'],
+  };
+}
+
+async function cmdInspect(ctx) {
   const f = ctx.args.flags;
   if (f.snapshot) {
     const meta = ctx.forensics.latest();
@@ -217,6 +294,12 @@ function buildAdapterFactory(ctx) {
 
 async function runStages(ctx, mode) {
   const f = ctx.args.flags;
+  const daemon = await controlRequest(ctx.cfg, '/health');
+  if (daemon && daemon.ok) {
+    throw new AppError(CODES.LOCKED, 'daemon is running; stop it before one-shot recon/act/run', {
+      hint: 'Stop the daemon/service first; status/health remain available.',
+    });
+  }
   const paused = readPause(ctx.cfg);
   if (paused.active) {
     return {
@@ -435,6 +518,9 @@ function cmdClean(ctx) {
     vacuum: false,
     vacuumState: 'not_due',
     checkpoint: false,
+    backup: null,
+    optimized: false,
+    integrity: null,
   };
   if (!dryRun) plan.sweep = ctx.bridge.sweep(true);
   const lock = readLock(ctx.cfg.lockFile);
@@ -445,7 +531,7 @@ function cmdClean(ctx) {
   const runsDays = f.runsDays == null ? ctx.cfg.retention.runsDays : f.runsDays;
   const keep = f.keepSnapshots == null ? ctx.cfg.snapshot.keep : f.keepSnapshots;
   if (dryRun) {
-    // A dry-run is also the supervisor's shutdown flush: checkpoint WAL only.
+    // A dry-run is also the daemon's shutdown flush: checkpoint WAL only.
     plan.checkpoint = ctx.bridge.checkpoint();
   }
   if (!dryRun) {
@@ -487,6 +573,26 @@ function cmdClean(ctx) {
       });
       plan.archivedDone = done.archived;
       plan.archivedQuarantine = quarantined.archived;
+
+      plan.optimized = ctx.bridge.optimize();
+      plan.integrity = ctx.bridge.integrity();
+
+      const backupDir = path.join(ctx.cfg.dataDir, 'backups');
+      const day = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+      const backupFile = path.join(backupDir, `agent-${day}.db`);
+      if (!fs.existsSync(backupFile)) {
+        const b = ctx.bridge.backup(backupFile);
+        plan.backup = { ok: b.ok, file: b.file, error: b.error || null };
+      } else {
+        plan.backup = { ok: true, file: backupFile, skipped: true };
+      }
+      try {
+        const keepN = Math.max(1, Number(ctx.cfg.retention.backupKeep || 7));
+        const backups = fs.readdirSync(backupDir).filter(x => /^agent-\d{8}\.db$/.test(x)).sort();
+        for (const old of backups.slice(0, Math.max(0, backups.length - keepN))) {
+          try { fs.unlinkSync(path.join(backupDir, old)); } catch (e) {}
+        }
+      } catch (e) { /* backup dir may not exist yet */ }
     }
     plan.checkpoint = ctx.bridge.checkpoint();
     const lastVacuum = Number(ctx.bridge.kvGet('last_vacuum') || 0);
@@ -515,6 +621,9 @@ function cmdClean(ctx) {
       profiles: plan.profiles,
       chromeKilled: plan.chromeKilled,
       archived: plan.archivedDone + plan.archivedQuarantine,
+      backup: plan.backup && plan.backup.ok ? 'ok' : (plan.backup ? 'fail' : 'none'),
+      integrity: plan.integrity ? (plan.integrity.ok ? 'ok' : 'FAIL') : 'n/a',
+      optimized: plan.optimized ? 'yes' : 'no',
       dbBefore: formatBytes(before),
       dbAfter: formatBytes(after),
       vacuum: plan.vacuum ? 'yes' : plan.vacuumState,
@@ -699,19 +808,23 @@ function cmdSnapshot(ctx) {
   };
 }
 
-function cmdPause(ctx) {
+async function cmdPause(ctx) {
   const reason = String(ctx.args.flags.reason || 'operator pause').slice(0, 200);
-  atomicWrite(ctx.cfg.pauseFile, JSON.stringify({ at: new Date().toISOString(), reason, by: `pid:${process.pid}` }) + '\n');
+  const live = await controlRequest(ctx.cfg, '/pause', 'POST');
+  if (!live) {
+    atomicWrite(ctx.cfg.pauseFile, JSON.stringify({ at: new Date().toISOString(), reason, by: `pid:${process.pid}` }) + '\n');
+  }
   return {
     ok: true, code: CODES.OK, exit: EXIT.OK,
-    summary: { paused: 'yes', reason },
+    summary: { paused: 'yes', reason, daemon: live ? 'up' : 'down' },
     data: { file: ctx.cfg.pauseFile, reason },
     next: ['node agent/bin/cli.js status --json', 'node agent/bin/cli.js resume --json'],
   };
 }
 
-function cmdResume(ctx) {
+async function cmdResume(ctx) {
   let cleared = 0;
+  const live = await controlRequest(ctx.cfg, '/resume', 'POST');
   const files = [
     ctx.cfg.pauseFile,
     ctx.cfg.pausedHumanFile,
@@ -723,7 +836,7 @@ function cmdResume(ctx) {
   }
   return {
     ok: true, code: CODES.OK, exit: EXIT.OK,
-    summary: { paused: 'no', cleared },
+    summary: { paused: 'no', cleared, daemon: live ? 'up' : 'down' },
     data: { cleared },
     next: ['node agent/bin/cli.js status --json'],
   };
@@ -752,6 +865,7 @@ function cmdVersion(ctx) {
 // Registry consumed by the command context.
 const REGISTRY = {
   status: { run: cmdStatus, lock: false },
+  health: { run: cmdHealth, lock: false },
   inspect: { run: cmdInspect, lock: false },
   seed: { run: cmdSeed, lock: true, lockUnlessDryRun: true },
   'import-done': { run: cmdImportDone, lock: true, lockUnlessDryRun: true },
@@ -784,5 +898,5 @@ function needsLock(parsed) {
 
 module.exports = {
   REGISTRY, needsLock, statusData, flatStatus,
-  cmdStatus, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdRetryDead, cmdClean, cmdSweep, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion,
+  cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdRetryDead, cmdClean, cmdSweep, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion,
 };

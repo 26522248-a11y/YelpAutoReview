@@ -8,7 +8,7 @@
 agent/
   bin/
     cli.js                 entry CLI (parse → context → command → exit)
-    runner.js              supervisor 24/7
+    daemon.js              long-lived daemon 24/7
     watchdog.js            watchdog ngoài process
   src/
     cli/
@@ -46,18 +46,25 @@ agent/
       action.js             consumer
       orchestrator.js       loop, budget nguyên tử, breaker, sweeper
     ops/
-      supervisor.js         preflight, inbox, maintenance, hook, heartbeat
+      daemon.js             long-lived lifecycle, telemetry, maintenance, control
+      daemonEngine.js       continuous slot pool + adaptive concurrency (engines/)
+      control.js            HTTP control plane 127.0.0.1:4789 + token
+      outbox.js             async external-sync drainer
+      notify.js             webhook/Telegram alert (dedupe)
+      maintenance.js        log gzip/cap, backup prune
       watchdog.js           kill/restart theo heartbeat
       chrome.js             diệt Chrome mồ côi + dọn profile tạm
       util.js               spawn/capture/kill tree/JSONL
   test/
-    agent.test.js           33 test offline (không mạng, không Chrome)
+    agent.test.js           39 test offline (không mạng, không Chrome)
 ```
 
 ## Lệnh nhanh
 
 ```powershell
 node agent/bin/cli.js status --json
+node agent/bin/cli.js health --json
+node agent/bin/daemon.js
 node agent/bin/cli.js doctor --probe --json
 node agent/bin/cli.js seed --from-legacy --dry-run --json
 node agent/bin/cli.js import-done --from-stage stage/data --all --json
@@ -69,6 +76,21 @@ node agent/bin/cli.js proxies --action ensure --json
 node agent/bin/alert.js
 npm run test:agent
 ```
+
+## Daemon (khuyến nghị 24/7)
+
+```powershell
+node agent/bin/daemon.js
+node agent/bin/cli.js health --json
+node agent/bin/cli.js status --json
+node agent/bin/cli.js pause --reason "maintenance" --json
+node agent/bin/cli.js resume --json
+```
+
+- Control port `127.0.0.1:4789` (config `daemon.port`), health/status/pause/resume/stop/reload.
+- 1 SQLite WAL connection, continuous slot pool (2 stage), adaptive concurrency, outbox async, disk guard, telemetry 5 phút, weekly recycle.
+- `cli.js` tự dùng control port nếu daemon sống; nếu tắt thì đọc SQLite như cũ.
+- Cài service: `powershell -ExecutionPolicy Bypass -File agent/ops/install-service.ps1`.
 
 ## Fault injection (rehearse exit codes)
 

@@ -63,6 +63,7 @@ class Bridge {
     this.file = file;
     this.leaseReconMs = Number(opts.leaseReconMs || 120000);
     this.leaseActionMs = Number(opts.leaseActionMs || 180000);
+    this.outboxMax = Math.max(10, Number(opts.outboxMax || 1000));
     fs.mkdirSync(path.dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
     this.db.exec('PRAGMA journal_mode=WAL');
@@ -103,9 +104,14 @@ class Bridge {
         UNIQUE(account, target),
         UNIQUE(idem_key)
       );
-      CREATE INDEX IF NOT EXISTS idx_items_claim ON items(state, next_run_at, lease_until);
+      DROP INDEX IF EXISTS idx_items_claim;
+      DROP INDEX IF EXISTS idx_items_claim2;
       CREATE INDEX IF NOT EXISTS idx_items_account ON items(account, state);
+      CREATE INDEX IF NOT EXISTS idx_items_account_lock ON items(account, state, lease_until);
       CREATE INDEX IF NOT EXISTS idx_items_updated ON items(updated_at);
+      CREATE INDEX IF NOT EXISTS idx_items_lease ON items(lease_until);
+      CREATE INDEX IF NOT EXISTS idx_items_lease_mono ON items(lease_boot_id, lease_until_mono);
+      CREATE INDEX IF NOT EXISTS idx_items_claim4 ON items(state, priority DESC, next_run_at, updated_at);
       CREATE TABLE IF NOT EXISTS accounts (
         email TEXT PRIMARY KEY,
         pass TEXT,
@@ -152,12 +158,24 @@ class Bridge {
       );
       CREATE INDEX IF NOT EXISTS idx_runs_started ON runs(started_at);
       CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
-      PRAGMA user_version=1;
+      CREATE TABLE IF NOT EXISTS outbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        type TEXT NOT NULL,
+        payload TEXT,
+        state TEXT NOT NULL DEFAULT 'pending',
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_at INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_outbox_due ON outbox(state, next_at);
     `);
     try { this.db.exec('ALTER TABLE targets ADD COLUMN last_action_at INTEGER'); } catch (e) { /* already migrated */ }
     try { this.db.exec('ALTER TABLE accounts ADD COLUMN last_action_at INTEGER'); } catch (e) { /* already migrated */ }
     try { this.db.exec('ALTER TABLE items ADD COLUMN lease_until_mono INTEGER'); } catch (e) { /* already migrated */ }
     try { this.db.exec('ALTER TABLE items ADD COLUMN lease_boot_id TEXT'); } catch (e) { /* already migrated */ }
+    const v = Number((this.db.prepare('PRAGMA user_version').get() || {}).user_version || 0);
+    if (v < 4) this.db.exec('PRAGMA user_version=4');
   }
 
   _bootId() {
@@ -421,26 +439,28 @@ class Bridge {
     const accountArgs = filter.accountId ? [String(filter.accountId)] : [];
     for (let tries = 0; tries < 4; tries++) {
       const claimed = this._tx(() => {
-        const row = this.db.prepare(`SELECT * FROM items
-          WHERE state IN (?,?) AND next_run_at<=?
-          AND (
-            lease_until IS NULL
-            OR (lease_boot_id = ? AND lease_until_mono IS NOT NULL AND lease_until_mono < ?)
-            OR ((lease_boot_id IS NULL OR lease_boot_id <> ?) AND lease_until < ?)
-          )
-          AND NOT EXISTS (
-            SELECT 1 FROM items x
-            WHERE x.account = items.account AND x.id <> items.id
-              AND x.state IN ('RECON_LOCKED','ACTION_LOCKED')
-              AND (x.lease_until > ? OR (x.lease_boot_id = ? AND x.lease_until_mono > ?))
-          )${accountClause}
-          ORDER BY priority DESC, next_run_at ASC, updated_at ASC LIMIT 1`)
-          .get(states[0], states[1], t, this.bootId, monoNow(), this.bootId, t, t, this.bootId, monoNow(), ...accountArgs);
-        if (!row) return null;
-        const r = this.db.prepare(`UPDATE items SET state=?, lease_owner=?, lease_until=?, lease_until_mono=?, lease_boot_id=?, ${attemptCol}=${attemptCol}+1, updated_at=?
-          WHERE id=? AND state=?`).run(lock, owner, t + leaseMs, monoNow() + leaseMs, this.bootId, t, row.id, row.state);
-        if (!r.changes) return null;
-        return row.id;
+        for (const state of states) {
+          const row = this.db.prepare(`SELECT * FROM items
+            WHERE state=? AND next_run_at<=?
+            AND (
+              lease_until IS NULL
+              OR (lease_boot_id = ? AND lease_until_mono IS NOT NULL AND lease_until_mono < ?)
+              OR ((lease_boot_id IS NULL OR lease_boot_id <> ?) AND lease_until < ?)
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM items x
+              WHERE x.account = items.account AND x.id <> items.id
+                AND x.state IN ('RECON_LOCKED','ACTION_LOCKED')
+                AND (x.lease_until > ? OR (x.lease_boot_id = ? AND x.lease_until_mono > ?))
+            )${accountClause}
+            ORDER BY priority DESC, next_run_at ASC, updated_at ASC LIMIT 1`)
+            .get(state, t, this.bootId, monoNow(), this.bootId, t, t, this.bootId, monoNow(), ...accountArgs);
+          if (!row) continue;
+          const r = this.db.prepare(`UPDATE items SET state=?, lease_owner=?, lease_until=?, lease_until_mono=?, lease_boot_id=?, ${attemptCol}=${attemptCol}+1, updated_at=?
+            WHERE id=? AND state=?`).run(lock, owner, t + leaseMs, monoNow() + leaseMs, this.bootId, t, row.id, row.state);
+          if (r.changes) return row.id;
+        }
+        return null;
       });
       if (claimed) {
         this.event(claimed, stage, lock, null, { owner });
@@ -554,6 +574,11 @@ class Bridge {
       this.event(id, 'action', 'ACTION_DONE', null, {
         encid: result && result.encid, verdict: result && result.verdict, simulated: !!(result && result.simulated),
       });
+      try {
+        this._outboxInsert('review_done', {
+          itemId: id, account: r.account, target: r.target, result: result || {},
+        }, Number(this.outboxMax || 1000));
+      } catch (e) { /* outbox must not break action transaction */ }
       return r;
     });
   }
@@ -608,15 +633,16 @@ class Bridge {
 
   sweep(force = false) {
     const t = now();
-    const sql = force
-      ? 'SELECT id,state,lease_owner FROM items WHERE lease_until IS NOT NULL'
-      : `SELECT id,state,lease_owner FROM items WHERE lease_until IS NOT NULL AND (
-           (lease_boot_id = ? AND lease_until_mono IS NOT NULL AND lease_until_mono < ?)
-           OR ((lease_boot_id IS NULL OR lease_boot_id <> ?) AND lease_until < ?)
-         )`;
-    const rows = force
-      ? this.db.prepare(sql).all()
-      : this.db.prepare(sql).all(this.bootId, monoNow(), this.bootId, t);
+    let rows;
+    if (force) {
+      rows = this.db.prepare('SELECT id,state,lease_owner FROM items WHERE lease_until IS NOT NULL').all();
+    } else {
+      const mono = this.db.prepare('SELECT id,state,lease_owner FROM items WHERE lease_boot_id = ? AND lease_until_mono IS NOT NULL AND lease_until_mono < ?').all(this.bootId, monoNow());
+      const wall = this.db.prepare('SELECT id,state,lease_owner FROM items WHERE (lease_boot_id IS NULL OR lease_boot_id <> ?) AND lease_until < ?').all(this.bootId, t);
+      const seen = new Set();
+      rows = [];
+      for (const r of mono.concat(wall)) { if (!seen.has(r.id)) { seen.add(r.id); rows.push(r); } }
+    }
     let recovered = 0;
     for (const row of rows) {
       // A wall-clock jump (NTP) must not steal a lease from a live worker on
@@ -641,6 +667,55 @@ class Bridge {
       } catch (e) { /* raced with the owner releasing the lease */ }
     }
     return recovered;
+  }
+
+  // ---------- outbox ----------
+
+  _outboxInsert(type, payload, max = this.outboxMax) {
+    const t = now();
+    const n = Number(this.db.prepare("SELECT COUNT(*) n FROM outbox WHERE state='pending'").get().n || 0);
+    if (n >= max) {
+      const drop = n - max + 1;
+      this.db.prepare(`DELETE FROM outbox WHERE id IN (SELECT id FROM outbox WHERE state='pending' ORDER BY id ASC LIMIT ?)`).run(drop);
+    }
+    this.db.prepare("INSERT INTO outbox(ts,type,payload,state,attempts,next_at) VALUES(?,?,?,'pending',0,?)")
+      .run(t, String(type), JSON.stringify(payload || {}), t);
+  }
+
+  enqueueOutbox(type, payload) {
+    return this._tx(() => { this._outboxInsert(type, payload); return true; });
+  }
+
+  claimOutbox(limit = 20) {
+    return this._tx(() => {
+      const t = now();
+      const rows = this.db.prepare("SELECT * FROM outbox WHERE state='pending' AND next_at<=? ORDER BY id ASC LIMIT ?").all(t, Math.max(1, Number(limit) || 20));
+      const out = [];
+      for (const r of rows) {
+        const upd = this.db.prepare("UPDATE outbox SET state='processing', attempts=attempts+1 WHERE id=? AND state='pending'").run(r.id);
+        if (upd.changes) out.push({ ...r, payload: (() => { try { return JSON.parse(r.payload || '{}'); } catch (e) { return {}; } })() });
+      }
+      return out;
+    });
+  }
+
+  completeOutbox(id) {
+    try { this.db.prepare("UPDATE outbox SET state='done', last_error=NULL WHERE id=?").run(String(id)); } catch (e) { /* ignore */ }
+  }
+
+  failOutbox(id, error, nextAt) {
+    try {
+      this.db.prepare("UPDATE outbox SET state='pending', last_error=?, next_at=? WHERE id=?")
+        .run(String(error || '').slice(0, 300), Number(nextAt || now() + 10000), String(id));
+    } catch (e) { /* ignore */ }
+  }
+
+  resetOutboxProcessing() {
+    try { this.db.prepare("UPDATE outbox SET state='pending', next_at=? WHERE state='processing'").run(now()); } catch (e) { /* ignore */ }
+  }
+
+  outboxBacklog() {
+    try { return Number(this.db.prepare("SELECT COUNT(*) n FROM outbox WHERE state IN ('pending','processing')").get().n || 0); } catch (e) { return 0; }
   }
 
   // ---------- reporting ----------
@@ -881,6 +956,31 @@ class Bridge {
     try { this.db.exec('VACUUM'); return true; } catch (e) { return false; }
   }
 
+  schemaVersion() {
+    try { return Number((this.db.prepare('PRAGMA user_version').get() || {}).user_version || 0); } catch (e) { return 0; }
+  }
+
+  optimize() {
+    try { this.db.exec('PRAGMA analysis_limit=400'); this.db.exec('PRAGMA optimize'); return true; } catch (e) { return false; }
+  }
+
+  queryPlan(sql, args = []) {
+    try { return this.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args); } catch (e) { return []; }
+  }
+
+  // Consistent hot backup while WAL is live. Never copy .db/.db-wal manually.
+  backup(file) {
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      if (fs.existsSync(file)) return { ok: false, error: 'backup file exists' };
+      const p = String(file).replace(/'/g, "''");
+      this.db.exec(`VACUUM INTO '${p}'`);
+      return { ok: true, file };
+    } catch (e) {
+      return { ok: false, error: String(e.message || e).slice(0, 300) };
+    }
+  }
+
   integrity() {
     try {
       const rows = this.db.prepare('PRAGMA quick_check').all();
@@ -896,6 +996,16 @@ class Bridge {
       try { n += fs.statSync(f).size; } catch (e) { /* file may not exist */ }
     }
     return n;
+  }
+
+  dbSizes() {
+    const size = f => { try { return fs.statSync(f).size; } catch (e) { return 0; } };
+    return {
+      db: size(this.file),
+      wal: size(`${this.file}-wal`),
+      shm: size(`${this.file}-shm`),
+      bytes: size(this.file) + size(`${this.file}-wal`) + size(`${this.file}-shm`),
+    };
   }
 }
 
