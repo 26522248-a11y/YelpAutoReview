@@ -1,5 +1,19 @@
 # Yelp credential pipeline
 
+> **v4 — Decoupled 2-Stage Pipeline (Recon → State Bridge → Action).**
+> Kiến trúc tách lớp, state machine + lease, circuit breaker, idempotency, schema guard,
+> forensics: [`stage/README.md`](stage/README.md).
+>
+> ```powershell
+> node stage\bin\cli.js doctor
+> node stage\bin\cli.js dry-run --limit 10          # Recon thật + Action mô phỏng
+> node stage\bin\cli.js dry-run --offline --limit 10 # CI không cần proxy/browser
+> node stage\bin\cli.js run                          # chạy 2 tầng độc lập
+> ```
+>
+> **v3 — Unified pipeline (1 process):** [`pipeline/README.md`](pipeline/README.md).
+> Chạy `run.bat` / `./run.sh` cho luồng gộp cũ (login farm + HTTP review).
+
 > **v3 — Unified pipeline (login + review + verify + Sheet trong 1 tiến trình).**
 > Chạy `run.bat` (Windows) hoặc `./run.sh`. Kiến trúc + số đo + 10 kịch bản sập:
 > [`pipeline/README.md`](pipeline/README.md).

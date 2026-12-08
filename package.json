@@ -27,8 +27,15 @@
     "gc": "node runner/run.js gc",
     "watch": "node runner/watch.js --interval 600 --max-hours 24",
     "dashboard": "node runner/dashboard.js --port 8787",
-    "test": "node --test test/unit.test.js test/integration.test.js pipeline/test/pipeline.test.js",
-    "test:pipe": "node --test pipeline/test/pipeline.test.js"
+    "test": "node --test test/unit.test.js test/integration.test.js pipeline/test/pipeline.test.js stage/test/stage.test.js",
+    "test:pipe": "node --test pipeline/test/pipeline.test.js",
+    "test:stage": "node --test stage/test/stage.test.js",
+    "stage": "node stage/bin/cli.js",
+    "stage:doctor": "node stage/bin/cli.js doctor",
+    "stage:dry": "node stage/bin/cli.js dry-run",
+    "stage:run": "node stage/bin/cli.js run",
+    "stage:recon": "node stage/bin/cli.js recon",
+    "stage:action": "node stage/bin/cli.js action"
   },
   "dependencies": { "dotenv": "^18.0.10", "yaml": "^2.9.1" },
   "devDependencies": {}

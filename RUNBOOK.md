@@ -2,7 +2,16 @@
 
 Tài liệu vận hành. Mọi lệnh chạy từ thư mục gốc repo trên VPS.
 
-## 0. Unified pipeline v3 (mới)
+## 0. Stage pipeline v4 (tách lớp)
+
+- 2 tầng độc lập: `recon` (producer) → SQLite WAL bridge → `action` (consumer).
+- `node stage\bin\cli.js doctor | seed | recon | action | run | dry-run | stats | sweep | reset`.
+- Dry-run: `node stage\bin\cli.js dry-run --limit 10` (Recon thật + Action mô phỏng).
+- Offline/CI: thêm `--offline`.
+- Chi tiết state table + 12 nguyên nhân flaky + timeout: `stage/README.md`.
+- Bridge: `stage/data/bridge.db` (WAL), events audit, lease 120/180 s, sweeper 5 s.
+
+## 0.1 Unified pipeline v3
 
 - 1-click: `run.bat` (Windows) hoặc `./run.sh` → `doctor` + `cycle`.
 - Lệnh: `doctor | import --file inbox.txt | login | cycle [--dry-run|--mock] | post | verify | report | bench | proxies | dlq`.
