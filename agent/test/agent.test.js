@@ -1810,7 +1810,7 @@ test('review form selectors are explicit (radio rating, post-button, editor chec
   assert.ok(/_selectStar/.test(src));
   assert.ok(/star_not_selected/.test(src), 'submit path must refuse an unselected star');
   assert.ok(/post-button/.test(src), 'submit must target the post-button');
-  assert.ok(/text_not_accepted/.test(src), 'typing must be verified against the editor state');
+  assert.ok(/text_short/.test(src) && /text_overlong/.test(src), 'typing must be verified against the editor state on both sides');
   assert.ok(/execCommand\('insertText'/.test(src), 'contenteditable fallback must be insertText');
 });
 test('recon reuses an authenticated persistent profile without posting credentials', async () => {
@@ -2074,6 +2074,58 @@ test('a visible dialog is captured for the submit attempt', async () => {
   assert.ok(/human/i.test(out.text));
   const none = await adapter._modalState({ ev: async () => null }, {});
   assert.equal(none, null);
+});
+
+test('biz CTA is picked by href and draft/edit states are classified', () => {
+  const { pickReviewCta, ctaKindOf } = require('../src/adapters/yelp');
+  // Draft CTA for this business wins over the generic header link and the text.
+  const draft = pickReviewCta([
+    { text: 'Write a review', ariaLabel: '', href: '/writeareview' },
+    { text: 'Write a review', ariaLabel: '', href: '/writeareview/biz/70CmRSDl5Tj6iVOdEIgn1A' },
+    { text: 'Finish your review', ariaLabel: '', href: '/writeareview/biz/70CmRSDl5Tj6iVOdEIgn1A' },
+  ]);
+  assert.equal(draft.kind, 'draft');
+  assert.match(draft.href, /\/writeareview\/biz\//);
+  assert.equal(ctaKindOf('Continue your review', ''), 'draft');
+  assert.equal(ctaKindOf('Write a review', ''), 'write');
+
+  // An existing review is edit-only: classify as edit and never as writable.
+  const edit = pickReviewCta([{ text: 'Edit review', ariaLabel: '', href: '/writeareview/biz/X' }]);
+  assert.equal(edit.kind, 'edit');
+  assert.equal(ctaKindOf('Update your review', ''), 'edit');
+  assert.equal(ctaKindOf('', 'Edit your review'), 'edit');
+
+  // The generic header link alone is not a valid business CTA.
+  assert.equal(pickReviewCta([{ text: 'Write a review', ariaLabel: '', href: '/writeareview' }]), null);
+});
+
+test('_submitViaDom refuses to submit when the CTA is edit-only', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const B = {
+    ev: async (lane, expr) => (String(expr).includes('ctaKindOf')
+      ? JSON.stringify({ found: true, kind: 'edit', text: 'Edit review', href: '/writeareview/biz/X' })
+      : null),
+    send: async () => { throw new Error('must not click/submit'); },
+  };
+  const res = await adapter._submitViaDom(B, { sid: 's1' }, { id: 'x', alias: 'biz-x', rating: 5, comment: 'A real review body long enough to pass the guard.' }, 1000);
+  assert.equal(res.ok, false);
+  assert.equal(res.error, 'cta_edit_existing_review');
+  assert.equal(res.ctaCandidate.kind, 'edit');
+});
+
+test('editor length is bounded at 95%-105% and drafts are cleared first', () => {
+  const { editorLengthVerdict } = require('../src/adapters/yelp');
+  assert.equal(editorLengthVerdict(100, 100), 'ok');
+  assert.equal(editorLengthVerdict(95, 100), 'ok');
+  assert.equal(editorLengthVerdict(105, 100), 'ok');
+  assert.equal(editorLengthVerdict(94, 100), 'short');
+  assert.equal(editorLengthVerdict(106, 100), 'overlong');
+  assert.equal(editorLengthVerdict(200, 100), 'overlong', 'a doubled draft must never post');
+  const src = fs.readFileSync(path.join(ROOT, 'agent', 'src', 'adapters', 'yelp.js'), 'utf8');
+  assert.ok(/modifiers: 2, key: 'a'/.test(src), 'Ctrl+A must be sent as a real key');
+  assert.ok(/key: 'Backspace'/.test(src), 'Backspace must be sent as a real key');
+  assert.ok(/editorInitialLen/.test(src), 'initial editor length must be recorded');
+  assert.ok(/editor_not_cleared/.test(src), 'an editor that cannot be cleared must abort');
 });
 
 test('page shells and challenges are not classified as SCHEMA_DRIFT', () => {

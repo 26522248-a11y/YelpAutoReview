@@ -98,23 +98,71 @@ function classifyPageLoad({ status, html, url } = {}) {
   return { code: null, bytes, status: code || null, url: url || null };
 }
 
+// Button classification shared by the page picker and the unit tests.
+function ctaKindOf(text, ariaLabel) {
+  const blob = `${text || ''} ${ariaLabel || ''}`;
+  if (/edit (your )?review|update your review|edit review/i.test(blob)) return 'edit';
+  if (/write a review|start a review|finish your review|continue your review/i.test(blob)) {
+    return /finish your review|continue your review/i.test(blob) ? 'draft' : 'write';
+  }
+  return '';
+}
+
+// Pick the business review CTA. The generic header link (/writeareview) is
+// discarded; an edit-only page yields kind 'edit' so the caller can refuse.
+function pickReviewCta(candidates) {
+  const list = (candidates || []).map(c => ({ ...c, kind: c.kind || ctaKindOf(c.text, c.ariaLabel) }));
+  const bizHref = c => /\/writeareview\/biz\//i.test(String(c.href || ''));
+  const generic = c => /^\/writeareview\/?(?:[?#]|$)/i.test(String(c.href || ''));
+  const usable = list.filter(c => !((c.kind === 'write' || c.kind === 'draft') && generic(c)));
+  const biz = usable.filter(bizHref);
+  // A draft CTA means the form was already started for this business: resume it
+  // instead of starting a second review.
+  return biz.find(c => c.kind === 'draft')
+    || biz.find(c => c.kind === 'write')
+    || biz[0]
+    || usable.find(c => c.kind === 'write' || c.kind === 'draft')
+    || usable.find(c => c.kind === 'edit')
+    || null;
+}
+
+// Never post a truncated or duplicated body: 95%..105% of the wanted length.
+function editorLengthVerdict(haveLen, wantLen) {
+  if (!wantLen) return 'ok';
+  const r = Number(haveLen) / Number(wantLen);
+  if (r < 0.95) return 'short';
+  if (r > 1.05) return 'overlong';
+  return 'ok';
+}
+
 // Yelp ships a generic header link whose text is also "Write a review" and whose
 // href is "/writeareview" (the pick-a-business landing page). Clicking the first
 // text match lands the browser there with no /biz/<alias>, which is not the
-// review form. Prefer the business CTA that carries /writeareview/biz/.
-const REVIEW_CTA_JS = `(() => {
+// review form. Select by href first, then aria-label/text, and classify the
+// button: `edit` means a review already exists and must never be overwritten.
+const REVIEW_CTA_PICK_FN = `(function () {
+  const ctaKindOf = ${ctaKindOf.toString()};
+  const pickReviewCta = ${pickReviewCta.toString()};
   const all = [...document.querySelectorAll('a,button,[role="button"]')];
-  const labelled = all.filter(e => /write a review/i.test((e.textContent || '').trim()));
-  const href = e => (e && e.tagName === 'A' ? (e.getAttribute('href') || '') : '');
-  const bizCta = labelled.find(e => /\\/writeareview\\/biz\\//i.test(href(e)))
-    || labelled.find(e => /data-testid\\*?[^;]*review/i.test(e.getAttribute('data-testid') || ''));
-  if (bizCta) return bizCta;
-  return labelled.find(e => {
-    if (e.tagName !== 'A') return true;
-    const h = href(e);
-    if (/^\\/writeareview\\/?(?:[?#]|$)/i.test(h)) return false;
-    return /\\/biz\\//i.test(h) || /review/i.test(e.getAttribute('data-testid') || '');
-  }) || null;
+  const list = all.map(e => ({
+    el: e,
+    text: (e.innerText || e.textContent || '').trim().slice(0, 80),
+    ariaLabel: String(e.getAttribute('aria-label') || '').slice(0, 80),
+    href: e.tagName === 'A' ? String(e.getAttribute('href') || '') : '',
+    tag: e.tagName,
+  }));
+  const hit = pickReviewCta(list);
+  if (!hit) { window.__agentCta = null; return JSON.stringify({ found: false }); }
+  window.__agentCta = hit.el;
+  return JSON.stringify({ found: true, text: hit.text, ariaLabel: hit.ariaLabel, href: hit.href, kind: hit.kind, tag: hit.tag });
+})()`;
+
+const REVIEW_CTA_CLICK_JS = `(() => {
+  const el = window.__agentCta;
+  if (!el) return 'missing';
+  el.scrollIntoView({ block: 'center' });
+  el.click();
+  return 'clicked';
 })()`;
 
 function timeVisitedFor(ts, tz, seedKey) {
@@ -528,12 +576,15 @@ class YelpAdapter {
         const txt = document.body ? document.body.innerText : '';
         const open = (txt.match(/(\\d{1,2}(?::\\d{2})?\\s*(?:AM|PM)?\\s*[-–]\\s*\\d{1,2}(?::\\d{2})?\\s*(?:AM|PM)?)/i) || [])[1] || '';
         const btn = document.querySelector('[data-testid*="review" i], a[href*="writeareview"], button[aria-label*="review" i]');
-        const cta = ${REVIEW_CTA_JS};
+        const pick = (${REVIEW_CTA_PICK_FN})();
+        let cand = null;
+        try { cand = JSON.parse(pick || 'null'); } catch (e) { cand = null; }
+        const clickable = !!(cand && cand.found && (cand.kind === 'write' || cand.kind === 'draft'));
         const ta = document.querySelector('textarea');
         const ce = document.querySelector('[contenteditable="true"]');
         return JSON.stringify({
-          tz, open, origin: (btn || cta) ? 'biz-details-war-button' : '', title: document.title || '',
-          form: { cta: !!cta, textarea: !!ta, editable: !!ce },
+          tz, open, origin: (btn || (cand && cand.found)) ? 'biz-details-war-button' : '', title: document.title || '',
+          form: { cta: clickable, ctaKind: (cand && cand.kind) || null, ctaCandidate: cand, textarea: !!ta, editable: !!ce },
         });
       })()`), 6000, CODES.TIMEOUT).catch(() => null);
       let info = {};
@@ -613,13 +664,18 @@ class YelpAdapter {
   // submit path will use. Never types, never submits.
   async _openReviewForm(B, lane, input) {
     const rng = createSeededRng(`open:${input.id || input.alias || 'unknown'}`);
-    const clicked = await B.ev(lane, `(() => {
-      const el = ${REVIEW_CTA_JS};
-      if (!el) return 'missing';
-      el.scrollIntoView({ block: 'center' });
-      el.click();
-      return 'clicked';
-    })()`).catch(() => 'error');
+    const pickRaw = await B.ev(lane, REVIEW_CTA_PICK_FN).catch(() => null);
+    let cand = null;
+    try { cand = JSON.parse(pickRaw || 'null'); } catch (e) { cand = null; }
+    if (!cand || !cand.found) return { ctaClicked: 'missing', opened: false, error: 'cta_missing', ctaCandidate: cand };
+    if (cand.kind === 'edit') {
+      // A review already exists: never open the editor for a second submission.
+      return { ctaClicked: 'blocked', opened: false, error: 'cta_edit_existing_review', ctaCandidate: cand };
+    }
+    if (cand.kind !== 'write' && cand.kind !== 'draft') {
+      return { ctaClicked: 'unknown', opened: false, error: 'cta_unknown_kind', ctaCandidate: cand };
+    }
+    const clicked = await B.ev(lane, REVIEW_CTA_CLICK_JS).catch(() => 'error');
     if (clicked !== 'clicked') return { ctaClicked: clicked, opened: false, error: 'cta_' + clicked };
     await this._recoverReviewUrl(B, lane, input).catch(() => false);
 
@@ -642,6 +698,7 @@ class YelpAdapter {
     const star = (probe.textarea || probe.editable) ? await this._selectStar(B, lane, input.rating) : null;
     return {
       ctaClicked: clicked,
+      ctaCandidate: cand,
       opened: !!(probe.textarea || probe.editable),
       stars: Number(probe.stars || 0),
       starCount: star ? star.count : 0,
@@ -755,13 +812,18 @@ class YelpAdapter {
     const rating = Math.max(1, Math.min(5, Number(input.rating) || 5));
     const sid = lane.sid;
 
-    const cta = await B.ev(lane, `(() => {
-      const el = ${REVIEW_CTA_JS};
-      if (!el) return 'missing';
-      el.click();
-      return 'clicked';
-    })()`).catch(() => 'error');
-    if (cta !== 'clicked') return { ok: false, error: 'cta_' + cta };
+    const pickRaw = await B.ev(lane, REVIEW_CTA_PICK_FN).catch(() => null);
+    let cand = null;
+    try { cand = JSON.parse(pickRaw || 'null'); } catch (e) { cand = null; }
+    if (!cand || !cand.found) return { ok: false, error: 'cta_missing', ctaCandidate: cand };
+    if (cand.kind === 'edit') {
+      return { ok: false, error: 'cta_edit_existing_review', ctaCandidate: cand };
+    }
+    if (cand.kind !== 'write' && cand.kind !== 'draft') {
+      return { ok: false, error: 'cta_unknown_kind', ctaCandidate: cand };
+    }
+    const cta = await B.ev(lane, REVIEW_CTA_CLICK_JS).catch(() => 'error');
+    if (cta !== 'clicked') return { ok: false, error: 'cta_' + cta, ctaCandidate: cand };
     await this._recoverReviewUrl(B, lane, input).catch(() => false);
 
     let ready = false;
@@ -787,28 +849,67 @@ class YelpAdapter {
     const text = String(input.comment || '');
     const normalize = v => String(v || '').trim().replace(/\s+/g, ' ');
     const want = normalize(text);
-    // Small chunks + seeded pauses: large inserts are the usual cause of a
-    // truncated contenteditable state.
-    for (let i = 0; i < text.length;) {
-      const size = rng.int(10, 20);
-      const chunk = text.slice(i, i + size);
-      i += chunk.length;
-      // eslint-disable-next-line no-await-in-loop
-      await B.send('Input.insertText', { text: chunk }).catch(() => {});
-      // eslint-disable-next-line no-await-in-loop
-      await sleep(60 + rng.int(0, 140));
+    const editorValueJs = `(() => {
+      const el = document.querySelector('[contenteditable="true"][role="textbox"]') || document.querySelector('textarea') || document.querySelector('[contenteditable="true"]');
+      if (!el) return '';
+      const v = el.value !== undefined && el.value !== null ? el.value : (el.innerText || el.textContent || '');
+      return String(v);
+    })()`;
+    const editorText = async () => normalize(await B.ev(lane, editorValueJs).catch(() => ''));
+
+    // Yelp auto-saves a draft from the previous attempt. Read it first, and
+    // only type after the editor is verifiably empty (or skip typing when the
+    // draft already equals the exact text we want).
+    const editorInitial = await editorText();
+    const editorInitialLen = editorInitial.length;
+    let editorCleared = false;
+    let editorSkippedTyping = false;
+    if (editorInitial === want) {
+      editorSkippedTyping = true;
+    } else {
+      if (editorInitialLen > 0) {
+        await B.send('Input.dispatchKeyEvent', { type: 'keyDown', modifiers: 2, key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65 }, sid).catch(() => null);
+        await B.send('Input.dispatchKeyEvent', { type: 'keyUp', modifiers: 2, key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65 }, sid).catch(() => null);
+        await sleep(80);
+        await B.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 }, sid).catch(() => null);
+        await B.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 }, sid).catch(() => null);
+        await sleep(180);
+        let afterClear = await editorText();
+        if (afterClear.length) {
+          await B.ev(lane, `(() => {
+            const el = document.querySelector('[contenteditable="true"][role="textbox"]') || document.querySelector('textarea') || document.querySelector('[contenteditable="true"]');
+            if (!el) return false;
+            el.focus();
+            document.execCommand('selectAll');
+            document.execCommand('delete');
+            return true;
+          })()`).catch(() => false);
+          await sleep(150);
+          afterClear = await editorText();
+        }
+        if (afterClear.length) {
+          return {
+            ok: false, error: 'editor_not_cleared:' + afterClear.length,
+            submitAttempt: { editorInitialLen, editorBeforeLen: afterClear.length, editorCleared, editorSkippedTyping, ctaCandidate: cand },
+          };
+        }
+        editorCleared = true;
+      }
+      // Small chunks + seeded pauses: large inserts are the usual cause of a
+      // truncated contenteditable state.
+      for (let i = 0; i < text.length;) {
+        const size = rng.int(10, 20);
+        const chunk = text.slice(i, i + size);
+        i += chunk.length;
+        // eslint-disable-next-line no-await-in-loop
+        await B.send('Input.insertText', { text: chunk }).catch(() => {});
+        // eslint-disable-next-line no-await-in-loop
+        await sleep(60 + rng.int(0, 140));
+      }
     }
 
-    const editorText = async () => {
-      const raw = await B.ev(lane, `(() => {
-        const el = document.querySelector('[contenteditable="true"][role="textbox"]') || document.querySelector('textarea') || document.querySelector('[contenteditable="true"]');
-        if (!el) return '';
-        const v = el.value !== undefined && el.value !== null ? el.value : (el.innerText || el.textContent || '');
-        return String(v);
-      })()`).catch(() => '');
-      return normalize(raw);
-    };
-    let have = await editorText();
+    let have = editorSkippedTyping ? want : await editorText();
+    const editorBeforeLen = have.length;
     const ratio = t => (want.length ? t.length / want.length : 0);
     if (ratio(have) < 0.95) {
       // Append only what is missing, then re-measure. execCommand triggers the
@@ -823,7 +924,21 @@ class YelpAdapter {
       await sleep(300);
       have = await editorText();
     }
-    if (ratio(have) < 0.95) return { ok: false, error: 'text_not_accepted:' + have.length + '/' + want.length };
+    const editorLen = have.length;
+    const verdict = editorLengthVerdict(editorLen, want.length);
+    // Hard bound on both sides: never post a truncated or duplicated body.
+    if (verdict === 'short') {
+      return {
+        ok: false, error: 'text_short:' + editorLen + '/' + want.length,
+        submitAttempt: { editorInitialLen, editorBeforeLen, editorAfterLen: editorLen, editorCleared, editorSkippedTyping, ctaCandidate: cand },
+      };
+    }
+    if (verdict === 'overlong') {
+      return {
+        ok: false, error: 'text_overlong:' + editorLen + '/' + want.length,
+        submitAttempt: { editorInitialLen, editorBeforeLen, editorAfterLen: editorLen, editorCleared, editorSkippedTyping, ctaCandidate: cand },
+      };
+    }
 
     // Real mouse click on the button box: React/Lexical only react reliably to
     // trusted pointer events. `.click()` stays as a last-resort fallback.
@@ -858,14 +973,20 @@ class YelpAdapter {
       hitMatchesButton: !!(box && box.hitMatchesButton),
       hitSummary: (box && box.hitSummary) || null,
       text: (box && box.text) || '',
+      ctaCandidate: cand,
+      editorInitialLen,
+      editorBeforeLen,
+      editorAfterLen: null,
+      editorCleared,
+      editorSkippedTyping,
       posts: [],
       domErrors: [],
       modal: null,
       navigatedTo: null,
       at: new Date().toISOString(),
     };
-    if (!box || !box.found) return { ok: false, error: 'submit_missing_or_disabled', submitAttempt };
-    if (box.disabled) { submitAttempt.disabled = true; return { ok: false, error: 'submit_missing_or_disabled', submitAttempt }; }
+    if (!box || !box.found) { submitAttempt.editorAfterLen = have.length; return { ok: false, error: 'submit_missing_or_disabled', submitAttempt }; }
+    if (box.disabled) { submitAttempt.disabled = true; submitAttempt.editorAfterLen = have.length; return { ok: false, error: 'submit_missing_or_disabled', submitAttempt }; }
 
     const urlBefore = await B.ev(lane, 'location.href').catch(() => null);
     let tap = null;
@@ -906,7 +1027,6 @@ class YelpAdapter {
     submitAttempt.posts = (tap && tap.posts ? tap.posts : []).map(p => ({ url: p.url, at: p.at, bodyHead: p.bodyHead }));
     submitAttempt.navigatedTo = (tap && tap.navigatedTo) || null;
     const editorAfter = await editorText().catch(() => '');
-    submitAttempt.editorBeforeLen = have.length;
     submitAttempt.editorAfterLen = editorAfter.length;
     submitAttempt.domErrors = await B.ev(lane, `(() => {
       const nodes = [...document.querySelectorAll('[role="alert"],[data-testid*="error" i],[class*="alert" i],[class*="error" i]')];
@@ -1159,7 +1279,7 @@ class YelpAdapter {
         const err = new DriftError(`DOM submit failed: ${dom && dom.error ? dom.error : 'unknown'}`, {
           stage: 'action', status: state.status || 0, body: String(html || '').slice(0, 200000),
           missing: [`dom:${dom && dom.error ? dom.error : 'unknown'}`, 'browser review form', 'submit control'],
-          journey: ctxNow, submitAttempt: (dom && dom.submitAttempt) || null, url: state.url,
+          journey: ctxNow, submitAttempt: (dom && dom.submitAttempt) || (dom && dom.ctaCandidate ? { ctaCandidate: dom.ctaCandidate } : null), url: state.url,
         });
         err.url = state.url;
         throw err;
@@ -1263,4 +1383,4 @@ function createYelpAdapter(opts) {
   return new YelpAdapter(opts);
 }
 
-module.exports = { createYelpAdapter, YelpAdapter, parseProfile, cookieHeader, classifyPageLoad, HOST, sleep };
+module.exports = { createYelpAdapter, YelpAdapter, parseProfile, cookieHeader, classifyPageLoad, ctaKindOf, pickReviewCta, editorLengthVerdict, HOST, sleep };
