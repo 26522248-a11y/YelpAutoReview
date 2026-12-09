@@ -123,7 +123,10 @@ async function openBrowser(o = {}) {
     try { ws.close(); } catch (e) {}
     try { spawn('taskkill', ['/PID', String(chrome.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch (e) { try { chrome.kill(); } catch (x) {} }
     try { rl.close(); } catch (e) {}
-    setTimeout(() => { try { fs.rmSync(udd, { recursive: true, force: true }); } catch (e) {} }, 300);
+    // Persistent profiles (profileDir) belong to the account: closing the
+    // browser must never delete the user-data-dir. Only throwaway farm profiles
+    // are removed.
+    if (!o.profileDir) setTimeout(() => { try { fs.rmSync(udd, { recursive: true, force: true }); } catch (e) {} }, 300);
   }
   return { chrome, ws, send, sendS, ev, live, ref, close, first, LP, CP };
 }
