@@ -315,6 +315,7 @@ class AgentDaemon {
     } catch (e) { /* timeout */ }
     try { if (this.control) await this.control.close(); } catch (e) {}
     try { if (this.bridge) this.bridge.checkpoint(); } catch (e) {}
+    try { if (this.runtime) this.runtime.closeBrowsers(); } catch (e) {}
     try { if (this.forensics) this.forensics.close(); } catch (e) {}
     try { if (this.bridge) this.bridge.close(); } catch (e) {}
     try { if (this.lock) this.lock.release(); } catch (e) {}

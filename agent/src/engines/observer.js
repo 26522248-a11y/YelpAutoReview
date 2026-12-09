@@ -56,6 +56,25 @@ class Observer {
     }
     this.proxies = this.proxiesOverride || ProxyPool.fromFile(this.poolPath);
     this.adapter = this.adapterOverride || createYelpAdapter({ cfg: this.cfg, log: this.log });
+
+    // The observer must not exit through an IP that a posting account has pinned:
+    // a "read" and a "write" from the same residential exit is exactly the link
+    // the co-review graph is built to find.
+    try {
+      if (this.proxies && typeof this.proxies.all === 'function') {
+        const pinned = this.bridge.db.prepare('SELECT sticky_proxy_id FROM accounts WHERE sticky_proxy_id IS NOT NULL').all()
+          .map(r => String(r.sticky_proxy_id));
+        const overlap = this.proxies.all().filter(px => pinned.some(id => id === `${px.host}:${px.port}` || id === px.key));
+        if (overlap.length) {
+          throw new AppError(CODES.CONFIG_ERROR, `observer pool shares ${overlap.length} exit(s) with posting accounts`, {
+            hint: 'Use a dedicated observer pool; never read a bucket through an author IP.',
+          });
+        }
+      }
+    } catch (e) {
+      if (e && e.code === CODES.CONFIG_ERROR) throw e;
+      this.log.warn('observer_pool_check_failed', { error: String((e && e.message) || e).slice(0, 160) });
+    }
     return this;
   }
 

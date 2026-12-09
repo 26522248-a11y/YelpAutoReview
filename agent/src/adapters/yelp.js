@@ -360,7 +360,7 @@ class YelpAdapter {
     if (this.cfg.adapters.actionTransport === 'browser') {
       // Exact Chrome TLS/HTTP2 + cookies: execute the mutation inside the page.
       return this.browserSem.use(() => withTimeout(
-        this._createInBrowser(ctx, { ...input, alias: job.alias || null, city: job.city || null, ts: job.ts, id: job.id }),
+        this._createInBrowser(ctx, { ...input, alias: job.alias || null, city: job.city || null, ts: job.ts, id: job.id, handle: job.handle || null, profileDir: job.profileDir || null, locale: job.locale || 'en-US', tz: job.tz || null }),
         this.cfg.timeouts.browserCreateMs,
         CODES.TIMEOUT,
       ));
@@ -534,6 +534,7 @@ class YelpAdapter {
       locale: job.locale || 'en-US',
       tz: job.tz || null,
       dryRun: true,
+      handle: job.handle || null,
     };
     return this.browserSem.use(() => withTimeout(
       this._createInBrowser(ctx, input),
@@ -619,18 +620,19 @@ class YelpAdapter {
     const cdpConnectMs = Math.max(5000, Number(C.cdpConnectMs || 25000));
     const cdpNavMs = Math.max(3000, Number(C.cdpNavMs || 20000));
     const cdpCreateMs = Math.max(5000, Number(C.cdpCreateMs || 30000));
-    let B = null;
+    let B = input.handle || null;
+    let owned = !B;
     let udd = null;
     try {
-      await launchStagger({ cfg: this.cfg, log: this.log });
-      const opening = openBrowser({
+      if (owned) await launchStagger({ cfg: this.cfg, log: this.log });
+      const opening = owned ? openBrowser({
         proxy: ctx.proxy(),
         cacheDir: require('path').join(this.cfg.cacheDir, 'farm'),
         // Persistent profile: the same user-data-dir across recon and action.
         profileDir: input.profileDir || undefined,
         // Real visitor profile: images/fonts/media load for every session.
         assets: true,
-      });
+      }) : Promise.resolve(B);
       try {
         B = await withTimeout(opening, cdpConnectMs, CODES.TIMEOUT);
       } catch (e) {
@@ -685,40 +687,35 @@ class YelpAdapter {
         if (journey.tz && !input.timeVisited) input.timeVisited = timeVisitedFor(input.ts, journey.tz, input.id);
       }
       if (input.dryRun) {
+        const ok = journey.ok && journey.form && journey.form.cta;
+        if (!ok) {
+          let html = '';
+          try { html = await B.ev(lane, 'document.documentElement.outerHTML'); } catch (e) { /* ignore */ }
+          throw new DriftError('browser preview: review CTA not found on business page', {
+            stage: 'action', status: 0, body: String(html || '').slice(0, 200000),
+            missing: ['write-review-cta', 'journey.form.cta'],
+          });
+        }
         return {
           status: 0, verdict: 'preview', encid: null, shape: { preview: true }, journey,
           preview: { origin, tz: journey.tz || null, form: journey.form || null },
         };
       }
 
-      // Prefer a real DOM submission (click, type, submit) and fall back to the
-      // in-page fetch only when the form cannot be driven. The response is
-      // captured by the page hook installed in _submitViaDom.
+      // DOM only. A missing selector is a schema change, not a reason to fire a
+      // bare mutation: fail loudly so forensics captures the page and G1 shows it.
       const payloadInput = { ...input, reviewOrigin: origin };
-      const dom = await this._submitViaDom(B, lane, payloadInput, cdpCreateMs).catch(e => ({ error: String((e && e.message) || e).slice(0, 120) }));
-      if (dom && dom.ok) return { ...this._classify(dom.status, dom.body, false, dom.json), journey, mode: 'dom' };
-
-      const payload = JSON.stringify([{
-        operationName: 'CreateReview',
-        variables: { input: payloadInput },
-        extensions: { operationType: 'mutation', documentId: DOC_CREATE },
-      }]);
-      const expr = `(async()=>{try{const r=await fetch('/gql/batch',{method:'POST',credentials:'include',headers:{'content-type':'application/json','x-apollo-operation-name':'CreateReview'},body:${JSON.stringify(payload)}});const t=await r.text();return JSON.stringify({s:r.status,b:t});}catch(e){return JSON.stringify({s:0,b:'fetch:'+String((e&&e.message)||e)});}})()`;
-      const raw = await withTimeout(B.ev(lane, expr), cdpCreateMs, CODES.TIMEOUT);
-      let out = null;
-      try { out = JSON.parse(raw || 'null'); } catch (e) { out = null; }
-      if (!out || !out.s) {
-        throw new AppError(CODES.NETWORK_TIMEOUT, `browser create failed: ${truncate(out && out.b, 160)}`);
-      }
-      let json = null;
-      try { json = JSON.parse(out.b); } catch (e) { json = null; }
-      if (json === null) {
-        throw new DriftError('browser create: response is not JSON', {
-          stage: 'action', status: out.s, body: out.b,
-          missing: ['json body', '0.data.createReview', '0.errors'],
+      const dom = await this._submitViaDom(B, lane, payloadInput, cdpCreateMs)
+        .catch(e => ({ ok: false, error: 'exception:' + String((e && e.message) || e).slice(0, 80) }));
+      if (!dom || !dom.ok) {
+        let html = '';
+        try { html = await B.ev(lane, 'document.documentElement.outerHTML'); } catch (e) { /* ignore */ }
+        throw new DriftError(`DOM submit failed: ${dom && dom.error ? dom.error : 'unknown'}`, {
+          stage: 'action', status: 0, body: String(html || '').slice(0, 200000),
+          missing: [`dom:${dom && dom.error ? dom.error : 'unknown'}`, 'browser review form', 'submit control'],
         });
       }
-      return { ...this._classify(out.s, out.b, false, json), journey, mode: 'fetch', domError: dom && dom.error ? dom.error : null };
+      return { ...this._classify(dom.status, dom.body, false, dom.json), journey, mode: 'dom' };
     } catch (e) {
       if (isCdpDisconnectError(e)) {
         if (B && B.chrome && B.chrome.pid) killBrowserTree(B.chrome.pid);
@@ -726,7 +723,7 @@ class YelpAdapter {
       }
       throw e;
     } finally {
-      if (B) {
+      if (B && owned) {
         await closeBrowserAndProfile(B, {
           dir: udd,
           keep: !!input.profileDir,

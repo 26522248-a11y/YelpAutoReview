@@ -64,6 +64,7 @@ class DaemonEngine {
   stop(reason = 'signal') {
     if (this.stopped) return;
     this.stopped = true;
+    try { this.runtime.closeBrowsers(); } catch (e) { /* ignore */ }
     this.log.info('engine_stop', { reason });
   }
 
@@ -124,7 +125,10 @@ class DaemonEngine {
         try { await this.limiter.take(this.signal || undefined); } catch (e) { return null; }
       }
       const engine = kind === 'recon'
-        ? this.runtime.reconEngine(adapter, { loginSemaphore: this.loginSem, signal: this.signal })
+        ? this.runtime.reconEngine(adapter, {
+          loginSemaphore: this.loginSem, signal: this.signal,
+          keepBrowser: this.cfg.adapters.actionTransport === 'browser',
+        })
         : this.runtime.actionEngine(adapter, { signal: this.signal });
       this.inflight++;
       const t0 = now();
@@ -173,6 +177,7 @@ class DaemonEngine {
         }
       }
     } finally {
+      try { this.runtime.closeBrowsers(); } catch (e) { /* ignore */ }
       try { if (this.adapter) this.adapter.close(); } catch (e) { /* ignore */ }
     }
     return this.snapshot();

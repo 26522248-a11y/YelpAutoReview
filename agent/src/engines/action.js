@@ -37,6 +37,7 @@ class ActionEngine {
     this.offline = !!opts.offline;
     this.filter = opts.filter || {};
     this.signal = opts.signal || null;
+    this.browserSessions = opts.browserSessions || null;
     this.identity = opts.identity || new IdentityStore({ bridge: opts.bridge, cfg: opts.cfg, log: this.log });
     this.baseline = opts.baseline || new BaselineStore({ bridge: opts.bridge, cfg: opts.cfg, log: this.log });
     this.graph = opts.graph || new CoReviewGraph({ bridge: opts.bridge, cfg: opts.cfg, log: this.log });
@@ -89,6 +90,22 @@ class ActionEngine {
     } catch (e) { /* never fail an action for stats */ }
   }
 
+  // Take ownership of a live browser handle (recon may have left one). Removing
+  // it from the registry before use means every early return is safe: the tick's
+  // finally block always closes it.
+  _takeHandle(email) {
+    if (!this.browserSessions || !this.browserSessions.has(email)) return null;
+    const h = this.browserSessions.get(email);
+    this.browserSessions.delete(email);
+    return h;
+  }
+
+  _closeHandle(h) {
+    if (!h) return;
+    try { if (typeof h.close === 'function') h.close(); } catch (e) { /* already gone */ }
+    try { if (h.chrome && h.chrome.pid) process.kill(h.chrome.pid); } catch (e) { /* ignore */ }
+  }
+
   // Four cohort checks per review, executed later by the anonymous observer.
   _scheduleObserver(item, encid) {
     try {
@@ -103,6 +120,7 @@ class ActionEngine {
     const t0 = now();
     const item = this.bridge.claim('action', owner, this.filter);
     if (!item) return null;
+    const handle = this._takeHandle(item.account);
     const simulate = !!opts.simulate;
     let mutated = false;
     try {
@@ -131,6 +149,7 @@ class ActionEngine {
           locale: acc.locale || 'en-US',
           city: acc.city || null,
           profileDir: acc.profile_dir || null,
+          handle,
         });
         this.bridge.simulateAction(item.id, {
           verdict: 'preview', encid: null, status: 0, simulated: true,
@@ -172,6 +191,7 @@ class ActionEngine {
         id: item.id,
         reviewOrigin: payload.reviewOrigin || null,
         timeVisited: payload.timeVisited || payload.ts || undefined,
+        handle,
       };
       if (!job.biz) throw new AppError(CODES.VALIDATION_FAILED, 'item has no business encid');
       if (String(job.text).trim().length < 10) throw new AppError(CODES.NO_TEXT, 'item has no review text');
@@ -239,6 +259,14 @@ class ActionEngine {
       this.bridge.touchSession(item.id, ctx.toJSON());
 
       if (res.verdict === 'created' || res.verdict === 'already') {
+        if (res.verdict === 'already' && (!res.encid || typeof res.encid !== 'string')) {
+          // CANNOT_CREATE_REVIEW_UPDATE: the review already exists but the platform
+          // does not return its encid here. Trust the explicit code, not a 200.
+          this.bridge.completeAction(item.id, { verdict: 'already', encid: null, status: res.status, code: res.code || 'CANNOT_CREATE_REVIEW_UPDATE', shape: res.shape }, { outbox: !!(this.cfg.legacyOutbox && this.cfg.legacyOutbox.enabled === true) });
+          this.bridge.touchAccountAction(item.account);
+          this.log.info('action_already_update', { id: item.id, account: item.account, code: res.code || null });
+          return { id: item.id, state: 'ACTION_DONE', code: CODES.OK, verdict: 'already', ms: now() - t0, mutated: false };
+        }
         if (!res.encid || typeof res.encid !== 'string') {
           throw new DriftError('create: missing review_id after success response', {
             stage: 'action', status: res.status, body: res.text,
@@ -331,6 +359,8 @@ class ActionEngine {
         this.log.error('action_persist_failed', { id: item.id, err: truncate(e2.message, 160) });
         return { id: item.id, state: 'ERROR', code: info.code, ms: now() - t0, mutated };
       }
+    } finally {
+      this._closeHandle(handle);
     }
   }
 }

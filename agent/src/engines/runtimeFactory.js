@@ -77,6 +77,7 @@ function createRuntime(cfg, deps = {}) {
         offline: !!cfg.offline,
         filter: opts.filter || {},
         signal: opts.signal || null,
+        browserSessions,
         identity, baseline, graph, content, guard,
       });
     },

@@ -1584,3 +1584,88 @@ test('author engines contain no NotRecommended read and no Math.random journey',
   assert.ok(!/Math\.random\(/.test(yelp), 'browser journey/timing must use createSeededRng');
   assert.ok(/createSeededRng/.test(yelp), 'seeded RNG must be used');
 });
+test('browser session handle is closed when action defers or paces', async () => {
+  const { ActionEngine } = require('../src/engines/action');
+  const dir = tmpDir('session-leak');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 60000, leaseActionMs: 60000 });
+  const noop = { debug() {}, info() {}, warn() {}, error() {} };
+  const text = 'This review is long enough to pass the minimum length requirement and describe a real visit.';
+  const mk = suffix => {
+    const account = `leak-${suffix}@example.com`;
+    const target = `biz-leak-${suffix}`;
+    bridge.upsertTarget({ alias: target, biz: 'BIZ', name: 'B', city: 'San Francisco' });
+    bridge.seedItems([{ account, target, payload: { alias: target, rating: 5, text } }]);
+    const it = bridge.claim('recon', 'setup');
+    bridge.passRecon(it.id, {
+      session: { proxy_url: 'direct://', user_agent: 'ua', cookies: [{ name: 'zss', value: 'x' }], created_at: Date.now(), expires_at: Date.now() + 600000, tz: 'America/Los_Angeles' },
+      facts: { alias: target, biz: 'BIZ', rating: 5, text },
+    });
+    return { account, target };
+  };
+  const sessions = new Map();
+  let closed = 0;
+  const engine = new ActionEngine({
+    cfg, bridge, browserSessions: sessions,
+    adapter: { create: async () => { throw new Error('must not mutate'); }, close() {} },
+    proxies: null, forensics: null, log: noop, offline: true,
+  });
+  engine._pace = async () => ({ skip: true, waitMs: 1000, reason: 'ACCOUNT_COOLDOWN' });
+  try {
+    const paced = mk('pace');
+    sessions.set(paced.account, { close() { closed++; } });
+    const r1 = await engine.tick('w');
+    assert.equal(r1.state, 'ACTION_RETRY');
+    assert.equal(closed, 1, 'pace skip must close the pre-opened browser');
+    assert.equal(sessions.size, 0, 'registry must not retain a closed handle');
+
+    engine.guard = {
+      run: () => ({ ok: false, wouldBlock: true, staticBlockers: [], blockers: ['pacing:weekly_cap:1/1'], deferMs: 1000, warnings: [], details: {} }),
+    };
+    const deferred = mk('defer');
+    sessions.set(deferred.account, { close() { closed++; } });
+    const r2 = await engine.tick('w');
+    assert.equal(r2.state, 'RECON_PASSED');
+    assert.equal(closed, 2, 'defer must close the pre-opened browser');
+    assert.equal(sessions.size, 0);
+  } finally { bridge.close(); }
+});
+
+test('CANNOT_CREATE_REVIEW_UPDATE classifies as already without encid', () => {
+  const a = Object.create(YelpAdapter.prototype);
+  const body = JSON.stringify([{ data: { createReview: { code: 'CANNOT_CREATE_REVIEW_UPDATE' } } }]);
+  const r = a._classify(200, body, false, JSON.parse(body));
+  assert.equal(r.verdict, 'already');
+  assert.equal(r.encid, null);
+});
+
+test('browser journey is DOM-only and fails loud on selector drift', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'agent', 'src', 'adapters', 'yelp.js'), 'utf8');
+  const start = src.indexOf('async _createInBrowser(');
+  const end = src.indexOf('async login(', start);
+  assert.ok(start > 0 && end > start);
+  const body = src.slice(start, end);
+  assert.ok(/DOM submit failed/.test(body), 'missing DOM selector must throw');
+  assert.ok(!/credentials:\s*'include'/.test(body), 'no bare in-page mutation fallback');
+  assert.ok(!/browser create failed/.test(body), 'old fetch fallback must be gone');
+});
+
+test('observer refuses a proxy exit pinned by a posting account', () => {
+  const { Observer } = require('../src/engines/observer');
+  const dir = tmpDir('observer-sticky');
+  const posting = path.join(dir, 'posting.txt');
+  const observerPool = path.join(dir, 'observer.txt');
+  fs.writeFileSync(posting, '10.0.0.9:8080\n');
+  fs.writeFileSync(observerPool, '10.0.0.5:8080\n');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.upsertAccount({ email: 'pinned@example.com', pass: 'x', state: 'valid', stickyProxyId: '10.0.0.5:8080' });
+    const o = new Observer({
+      cfg: { proxiesFile: posting, observer: { proxyPoolPath: observerPool }, recon: {}, timeouts: {} },
+      bridge,
+      adapter: { close() {} },
+    });
+    assert.throws(() => o.init(), /shares 1 exit/);
+  } finally { bridge.close(); }
+});
