@@ -87,6 +87,9 @@ function codeOf(e) {
   const msg = String(e.message || e).toLowerCase();
   const status = Number(e.status || (e.meta && e.meta.status) || 0);
   if (/locked|another (run|command)/.test(msg)) return CODES.LOCKED;
+  // A profile probe that could not resolve its state (timeout / stalled page)
+  // is a transport problem: retryable, never AUTH_INVALID.
+  if (/profile[_ ]?check[_ ]?(inconclusive|timeout)/.test(msg)) return CODES.NETWORK_TIMEOUT;
   if (/proxy exhausted|no .*proxies|proxy pool (is )?empty/.test(msg)) return CODES.PROXY_EXHAUSTED;
   if (/407|proxy auth|proxy 40\d|dead proxy/.test(msg)) return CODES.PROXY_DEAD;
   if (status === 407 || status === 403) return CODES.PROXY_DEAD;

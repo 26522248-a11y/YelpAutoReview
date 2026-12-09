@@ -92,9 +92,29 @@ class ReconEngine {
     //    /login we keep the SAME browser and log in inside it.
     const hasProfile = fs.existsSync(profileDir) && fs.readdirSync(profileDir).length > 0;
     if (hasProfile && typeof this.adapter.openProfile === 'function') {
-      const pre = await this.adapter.openProfile({
+      const checkMs = Math.max(10000, Number(this.cfg.timeouts.profileCheckMs || 45000));
+      let pre;
+      const opening = this.adapter.openProfile({
         proxy, tz: acc.tz, locale: acc.locale, profileDir, ip: proxy && proxy.key,
+        timeoutMs: Math.max(5000, checkMs - 20000),
       });
+      try {
+        pre = await withTimeout(opening, checkMs, CODES.NETWORK_TIMEOUT);
+      } catch (e) {
+        // Reap a browser that arrives after the deadline; it must not become an
+        // orphan process holding the profile lock.
+        opening.then(late => { try { late && late.browser && late.browser.close(); } catch (x) { /* ignore */ } }).catch(() => {});
+        // A stalled probe is a transport/status problem, never proof that the
+        // account is broken: retryable, and the browser is reaped if it lands late.
+        const info = classifyError(e);
+        this.log.warn('profile_check_unresolved', {
+          account: acc.email, reason: 'timeout', code: info.code, ms: checkMs,
+        });
+        throw new AppError(CODES.NETWORK_TIMEOUT, `profile check did not resolve in ${checkMs}ms`, {
+          hint: 'Re-run later with a different proxy; do not delete cookies or re-auth by hand.',
+          profileCheck: { reason: 'timeout', elapsedMs: checkMs },
+        });
+      }
       if (pre && pre.loggedIn && pre.session && Array.isArray(pre.session.cookies) && pre.session.cookies.length) {
         const ctx = SessionContext.fromLogin({ session: pre.session }, proxy, this.cfg.recon.sessionTtlMs, { locale: acc.locale, tz: acc.tz });
         this.bridge.upsertAccount({
@@ -108,11 +128,25 @@ class ReconEngine {
       }
       if (pre && pre.loginRequired) {
         preBrowser = pre.browser;
-        this.log.info('profile_login_required', { account: acc.email, url: pre.url });
+        this.log.info('profile_login_required', { account: acc.email, url: pre.url, reason: pre.reason || 'login' });
       } else {
+        const st = (pre && pre.state) || {};
         try { pre.browser.close(); } catch (e) { /* ignore */ }
-        throw new AppError(CODES.AUTH_INVALID, `profile check inconclusive: ${(pre && (pre.reason || pre.url || pre.error)) || 'unknown'}`, {
-          hint: 'Open the profile manually. Do not delete cookies or rotate proxies automatically.',
+        this.log.warn('profile_check_unresolved', {
+          account: acc.email,
+          reason: (pre && (pre.reason || pre.error)) || 'unknown',
+          url: st.url || (pre && pre.url) || '', title: st.title || '', status: st.status || 0,
+          readyState: st.readyState || 'unknown', hasZss: !!st.hasZss, elapsedMs: st.elapsedMs || 0,
+        });
+        // Inconclusive is not evidence of a dead account. Retryable, no quarantine,
+        // and accounts.state is left untouched.
+        throw new AppError(CODES.NETWORK_TIMEOUT, `profile check inconclusive: ${(pre && (pre.reason || pre.error || pre.url)) || 'unknown'}`, {
+          hint: 'Re-run later with a different proxy; do not delete cookies or re-auth by hand.',
+          profileCheck: {
+            reason: (pre && pre.reason) || 'unknown',
+            url: st.url || '', title: st.title || '', status: st.status || 0,
+            readyState: st.readyState || 'unknown', hasZss: !!st.hasZss, elapsedMs: st.elapsedMs || 0,
+          },
         });
       }
     }

@@ -25,6 +25,7 @@ const DEFAULTS = {
     connectMs: 10000,
     resolveMs: 10000,
     profileMs: 10000,
+    profileCheckMs: 45000,
     loginMs: 180000,
     precheckMs: 10000,
     createMs: 20000,
@@ -171,7 +172,7 @@ const SCHEMA = {
   limits: { default: D.num, reconMax: D.num, actionMax: D.num },
   timeouts: {
     commandMs: D.num, maxCommandMs: D.num, dbBusyMs: D.num, connectMs: D.num,
-    resolveMs: D.num, profileMs: D.num, loginMs: D.num, precheckMs: D.num,
+    resolveMs: D.num, profileMs: D.num, profileCheckMs: D.num, loginMs: D.num, precheckMs: D.num,
     createMs: D.num, browserCreateMs: D.num, probeMs: D.num, idlePollMs: D.num,
     idleExitMs: D.num,
   },

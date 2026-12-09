@@ -1872,7 +1872,11 @@ test('recon logs in on the same browser when the profile says login required', a
   let loginBrowser = null;
   const browser = { id: 'B1', closed: false, close() { this.closed = true; } };
   const adapter = {
-    openProfile: async () => ({ loggedIn: false, loginRequired: true, browser, url: 'https://www.yelp.com/login/' }),
+    openProfile: async () => ({
+      loggedIn: false, loginRequired: true, reason: 'login_redirect', browser,
+      url: 'https://www.yelp.com/login/',
+      state: { url: 'https://www.yelp.com/login/', title: 'Log In - Yelp', status: 200, readyState: 'interactive', hasZss: false, elapsedMs: 1200 },
+    }),
     login: async (opts) => {
       loginBrowser = opts.browser;
       return { row: { state: 'ok', session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua', tz: 'America/New_York' } }, browser };
@@ -1900,7 +1904,7 @@ test('recon logs in on the same browser when the profile says login required', a
   } finally { bridge.close(); }
 });
 
-test('recon closes the browser and fails loud when the profile check is inconclusive', async () => {
+test('an inconclusive profile check is retryable, never quarantine or account damage', async () => {
   const { ReconEngine } = require('../src/engines/recon');
   const dir = tmpDir('recon-challenge');
   const cfg = loadConfig({ dataDir: dir });
@@ -1913,8 +1917,12 @@ test('recon closes the browser and fails loud when the profile check is inconclu
   let closed = 0;
   const browser = { close() { closed++; } };
   const adapter = {
-    openProfile: async () => ({ loggedIn: false, loginRequired: false, challenge: true, browser, url: 'https://www.yelp.com/profile' }),
-    login: async () => { throw new Error('must not log in'); },
+    openProfile: async () => ({
+      loggedIn: false, loginRequired: false, browser, url: 'https://www.yelp.com/profile',
+      reason: 'profile_check_inconclusive',
+      state: { url: 'https://www.yelp.com/profile', title: 'Profile', status: 200, readyState: 'loading', hasZss: false, elapsedMs: 45000 },
+    }),
+    login: async () => { throw new Error('must not log in on an inconclusive probe'); },
     close() {},
   };
   try {
@@ -1931,10 +1939,55 @@ test('recon closes the browser and fails loud when the profile check is inconclu
       offline: true, keepBrowser: true, browserSessions: new Map(),
     });
     const res = await engine.tick('w');
-    assert.equal(res.state, 'QUARANTINE');
-    assert.equal(res.code, 'AUTH_INVALID');
+    assert.equal(res.code, 'NETWORK_TIMEOUT', 'inconclusive probe must be retryable');
+    assert.equal(res.state, 'RECON_FAILED', 'inconclusive probe must not quarantine the item');
     assert.equal(closed, 1, 'inconclusive profile check must close the browser');
+    const acc = bridge.getAccount('challenge@example.com');
+    assert.equal(acc.state, 'valid', 'account must not be marked dead/invalid');
   } finally { bridge.close(); }
+});
+
+test('a /login redirect is detected in seconds and falls through to login on the same browser', async () => {
+  const { checkProfileSession } = require('../../pipeline/lib/loginfarm');
+  const calls = [];
+  const B = {
+    first: 'T1',
+    send: async (m) => { calls.push(m); return { result: { sessionId: 'S1' } }; },
+    sendS: async (lane, m, p) => { calls.push(`${m} ${p && p.url ? p.url : ''}`); return { result: {} }; },
+    ev: async () => JSON.stringify({
+      url: 'https://www.yelp.com/login/?cnt=1', title: 'Log In - Yelp', status: 200,
+      readyState: 'interactive', login: true, userDetails: false, challenge: false,
+    }),
+  };
+  const t0 = Date.now();
+  const out = await checkProfileSession(B, { timeoutMs: 20000, ip: '1.2.3.4' });
+  const ms = Date.now() - t0;
+  assert.equal(out.loggedIn, false);
+  assert.equal(out.loginRequired, true);
+  assert.equal(out.reason, 'login_redirect');
+  assert.ok(ms < 3000, `login redirect must be detected fast, took ${ms}ms`);
+  assert.deepEqual(
+    Object.keys(out.state).sort(),
+    ['elapsedMs', 'hasZss', 'readyState', 'status', 'title', 'url'],
+  );
+});
+
+test('a stalled profile probe ends on its own budget with a retryable reason', async () => {
+  const { checkProfileSession } = require('../../pipeline/lib/loginfarm');
+  const B = {
+    first: 'T1',
+    send: async () => ({ result: { sessionId: 'S1' } }),
+    sendS: async () => ({ result: {} }),
+    ev: async () => null, // renderer stalled, no state ever
+  };
+  const t0 = Date.now();
+  const out = await checkProfileSession(B, { timeoutMs: 2000 });
+  const ms = Date.now() - t0;
+  assert.equal(out.loggedIn, false);
+  assert.equal(out.loginRequired, false);
+  assert.match(out.reason, /profile_check_(timeout|inconclusive)/);
+  assert.ok(ms < 12000, `probe must respect its budget, took ${ms}ms`);
+  assert.ok(out.state.elapsedMs >= 1000 && out.state.elapsedMs < 12000);
 });
 test('page shells and challenges are not classified as SCHEMA_DRIFT', () => {
   const { classifyPageLoad } = require('../src/adapters/yelp');

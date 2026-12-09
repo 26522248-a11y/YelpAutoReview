@@ -245,47 +245,123 @@ async function captureSession(B, lane, ip) {
 }
 
 // Positive profile check. Only /user_details + an auth cookie counts as
-// logged-in; "no #ajax-login" alone is not evidence.
-async function checkProfileSession(B, o = {}) {
-  const lane = { sid: null };
-  try {
-    const a = await B.send('Target.attachToTarget', { targetId: B.first, flatten: true });
-    lane.sid = a && a.result && a.result.sessionId;
-    if (!lane.sid) return { loggedIn: false, reason: 'no_lane' };
-    await setupTab(B, lane, { tz: o.tz, locale: o.locale, assets: true });
+// logged-in; "no #ajax-login" alone is not evidence. Every phase is bounded:
+// a slow proxy or a stalled renderer must never turn a status check into a
+// multi-minute hang, and a /login redirect must be detected within seconds.
+const delay = ms => new Promise(r => setTimeout(r, ms));
 
-    const settle = async (url) => {
-      await B.sendS(lane, 'Page.navigate', { url });
-      let last = null;
-      for (let i = 0; i < 16; i++) {
-        await sleep(700);
-        const raw = await B.ev(lane, `JSON.stringify({
-          url: location.href,
-          title: document.title,
-          login: !!document.getElementById('ajax-login'),
-          challenge: /unusual traffic|are you a robot|verify you are human/i.test((document.body && document.body.innerText) || '')
-        })`).catch(() => null);
-        try { last = JSON.parse(raw || 'null'); } catch (e) { last = null; }
-        if (last && (/\/user_details/.test(last.url) || /\/login/.test(last.url) || last.challenge)) break;
+function withDeadline(p, ms) {
+  return new Promise(res => {
+    let done = false;
+    const t = setTimeout(() => { if (!done) { done = true; res(null); } }, Math.max(0, ms));
+    Promise.resolve(p).then(
+      v => { if (!done) { done = true; clearTimeout(t); res(v); } },
+      () => { if (!done) { done = true; clearTimeout(t); res(null); } },
+    );
+  });
+}
+
+const PROFILE_STATE_JS = `(() => {
+  const nav = (performance.getEntriesByType('navigation')[0]) || {};
+  return JSON.stringify({
+    url: location.href,
+    title: document.title,
+    status: Number(nav.responseStatus) || 0,
+    readyState: document.readyState,
+    login: !!document.getElementById('ajax-login') || /(^|\\/)login(\\/|\\?|$)/.test(location.pathname),
+    userDetails: /\\/user_details/.test(location.pathname),
+    challenge: /unusual traffic|are you a robot|verify you are human/i.test((document.body && document.body.innerText) || ''),
+  });
+})()`;
+
+async function checkProfileSession(B, o = {}) {
+  const t0 = Date.now();
+  const budget = Math.max(2000, Number(o.timeoutMs || 20000));
+  const left = () => budget - (Date.now() - t0);
+  const state = { url: '', title: '', status: 0, readyState: 'unknown', hasZss: false, elapsedMs: 0 };
+  const snapshot = () => ({ ...state, elapsedMs: Date.now() - t0 });
+  const lane = { sid: null };
+  const readState = async (ms) => {
+    const raw = await withDeadline(B.ev(lane, PROFILE_STATE_JS), Math.min(4000, Math.max(500, ms)));
+    let s = null;
+    try { s = JSON.parse(raw || 'null'); } catch (e) { s = null; }
+    if (s && s.url) {
+      state.url = s.url;
+      state.title = String(s.title || '');
+      state.status = Number(s.status) || 0;
+      state.readyState = s.readyState || 'unknown';
+    }
+    state.elapsedMs = Date.now() - t0;
+    return s;
+  };
+  try {
+    const a = await withDeadline(B.send('Target.attachToTarget', { targetId: B.first, flatten: true }), Math.min(5000, left()));
+    lane.sid = a && a.result && a.result.sessionId;
+    if (!lane.sid) return { loggedIn: false, loginRequired: false, reason: 'no_lane', state: snapshot() };
+    await withDeadline(setupTab(B, lane, { tz: o.tz, locale: o.locale, assets: true }), Math.min(10000, left()));
+
+    // Navigate once. Page.navigate is bounded: a hung CDP must not block recon.
+    await withDeadline(B.sendS(lane, 'Page.navigate', { url: 'https://www.yelp.com/profile' }), Math.min(8000, left()));
+
+    // Fast path: a logged-out profile redirects to /login (or renders #ajax-login)
+    // within a few seconds. Return immediately and let the caller log in inside
+    // this same browser.
+    let last = null;
+    const fastEnd = Date.now() + Math.min(8000, Math.max(1000, left()));
+    while (Date.now() < fastEnd) {
+      await delay(400);
+      last = await readState(fastEnd - Date.now());
+      if (last && last.login) {
+        return { loggedIn: false, loginRequired: true, reason: 'login_redirect', url: state.url, state: snapshot() };
       }
-      return last;
-    };
+      if (last && last.userDetails) break;
+    }
 
     // /profile is Account Settings when logged in; it does NOT redirect to
-    // /user_details. Positive check: follow /user_details, which resolves to
-    // /user_details?userid=... only for an authenticated session.
-    let last = await settle('https://www.yelp.com/profile');
-    if (last && !/\/login/.test(last.url) && !/\/user_details/.test(last.url)) {
-      last = await settle('https://www.yelp.com/user_details');
+    // /user_details. Follow /user_details, which only resolves to
+    // /user_details?userid=... for an authenticated session.
+    if (!last || !last.userDetails) {
+      if (left() <= 500) return { loggedIn: false, loginRequired: false, reason: 'profile_check_timeout', timedOut: true, url: state.url, state: snapshot() };
+      await withDeadline(B.sendS(lane, 'Page.navigate', { url: 'https://www.yelp.com/user_details' }), Math.min(8000, left()));
+      const end = Date.now() + Math.max(500, left());
+      while (Date.now() < end) {
+        await delay(400);
+        last = await readState(end - Date.now());
+        if (last && last.login) {
+          return { loggedIn: false, loginRequired: true, reason: 'login_redirect', url: state.url, state: snapshot() };
+        }
+        if (last && last.userDetails) break;
+      }
     }
-    const session = await captureSession(B, lane, o.ip);
-    const auth = (session.cookies || []).some(c => c && (c.name === 'zss' || c.name === 'ys') && c.value);
-    const url = last && last.url ? last.url : '';
-    if (last && /\/user_details/.test(url) && auth) return { loggedIn: true, loginRequired: false, session, url };
-    if (last && /\/login/.test(url)) return { loggedIn: false, loginRequired: true, url };
-    return { loggedIn: false, loginRequired: false, challenge: !!(last && last.challenge), url, reason: 'profile_check_inconclusive' };
+
+    const cookies = await withDeadline(B.sendS(lane, 'Network.getAllCookies', {}), Math.min(3000, Math.max(500, left())));
+    const list = (cookies && cookies.result && cookies.result.cookies) || [];
+    const own = list.filter(c => c && /(^|\.)yelp\.com$/.test(String(c.domain || '')));
+    state.hasZss = own.some(c => c && (c.name === 'zss' || c.name === 'ys') && c.value);
+    const session = await withDeadline(captureSession(B, lane, o.ip), Math.min(3000, Math.max(500, left())));
+
+    if (last && last.userDetails && state.hasZss && session) {
+      return { loggedIn: true, loginRequired: false, session, url: state.url, state: snapshot() };
+    }
+    if (last && last.login) {
+      return { loggedIn: false, loginRequired: true, reason: 'login_redirect', url: state.url, state: snapshot() };
+    }
+    return {
+      loggedIn: false,
+      loginRequired: false,
+      challenge: !!(last && last.challenge),
+      url: state.url,
+      reason: last ? 'profile_check_inconclusive' : 'profile_check_timeout',
+      timedOut: !last,
+      state: snapshot(),
+    };
   } catch (e) {
-    return { loggedIn: false, loginRequired: false, error: String((e && e.message) || e).slice(0, 120) };
+    return {
+      loggedIn: false, loginRequired: false,
+      error: String((e && e.message) || e).slice(0, 120),
+      reason: 'profile_check_timeout',
+      state: snapshot(),
+    };
   }
 }
 
