@@ -375,7 +375,7 @@ async function loginFarm(o = {}) {
             const w = onRow ? onRow(row, { lane, B }) : null;
             if (w && typeof w.then === 'function') await w;
           } catch (e) { log('onRow_err', { email: row.email, err: String(e && e.message || e) }); }
-          if (!o.keepBrowser) { try { await B.sendS(lane, 'Network.clearBrowserCookies', {}); } catch (e) {} }
+          if (!o.keepBrowser && !o.profileDir) { try { await B.sendS(lane, 'Network.clearBrowserCookies', {}); } catch (e) {} }
           if (lane.posted % 25 === 0) { lane.csrf = await csrfOf(B, lane); }
         } else {
           if (row.state === 'link') link++;

@@ -311,7 +311,7 @@ async function runStages(ctx, mode) {
     accountId: f.accountId,
     rate: f.rate,
     idleMs: f.idleMs || ctx.cfg.timeouts.idleExitMs,
-    keepBrowser: mode === 'both' && !f.dryRun,
+    keepBrowser: mode === 'both',
     budgetMs: Math.max(1000, hardMs - 750),
   });
   const exit = decideExit(outcome);

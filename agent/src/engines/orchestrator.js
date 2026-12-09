@@ -292,6 +292,7 @@ class Orchestrator {
     const loops = [];
     const loopOpts = {
       endAt, idleMs, simulate, filter,
+      keepBrowser: !!opts.keepBrowser,
       reconBudget: unlimited ? Number.MAX_SAFE_INTEGER : limit,
       actionBudget: unlimited ? Number.MAX_SAFE_INTEGER : limit,
     };

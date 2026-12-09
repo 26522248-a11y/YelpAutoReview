@@ -425,6 +425,46 @@ class YelpAdapter {
     }
   }
 
+  // G1 helper: click the CTA, wait for the editor, report the selectors the
+  // submit path will use. Never types, never submits.
+  async _openReviewForm(B, lane, input) {
+    const rng = createSeededRng(`open:${input.id || input.alias || 'unknown'}`);
+    const clicked = await B.ev(lane, `(() => {
+      const el = [...document.querySelectorAll('a,button,[role="button"]')].find(e => /write a review/i.test((e.textContent || '').trim()));
+      if (!el) return 'missing';
+      el.scrollIntoView({ block: 'center' });
+      el.click();
+      return 'clicked';
+    })()`).catch(() => 'error');
+    if (clicked !== 'clicked') return { ctaClicked: clicked, opened: false, error: 'cta_' + clicked };
+
+    let probe = null;
+    for (let i = 0; i < 18; i++) {
+      await sleep(300 + rng.int(0, 250));
+      const raw = await B.ev(lane, `(() => {
+        const stars = document.querySelectorAll('[aria-label*="star" i],[data-testid*="star" i],[data-testid*="rating" i],input[name*="rating" i]').length;
+        const ta = !!document.querySelector('textarea');
+        const ce = !!document.querySelector('[contenteditable="true"]');
+        const submit = [...document.querySelectorAll('button,[role="button"]')]
+          .some(e => /(post review|submit review|submit)/i.test((e.textContent || '').trim()) && !e.disabled);
+        return JSON.stringify({ stars, textarea: ta, editable: ce, submit, url: location.href, title: document.title });
+      })()`).catch(() => null);
+      try { probe = JSON.parse(raw || 'null'); } catch (e) { probe = null; }
+      if (probe && (probe.textarea || probe.editable)) break;
+    }
+    if (!probe) return { ctaClicked: clicked, opened: false, error: 'probe_failed' };
+    return {
+      ctaClicked: clicked,
+      opened: !!(probe.textarea || probe.editable),
+      stars: Number(probe.stars || 0),
+      textarea: !!probe.textarea,
+      editable: !!probe.editable,
+      submit: !!probe.submit,
+      url: probe.url || null,
+      title: String(probe.title || '').slice(0, 120),
+    };
+  }
+
   // Drive the real form: click the CTA, pick stars, type into the editor, click
   // submit, and read the captured CreateReview response. Returns null-ish on any
   // missing element so the caller can fall back to the in-page fetch.
@@ -687,13 +727,24 @@ class YelpAdapter {
         if (journey.tz && !input.timeVisited) input.timeVisited = timeVisitedFor(input.ts, journey.tz, input.id);
       }
       if (input.dryRun) {
-        const ok = journey.ok && journey.form && journey.form.cta;
-        if (!ok) {
+        if (!journey.ok || !journey.form || !journey.form.cta) {
           let html = '';
           try { html = await B.ev(lane, 'document.documentElement.outerHTML'); } catch (e) { /* ignore */ }
           throw new DriftError('browser preview: review CTA not found on business page', {
             stage: 'action', status: 0, body: String(html || '').slice(0, 200000),
             missing: ['write-review-cta', 'journey.form.cta'],
+          });
+        }
+        // Open the form for real, verify every selector the submit path needs,
+        // then stop before typing or submitting.
+        const opened = await this._openReviewForm(B, lane, input).catch(() => ({ opened: false, error: 'exception' }));
+        journey.form = { ...(journey.form || {}), ...opened };
+        if (!opened.opened) {
+          let html = '';
+          try { html = await B.ev(lane, 'document.documentElement.outerHTML'); } catch (e) { /* ignore */ }
+          throw new DriftError('browser preview: review form did not open after CTA click', {
+            stage: 'action', status: 0, body: String(html || '').slice(0, 200000),
+            missing: ['review-form', 'textarea or contenteditable', `probe:${opened.error || 'no-editor'}`],
           });
         }
         return {
