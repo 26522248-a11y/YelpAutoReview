@@ -711,6 +711,9 @@ class Bridge {
       .run(JSON.stringify(meta || {}), now(), String(id));
     this.event(id, 'forensics', 'DRIFT', (meta && meta.code) || CODES.SCHEMA_DRIFT, {
       missing: (meta && meta.missing) || [], file: meta && meta.file,
+      url: (meta && meta.url) || null,
+      journey: (meta && meta.journey) || null,
+      submitAttempt: (meta && meta.submitAttempt) || null,
     });
   }
 

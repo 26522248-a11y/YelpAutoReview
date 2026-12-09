@@ -351,6 +351,10 @@ class ActionEngine {
           status: e.status || (e.meta && e.meta.status),
           url: e.url || '',
           body: (isDrift ? e.body : (e.meta && e.meta.body)) || '',
+          // Journey + submit diagnostics belong with the drift: the next agent
+          // must see where it navigated and what the submit attempt did.
+          journey: (e.meta && e.meta.journey) || null,
+          submitAttempt: (e.meta && e.meta.submitAttempt) || null,
         });
         this.bridge.markDrift(item.id, drift);
       }

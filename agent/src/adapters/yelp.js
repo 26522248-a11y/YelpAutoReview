@@ -655,30 +655,72 @@ class YelpAdapter {
     };
   }
 
+  // CDP Network tap: every POST to yelp.com in the submit window plus the JSON
+  // responses, including bodies. Nothing touches the page's own JS objects.
+  _networkTap(B, sid) {
+    const tap = { posts: [], responses: [], bodies: new Map(), navigatedTo: null, stop: null };
+    if (typeof B.on !== 'function') return tap;
+    const subs = [];
+    subs.push(B.on('Network.requestWillBeSent', (p) => {
+      try {
+        const req = (p && p.request) || {};
+        if (String(req.method || '').toUpperCase() !== 'POST') return;
+        const url = String(req.url || '');
+        if (!/yelp\.com/.test(url)) return;
+        tap.posts.push({ requestId: p.requestId, url, at: now(), bodyHead: String(req.postData || '').slice(0, 400) });
+      } catch (e) { /* ignore */ }
+    }));
+    subs.push(B.on('Network.responseReceived', (p) => {
+      try {
+        const r = (p && p.response) || {};
+        const url = String(r.url || '');
+        if (!/yelp\.com/.test(url)) return;
+        const posted = tap.posts.some(x => x.requestId === p.requestId);
+        if (!posted && !/gql|graphql|review|batch/i.test(url)) return;
+        tap.responses.push({ requestId: p.requestId, url, status: Number(r.status) || 0, mimeType: String(r.mimeType || ''), at: now() });
+      } catch (e) { /* ignore */ }
+    }));
+    subs.push(B.on('Page.frameNavigated', (p) => {
+      try {
+        const f = (p && p.frame) || {};
+        if (!f.parentId && /yelp\.com/.test(String(f.url || ''))) tap.navigatedTo = String(f.url);
+      } catch (e) { /* ignore */ }
+    }));
+    tap.stop = () => { for (const un of subs) { try { if (typeof un === 'function') un(); } catch (e) { /* ignore */ } } };
+    return tap;
+  }
+
+  // Read the body of each new JSON response and return the first one that looks
+  // like a create-review result. Endpoint-agnostic: matches business markers,
+  // not just /gql/batch.
+  async _tapResult(B, sid, tap) {
+    if (!tap || !tap.responses || !tap.responses.length) return null;
+    for (const r of tap.responses.slice()) {
+      if (tap.bodies.has(r.requestId)) continue;
+      if (!/json/i.test(r.mimeType) && !/gql|graphql|review|batch/i.test(r.url)) continue;
+      let body = null;
+      try {
+        const b = await withTimeout(B.send('Network.getResponseBody', { requestId: r.requestId }, sid), 3000, CODES.TIMEOUT);
+        body = (b && b.result && b.result.body) || null;
+      } catch (e) { body = null; }
+      if (!body) continue;
+      tap.bodies.set(r.requestId, true);
+      let json = null;
+      try { json = JSON.parse(body); } catch (e) { json = null; }
+      const marker = /CreateReview|CANNOT_CREATE_REVIEW_UPDATE|"reviewId"|"review_id"|"encid"/i.test(body);
+      if (marker) return { ok: true, status: r.status, body, json, url: r.url };
+    }
+    return null;
+  }
+
   // Drive the real form: click the CTA, pick stars, type into the editor, click
-  // submit, and read the captured CreateReview response. Returns null-ish on any
-  // missing element so the caller can fall back to the in-page fetch.
+  // submit, and read the CreateReview response from the CDP Network layer.
+  // No page monkey-patching: overriding window.fetch both misses XHR/bound
+  // fetch/other endpoints and is an anti-bot tell.
   async _submitViaDom(B, lane, input, timeoutMs) {
     const rng = createSeededRng(`dom:${input.id || input.alias || 'unknown'}`);
     const rating = Math.max(1, Math.min(5, Number(input.rating) || 5));
-    // Install a fetch hook before submit so the page reports its own response.
-    await B.ev(lane, `(() => {
-      if (window.__reviewHooked) return true;
-      window.__reviewHooked = true;
-      const orig = window.fetch;
-      window.fetch = async function (...args) {
-        const res = await orig.apply(this, args);
-        try {
-          const url = String(args[0] && args[0].url ? args[0].url : args[0]);
-          if (url.indexOf('/gql/batch') >= 0) {
-            const body = await res.clone().text();
-            window.__reviewResult = { status: res.status, body };
-          }
-        } catch (e) {}
-        return res;
-      };
-      return true;
-    })()`).catch(() => {});
+    const sid = lane.sid;
 
     const cta = await B.ev(lane, `(() => {
       const el = ${REVIEW_CTA_JS};
@@ -750,32 +792,86 @@ class YelpAdapter {
     }
     if (ratio(have) < 0.95) return { ok: false, error: 'text_not_accepted:' + have.length + '/' + want.length };
 
-    const submitted = await B.ev(lane, `(() => {
+    // Real mouse click on the button box: React/Lexical only react reliably to
+    // trusted pointer events. `.click()` stays as a last-resort fallback.
+    const boxRaw = await B.ev(lane, `(() => {
       const btn = document.querySelector('button[data-testid="post-button"]');
       const el = btn || [...document.querySelectorAll('button,[role="button"]')].find(e => /(post review|submit review)/i.test((e.textContent || '').trim()));
-      if (!el || el.disabled) return false;
-      el.click();
-      return true;
-    })()`).catch(() => false);
-    if (!submitted) return { ok: false, error: 'submit_missing_or_disabled' };
+      if (!el) return JSON.stringify({ found: false });
+      el.scrollIntoView({ block: 'center' });
+      const r = el.getBoundingClientRect();
+      return JSON.stringify({
+        found: true, disabled: !!el.disabled, selector: btn ? 'post-button' : 'text-match',
+        x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2),
+        w: Math.round(r.width), h: Math.round(r.height), text: (el.textContent || '').trim().slice(0, 40),
+      });
+    })()`).catch(() => null);
+    let box = null;
+    try { box = JSON.parse(boxRaw || 'null'); } catch (e) { box = null; }
+    const submitAttempt = {
+      selector: (box && box.selector) || 'missing',
+      disabled: !!(box && box.disabled),
+      found: !!(box && box.found),
+      box: box ? { x: box.x, y: box.y, w: box.w, h: box.h } : null,
+      text: (box && box.text) || '',
+      posts: [],
+      domErrors: [],
+      navigatedTo: null,
+      at: new Date().toISOString(),
+    };
+    if (!box || !box.found) return { ok: false, error: 'submit_missing_or_disabled', submitAttempt };
+    if (box.disabled) { submitAttempt.disabled = true; return { ok: false, error: 'submit_missing_or_disabled', submitAttempt }; }
 
-    const end = now() + Math.max(5000, Number(timeoutMs || 30000));
-    while (now() < end) {
+    const urlBefore = await B.ev(lane, 'location.href').catch(() => null);
+    let tap = null;
+    try {
+      await B.send('Network.enable', {}, sid);
+      tap = this._networkTap(B, sid);
+      await B.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: box.x, y: box.y }, sid);
+      await sleep(80 + rng.int(0, 120));
+      await B.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button: 'left', clickCount: 1 }, sid).catch(() => null);
+      await B.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: box.x, y: box.y, button: 'left', clickCount: 1 }, sid).catch(() => null);
+    } catch (e) {
+      // Fall back to a DOM click; capture still runs because Network.enable was
+      // attempted before the click.
+      tap = tap || this._networkTap(B, sid);
+      await B.ev(lane, `(() => {
+        const btn = document.querySelector('button[data-testid="post-button"]');
+        const el = btn || [...document.querySelectorAll('button,[role="button"]')].find(e => /(post review|submit review)/i.test((e.textContent || '').trim()));
+        if (el) el.click();
+        return !!el;
+      })()`).catch(() => {});
+    }
+
+    const deadline = now() + Math.max(5000, Number(timeoutMs || 30000));
+    const startUrl = urlBefore || null;
+    let result = null;
+    while (now() < deadline) {
       // eslint-disable-next-line no-await-in-loop
-      const raw = await B.ev(lane, 'window.__reviewResult ? JSON.stringify(window.__reviewResult) : null').catch(() => null);
-      if (raw) {
-        let out = null;
-        try { out = JSON.parse(raw); } catch (e) { out = null; }
-        if (out && out.status) {
-          let json = null;
-          try { json = JSON.parse(out.body); } catch (e) { json = null; }
-          if (json) return { ok: true, status: out.status, body: out.body, json };
-        }
+      result = await this._tapResult(B, sid, tap).catch(() => null);
+      if (result) break;
+      if (tap && tap.navigatedTo && (!startUrl || tap.navigatedTo !== startUrl)) {
+        result = { ok: true, status: 200, body: '', json: null, navigatedTo: tap.navigatedTo };
+        break;
       }
       // eslint-disable-next-line no-await-in-loop
       await sleep(250);
     }
-    return { ok: false, error: 'no_response' };
+
+    submitAttempt.posts = (tap && tap.posts ? tap.posts : []).map(p => ({ url: p.url, at: p.at, bodyHead: p.bodyHead }));
+    submitAttempt.navigatedTo = (tap && tap.navigatedTo) || null;
+    const editorAfter = await editorText().catch(() => '');
+    submitAttempt.editorBeforeLen = have.length;
+    submitAttempt.editorAfterLen = editorAfter.length;
+    submitAttempt.domErrors = await B.ev(lane, `(() => {
+      const nodes = [...document.querySelectorAll('[role="alert"],[data-testid*="error" i],[class*="alert" i],[class*="error" i]')];
+      return JSON.stringify(nodes.slice(0, 5).map(n => (n.innerText || n.textContent || '').trim().slice(0, 160)).filter(Boolean));
+    })()`).catch(() => '[]');
+    try { submitAttempt.domErrors = JSON.parse(submitAttempt.domErrors || '[]'); } catch (e) { submitAttempt.domErrors = []; }
+    if (tap && typeof tap.stop === 'function') tap.stop();
+
+    if (result) return { ...result, submitAttempt };
+    return { ok: false, error: 'no_response', submitAttempt };
   }
 
   // G1 entry point: run the whole journey on a real Chrome profile and stop
@@ -1017,7 +1113,7 @@ class YelpAdapter {
         const err = new DriftError(`DOM submit failed: ${dom && dom.error ? dom.error : 'unknown'}`, {
           stage: 'action', status: state.status || 0, body: String(html || '').slice(0, 200000),
           missing: [`dom:${dom && dom.error ? dom.error : 'unknown'}`, 'browser review form', 'submit control'],
-          journey: ctxNow, url: state.url,
+          journey: ctxNow, submitAttempt: (dom && dom.submitAttempt) || null, url: state.url,
         });
         err.url = state.url;
         throw err;
@@ -1052,7 +1148,7 @@ class YelpAdapter {
       throw new AppError(CODES.CONFIG_ERROR, `browser profile unavailable: ${e.message}`);
     }
     const B = await loginFarmMod.openBrowser({
-      proxy, cacheDir: require('path').join(this.cfg.cacheDir, 'farm'), profileDir, assets: true,
+      proxy, cacheDir: require('path').join(this.cfg.cacheDir, 'farm'), profileDir, assets: true, log: this.log,
     });
     // Hard budget for the status probe itself: never let a slow proxy turn this
     // into a multi-minute hang. The caller wraps browser launch separately.

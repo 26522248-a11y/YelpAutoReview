@@ -1989,6 +1989,73 @@ test('a stalled profile probe ends on its own budget with a retryable reason', a
   assert.ok(ms < 12000, `probe must respect its budget, took ${ms}ms`);
   assert.ok(out.state.elapsedMs >= 1000 && out.state.elapsedMs < 12000);
 });
+test('submit capture uses a CDP Network tap, not a page fetch patch', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const handlers = new Map();
+  let bodyCalls = 0;
+  const B = {
+    on: (method, fn) => { handlers.set(method, fn); return () => handlers.delete(method); },
+    send: async (method, params) => {
+      if (method === 'Network.getResponseBody' && params.requestId === 'R1') {
+        bodyCalls++;
+        return { result: { body: JSON.stringify({ data: { createReview: { reviewId: 'rv-1', encid: 'rv-1' } }, __typename: 'CreateReviewSuccess' }) } };
+      }
+      return { result: {} };
+    },
+  };
+  const tap = adapter._networkTap(B, 'S1');
+  const emit = (m, p) => { const f = handlers.get(m); if (f) f(p); };
+  emit('Network.requestWillBeSent', { requestId: 'R1', request: { method: 'POST', url: 'https://www.yelp.com/gql/batch', postData: '{"operationName":"CreateReview"}' } });
+  emit('Network.responseReceived', { requestId: 'R1', response: { url: 'https://www.yelp.com/gql/batch', status: 200, mimeType: 'application/json' } });
+  assert.equal(tap.posts.length, 1, 'POST to yelp must be recorded');
+  const res = await adapter._tapResult(B, 'S1', tap);
+  assert.equal(res.ok, true);
+  assert.match(res.body, /CreateReviewSuccess/);
+  assert.equal(await adapter._tapResult(B, 'S1', tap), null, 'a body must be read once');
+  assert.equal(bodyCalls, 1);
+
+  // Non-/gql endpoint and a business error are still captured.
+  emit('Network.requestWillBeSent', { requestId: 'R2', request: { method: 'POST', url: 'https://www.yelp.com/graphql', postData: '{}' } });
+  emit('Network.responseReceived', { requestId: 'R2', response: { url: 'https://www.yelp.com/graphql', status: 400, mimeType: 'application/json' } });
+  const B2 = { ...B, send: async () => ({ result: { body: '{"errors":[{"message":"CANNOT_CREATE_REVIEW_UPDATE"}]}' } }) };
+  const res2 = await adapter._tapResult(B2, 'S1', tap);
+  assert.equal(res2.ok, true);
+  assert.equal(res2.status, 400);
+
+  tap.stop();
+  emit('Network.requestWillBeSent', { requestId: 'R3', request: { method: 'POST', url: 'https://www.yelp.com/gql/batch' } });
+  assert.equal(tap.posts.length, 2, 'stop() must detach the listeners');
+});
+
+test('the submit path has no window.fetch patch and clicks through CDP', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'agent', 'src', 'adapters', 'yelp.js'), 'utf8');
+  assert.ok(!/window\.__reviewHooked/.test(src), 'page fetch hook must be gone');
+  assert.ok(!/window\.fetch\s*=/.test(src), 'monkey-patching window.fetch must be gone');
+  assert.ok(/_networkTap/.test(src), 'CDP Network tap must be installed');
+  assert.ok(/Network\.getResponseBody/.test(src), 'response bodies must come from CDP');
+  assert.ok(/Input\.dispatchMouseEvent/.test(src), 'submit must use a trusted mouse event');
+});
+
+test('SCHEMA_DRIFT meta carries journey and submit_attempt', async () => {
+  const { Forensics } = require('../src/core/forensics');
+  const dir = tmpDir('forensics-journey');
+  const f = new Forensics({ dir });
+  try {
+    const meta = await f.saveDrift({
+      stage: 'action', code: 'SCHEMA_DRIFT', itemId: 'i1', account: 'a@b.c', target: 'biz-x',
+      missing: ['dom:no_response'], status: 200, url: 'https://www.yelp.com/writeareview/biz/X',
+      body: '<html><body><div id="main">' + 'x'.repeat(300) + '</div></body></html>',
+      journey: { ok: false, steps: [{ url: 'https://www.yelp.com/biz/biz-x', readyState: 'interactive' }] },
+      submitAttempt: { selector: 'post-button', disabled: false, posts: [{ url: 'https://www.yelp.com/gql/batch' }], domErrors: [] },
+    });
+    const disk = JSON.parse(fs.readFileSync(path.join(dir, 'latest_drift.json'), 'utf8'));
+    assert.deepEqual(disk.journey, meta.journey);
+    assert.equal(disk.journey.steps.length, 1);
+    assert.equal(disk.submitAttempt.selector, 'post-button');
+    assert.equal(disk.submitAttempt.posts.length, 1);
+  } finally { f.close(); }
+});
+
 test('page shells and challenges are not classified as SCHEMA_DRIFT', () => {
   const { classifyPageLoad } = require('../src/adapters/yelp');
   const short = classifyPageLoad({ status: 200, html: '<html data-cookbook-theme="light"><head></head></html>' });

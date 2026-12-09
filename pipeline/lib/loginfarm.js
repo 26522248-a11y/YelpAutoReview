@@ -73,6 +73,11 @@ async function openBrowser(o = {}) {
     '--proxy-server=http://127.0.0.1:' + LP, '--remote-debugging-port=' + CP, 'about:blank',
   ];
   const chrome = spawn(CHROME, flags, { stdio: 'ignore', windowsHide: true });
+  try {
+    const launch = { pid: chrome.pid, profile: !!o.profileDir, at: new Date().toISOString() };
+    if (typeof o.log === 'function') o.log('browser_launched', launch);
+    else if (o.log && typeof o.log.info === 'function') o.log.info('browser_launched', launch);
+  } catch (e) { /* logging must never break a launch */ }
   // Tự chết theo parent: orchestrator bị SIGKILL/Task Manager thì Chrome không được sống mồ côi.
   const wd = setInterval(() => {
     try { process.kill(process.ppid, 0); } catch (e) {
@@ -91,11 +96,24 @@ async function openBrowser(o = {}) {
 
   let id = 0;
   const pend = new Map();
+  // CDP event fan-out. Network.requestWillBeSent / responseReceived /
+  // Page.frameNavigated are needed by the submit path; responses are not enough.
+  const listeners = new Map();
+  const on = (method, fn) => {
+    const set = listeners.get(method) || new Set();
+    set.add(fn);
+    listeners.set(method, set);
+    return () => { try { set.delete(fn); } catch (e) { /* ignore */ } };
+  };
   ws.addEventListener('message', e => {
     let m; try { m = JSON.parse(e.data); } catch (x) { return; }
     if (m.method === 'Fetch.requestPaused') {
       try { ws.send(JSON.stringify({ id: ++id, method: 'Fetch.failRequest', params: { requestId: m.params.requestId, errorReason: 'BlockedByClient' }, sessionId: m.sessionId })); } catch (x) {}
       return;
+    }
+    if (m.method) {
+      const set = listeners.get(m.method);
+      if (set) for (const fn of set) { try { fn(m.params, m.sessionId); } catch (x) { /* listener errors are not fatal */ } }
     }
     if (m.id && pend.has(m.id)) { const f = pend.get(m.id); pend.delete(m.id); f(m); }
   });
@@ -128,7 +146,7 @@ async function openBrowser(o = {}) {
     // are removed.
     if (!o.profileDir) setTimeout(() => { try { fs.rmSync(udd, { recursive: true, force: true }); } catch (e) {} }, 300);
   }
-  return { chrome, ws, send, sendS, ev, live, ref, close, first, LP, CP };
+  return { chrome, ws, send, sendS, ev, on, live, ref, close, first, LP, CP };
 }
 
 const ARM = sitekey => `(function(){
