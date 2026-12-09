@@ -1852,3 +1852,45 @@ test('recon closes the browser and fails loud when the profile check is inconclu
     assert.equal(closed, 1, 'inconclusive profile check must close the browser');
   } finally { bridge.close(); }
 });
+test('page shells and challenges are not classified as SCHEMA_DRIFT', () => {
+  const { classifyPageLoad } = require('../src/adapters/yelp');
+  const short = classifyPageLoad({ status: 200, html: '<html data-cookbook-theme="light"><head></head></html>' });
+  assert.equal(short.code, 'PAGE_LOAD_INCOMPLETE');
+  const blocked = classifyPageLoad({ status: 403, html: '<html><body>datadome captcha-delivery</body></html>' });
+  assert.equal(blocked.code, 'CHALLENGE_BLOCKED');
+  const big = '<html><body>' + 'x'.repeat(5000) + '<a>Write a review</a></body></html>';
+  assert.equal(classifyPageLoad({ status: 200, html: big }).code, null, 'loaded page with no CTA is drift, not page-load');
+});
+
+test('mutated stays false when the browser fails before the submit click', async () => {
+  const { ActionEngine } = require('../src/engines/action');
+  const { AppError, CODES } = require('../src/core/errors');
+  const dir = tmpDir('mutated-flag');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 60000, leaseActionMs: 60000 });
+  const text = 'This review is long enough to pass the minimum length requirement and describe a real visit.';
+  try {
+    bridge.upsertTarget({ alias: 'biz-m', biz: 'BIZ-M', name: 'M', city: 'Norfolk' });
+    bridge.seedItems([{ account: 'm@example.com', target: 'biz-m', payload: { alias: 'biz-m', rating: 5, text } }]);
+    const it = bridge.claim('recon', 'setup');
+    bridge.passRecon(it.id, {
+      session: { proxy_url: 'direct://', user_agent: 'ua', cookies: [{ name: 'zss', value: 'x' }], created_at: Date.now(), expires_at: Date.now() + 600000, tz: 'America/New_York' },
+      facts: { alias: 'biz-m', biz: 'BIZ-M', rating: 5, text },
+    });
+    const engine = new ActionEngine({
+      cfg, bridge,
+      adapter: {
+        create: async () => { throw new AppError(CODES.PAGE_LOAD_INCOMPLETE, 'page shell', { url: 'https://www.yelp.com/biz/biz-m', status: 200, body: '<html></html>' }); },
+        close() {},
+      },
+      proxies: null, forensics: null,
+      log: { debug() {}, info() {}, warn() {}, error() {} },
+      offline: true,
+    });
+    engine._pace = async () => ({ skip: false, waitMs: 0 });
+    const res = await engine.tick('w');
+    assert.equal(res.mutated, false, 'navigation/page failure must not count as a mutation');
+    assert.equal(res.code, 'PAGE_LOAD_INCOMPLETE');
+  } finally { bridge.close(); }
+});

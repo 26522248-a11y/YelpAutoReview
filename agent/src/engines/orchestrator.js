@@ -71,7 +71,7 @@ class Orchestrator {
       || (kind === 'action' && ((res.state === 'ACTION_DONE' && (!res.code || res.code === 'OK')) || (res.simulated && !res.code)));
     // Session/auth lifecycle events are not infrastructure failures; they must
     // not accumulate toward an OPEN breaker.
-    if (!['SESSION_EXPIRED', 'AUTH_INVALID', 'NEEDS_EMAIL'].includes(String(res.code || ''))) {
+    if (!['SESSION_EXPIRED', 'AUTH_INVALID', 'NEEDS_EMAIL', 'CHALLENGE_BLOCKED', 'PAGE_LOAD_INCOMPLETE'].includes(String(res.code || ''))) {
       this.breakers[kind].record(ok, res.code || (ok ? 'OK' : 'UNKNOWN_ERROR'));
       this._persistBreakers();
     }
@@ -147,12 +147,15 @@ class Orchestrator {
         }
         if (!this._reserve(kind, opts)) break;
         if (!breaker.allow()) {
+          // Release the slot: a leaked reservation makes the next reserve fail and
+          // silently ends the loop (the HALF_OPEN action breaker did exactly that).
+          this._finishReservation(kind, false);
           const remain = Math.max(50, Math.min(1000, (breaker.snapshot().openForMs || 1000)));
           await sleep(jitter(remain, 0.2), this.signal || undefined).catch(() => {});
           continue;
         }
         if (kind === 'action') {
-          try { await this.limiter.take(this.signal || undefined); } catch (e) { this._stop('signal'); break; }
+          try { await this.limiter.take(this.signal || undefined); } catch (e) { this._finishReservation(kind, false); this._stop('signal'); break; }
         }
 
         let res = null;
@@ -211,6 +214,10 @@ class Orchestrator {
       }
     } finally {
       try { if (adapter) adapter.close(); } catch (e) {}
+      // A stage that has exited can no longer serve its remaining queue; the
+      // other stage must not wait on it (otherwise quarantine + leftover recon
+      // items spin forever).
+      if (this.activeStages) this.activeStages[kind] = false;
     }
   }
 
@@ -218,6 +225,8 @@ class Orchestrator {
     try {
       const s = this.bridge.stats();
       const active = this.activeStages || { recon: true, action: true };
+      // A stage whose budget is spent must count as idle, otherwise the action
+      // loop waits forever on recon items nobody is allowed to claim.
       const reconIdle = !active.recon || s.ready.recon === 0;
       const actionIdle = !active.action || s.ready.action === 0;
       return reconIdle && actionIdle && s.leased === 0;
@@ -300,6 +309,10 @@ class Orchestrator {
       reconBudget: unlimited ? Number.MAX_SAFE_INTEGER : limit,
       actionBudget: unlimited ? Number.MAX_SAFE_INTEGER : limit,
     };
+    this.reconBudget = loopOpts.reconBudget;
+    this.actionBudget = loopOpts.actionBudget;
+    this.reconDone = false;
+    this.actionDone = false;
     if (doRecon) for (let i = 0; i < reconConcurrency; i++) loops.push(this._loop('recon', loopOpts));
     if (doAction) for (let i = 0; i < actionConcurrency; i++) loops.push(this._loop('action', loopOpts));
 

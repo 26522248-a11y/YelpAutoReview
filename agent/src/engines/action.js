@@ -250,11 +250,11 @@ class ActionEngine {
         return { id: item.id, state: 'ACTION_RETRY', code: pace.reason, ms: now() - t0, mutated: false };
       }
 
-      mutated = true;
       const createMs = this.cfg.adapters.actionTransport === 'browser'
         ? Number(this.cfg.timeouts.browserCreateMs || 90000) + 2000
         : this.cfg.timeouts.createMs + 1000;
       const res = await withTimeout(this.adapter.create(ctx, job), createMs, CODES.NETWORK_TIMEOUT);
+      mutated = true;
       assertCreateShape(res);
       this.bridge.touchSession(item.id, ctx.toJSON());
 
@@ -329,6 +329,16 @@ class ActionEngine {
       }
 
       let drift = null;
+      if ([CODES.CHALLENGE_BLOCKED, CODES.PAGE_LOAD_INCOMPLETE].includes(info.code) && this.forensics) {
+        try {
+          const snap = await this.forensics.saveDrift({
+            stage: 'action', code: info.code, itemId: item.id, account: item.account, target: item.target,
+            missing: [info.code], url: e.url || (e.meta && e.meta.url), status: e.status || (e.meta && e.meta.status),
+            body: (e.body || (e.meta && e.meta.body)) || '', journey: (e.meta && e.meta.journey) || null,
+          });
+          this.log.warn('action_page_blocked', { id: item.id, code: info.code, url: e.url || (e.meta && e.meta.url), journey: (e.meta && e.meta.journey) || null, snapshot: snap && snap.file });
+        } catch (e3) { /* snapshot is best effort */ }
+      }
       if (info.code === CODES.SCHEMA_DRIFT && this.forensics) {
         const isDrift = e instanceof DriftError || e.name === 'DriftError';
         drift = await this.forensics.saveDrift({

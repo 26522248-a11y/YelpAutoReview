@@ -55,6 +55,23 @@ function tzOffsetMs(ms, tz) {
   }
 }
 
+const PAGE_MIN_BYTES = 4096;
+const PAGE_MIN_NODES = 10;
+
+// A 280-byte Cookbook shell or a DataDome page is not "selector drift".
+// Classify the page before blaming the parser.
+function classifyPageLoad({ status, html, url } = {}) {
+  const text = String(html || '');
+  const bytes = text.length;
+  const code = Number(status) || 0;
+  const hasBody = /<body[\s>]/i.test(text);
+  const challenge = code === 403
+    || /captcha-delivery|datadome|unusual traffic|are you a robot|verify you are human/i.test(text);
+  if (challenge) return { code: 'CHALLENGE_BLOCKED', bytes, status: code || null, url: url || null };
+  if (bytes < PAGE_MIN_BYTES || !hasBody) return { code: 'PAGE_LOAD_INCOMPLETE', bytes, status: code || null, url: url || null };
+  return { code: null, bytes, status: code || null, url: url || null };
+}
+
 function timeVisitedFor(ts, tz, seedKey) {
   const dayMs = 86400e3;
   const nowMs = Date.now();
@@ -372,6 +389,42 @@ class YelpAdapter {
   // Human journey before the mutation: internal search, then the business page,
   // then reading/scroll. Returns the review origin observed on the page (so the
   // mutation claims what actually happened) and the page timezone.
+  async _pageState(B, lane) {
+    const raw = await B.ev(lane, `(() => {
+      const nav = (performance.getEntriesByType('navigation')[0]) || {};
+      const html = document.documentElement ? document.documentElement.outerHTML : '';
+      return JSON.stringify({
+        url: location.href,
+        title: document.title,
+        status: Number(nav.responseStatus) || 0,
+        readyState: document.readyState,
+        bytes: html.length,
+        hasBody: !!document.body,
+        bodyLen: document.body ? (document.body.innerText || '').length : 0,
+      });
+    })()`).catch(() => null);
+    try { return JSON.parse(raw || 'null') || { url: '', title: '', status: 0, readyState: 'unknown', bytes: 0, hasBody: false, bodyLen: 0 }; }
+    catch (e) { return { url: '', title: '', status: 0, readyState: 'unknown', bytes: 0, hasBody: false, bodyLen: 0 }; }
+  }
+
+  // Wait until the document is complete AND actually rendered content. A bare
+  // readyState=complete with a 280-byte shell is exactly what broke the run.
+  async _waitStable(B, lane, opts = {}) {
+    const timeout = Math.max(1000, Number(opts.timeoutMs || 20000));
+    const minBytes = Math.max(512, Number(opts.minBytes || PAGE_MIN_BYTES));
+    const end = now() + timeout;
+    let last = null;
+    while (now() < end) {
+      // eslint-disable-next-line no-await-in-loop
+      last = await this._pageState(B, lane);
+      if (last.readyState === 'complete' && last.hasBody && last.bytes >= minBytes) return last;
+      if (last.status === 403) return last;
+      // eslint-disable-next-line no-await-in-loop
+      await sleep(300);
+    }
+    return last;
+  }
+
   async _browseJourney(B, lane, sid, input, navMs) {
     const C = this.cfg.chrome || {};
     const steps = [];
@@ -381,14 +434,9 @@ class YelpAdapter {
     const dwell = () => sleep(rng.int(minDwell, maxDwell));
     const go = async url => {
       await withTimeout(B.send('Page.navigate', { url }, sid), navMs, CODES.TIMEOUT);
-      const end = now() + navMs;
-      while (now() < end) {
-        let st = null;
-        try { st = await withTimeout(B.ev(lane, 'document.readyState'), 2000, CODES.TIMEOUT); } catch (e) { st = null; }
-        if (st === 'complete' || st === 'interactive') break;
-        await sleep(200);
-      }
-      steps.push(url.replace(/^https:\/\//, ''));
+      const state = await this._waitStable(B, lane, { timeoutMs: navMs });
+      steps.push({ url: state.url || url, title: state.title, status: state.status, readyState: state.readyState, bytes: state.bytes });
+      return state;
     };
     try {
       const q = encodeURIComponent(String(input.alias).replace(/-/g, ' '));
@@ -396,8 +444,7 @@ class YelpAdapter {
       await go(`https://${HOST}/search?find_desc=${q}${loc ? `&find_loc=${loc}` : ''}`);
       await dwell();
       await withTimeout(B.ev(lane, 'window.scrollBy(0, Math.round(window.innerHeight*0.6))'), 3000, CODES.TIMEOUT).catch(() => {});
-      await go(`https://${HOST}/biz/${encodeURIComponent(input.alias)}`);
-      // Reading dwell: scroll the reviews, pause, then submit.
+      const bizState = await go(`https://${HOST}/biz/${encodeURIComponent(input.alias)}`);
       await withTimeout(B.ev(lane, 'window.scrollBy(0, Math.round(window.innerHeight*0.45))'), 3000, CODES.TIMEOUT).catch(() => {});
       await dwell();
       const probe = await withTimeout(B.ev(lane, `(() => {
@@ -415,13 +462,25 @@ class YelpAdapter {
       })()`), 6000, CODES.TIMEOUT).catch(() => null);
       let info = {};
       try { info = probe ? JSON.parse(probe) : {}; } catch (e) { info = {}; }
-      steps.push('dwell');
-      return {
-        ok: true, steps, tz: info.tz || null, origin: info.origin || null,
-        hours: info.open || null, title: info.title || null, form: info.form || null,
+      const html = await B.ev(lane, 'document.documentElement ? document.documentElement.outerHTML : ""').catch(() => '');
+      const page = classifyPageLoad({ status: bizState.status, html, url: bizState.url });
+      const journey = {
+        ok: !page.code,
+        steps,
+        tz: info.tz || null,
+        origin: info.origin || null,
+        hours: info.open || null,
+        title: info.title || null,
+        form: info.form || null,
+        page: { url: bizState.url, status: bizState.status, bytes: page.bytes, readyState: bizState.readyState },
+        blocked: page.code,
       };
+      return { journey, html };
     } catch (e) {
-      return { ok: false, steps, error: String((e && e.message) || e).slice(0, 120) };
+      return {
+        journey: { ok: false, steps, error: String((e && e.message) || e).slice(0, 120) },
+        html: '',
+      };
     }
   }
 
@@ -780,33 +839,53 @@ class YelpAdapter {
       // the origin and timezone read from the page that was actually opened.
       let origin = input.reviewOrigin;
       let journey = { ok: false, steps: [] };
+      let lastHtml = '';
       if (input.alias && (C.journey !== false)) {
-        journey = await this._browseJourney(B, lane, sid, input, cdpNavMs).catch(e => ({
-          ok: false, steps: [], error: String((e && e.message) || e).slice(0, 120),
+        const bj = await this._browseJourney(B, lane, sid, input, cdpNavMs).catch(e => ({
+          journey: { ok: false, steps: [], error: String((e && e.message) || e).slice(0, 120) }, html: '',
         }));
+        journey = bj.journey || journey;
+        lastHtml = bj.html || '';
         if (journey.origin) origin = journey.origin;
         if (journey.tz && !input.timeVisited) input.timeVisited = timeVisitedFor(input.ts, journey.tz, input.id);
       }
+
+      const pageError = () => {
+        const code = journey.blocked === 'CHALLENGE_BLOCKED' ? CODES.CHALLENGE_BLOCKED : CODES.PAGE_LOAD_INCOMPLETE;
+        const err = new AppError(code, `page ${journey.blocked}: ${(journey.page && journey.page.url) || journalUrl(journey)}`, {
+          body: String(lastHtml || '').slice(0, 200000),
+          url: (journey.page && journey.page.url) || null,
+          status: (journey.page && journey.page.status) || null,
+          journey,
+        });
+        err.url = (journey.page && journey.page.url) || null;
+        return err;
+      };
+      const journalUrl = j => (j && j.steps && j.steps.length ? j.steps[j.steps.length - 1].url : '');
+
       if (input.dryRun) {
+        if (journey.blocked) throw pageError();
         if (!journey.ok || !journey.form || !journey.form.cta) {
-          let html = '';
-          try { html = await B.ev(lane, 'document.documentElement.outerHTML'); } catch (e) { /* ignore */ }
-          throw new DriftError('browser preview: review CTA not found on business page', {
-            stage: 'action', status: 0, body: String(html || '').slice(0, 200000),
+          const err = new DriftError('browser preview: review CTA not found on business page', {
+            stage: 'action', status: (journey.page && journey.page.status) || 0,
+            body: String(lastHtml || '').slice(0, 200000),
             missing: ['write-review-cta', 'journey.form.cta'],
+            journey, url: (journey.page && journey.page.url) || null,
           });
+          err.url = (journey.page && journey.page.url) || null;
+          throw err;
         }
-        // Open the form for real, verify every selector the submit path needs,
-        // then stop before typing or submitting.
         const opened = await this._openReviewForm(B, lane, input).catch(() => ({ opened: false, error: 'exception' }));
         journey.form = { ...(journey.form || {}), ...opened };
         if (!opened.opened) {
-          let html = '';
-          try { html = await B.ev(lane, 'document.documentElement.outerHTML'); } catch (e) { /* ignore */ }
-          throw new DriftError('browser preview: review form did not open after CTA click', {
-            stage: 'action', status: 0, body: String(html || '').slice(0, 200000),
+          const err = new DriftError('browser preview: review form did not open after CTA click', {
+            stage: 'action', status: (journey.page && journey.page.status) || 0,
+            body: String(lastHtml || '').slice(0, 200000),
             missing: ['review-form', 'textarea or contenteditable', `probe:${opened.error || 'no-editor'}`],
+            journey, url: (journey.page && journey.page.url) || null,
           });
+          err.url = (journey.page && journey.page.url) || null;
+          throw err;
         }
         return {
           status: 0, verdict: 'preview', encid: null, shape: { preview: true }, journey,
@@ -814,18 +893,37 @@ class YelpAdapter {
         };
       }
 
-      // DOM only. A missing selector is a schema change, not a reason to fire a
-      // bare mutation: fail loudly so forensics captures the page and G1 shows it.
+      if (journey.blocked) throw pageError();
+
+      // DOM only. If the page is a challenge/blank shell the error is a load
+      // failure; only a fully loaded biz page with a missing form is drift.
       const payloadInput = { ...input, reviewOrigin: origin };
       const dom = await this._submitViaDom(B, lane, payloadInput, cdpCreateMs)
         .catch(e => ({ ok: false, error: 'exception:' + String((e && e.message) || e).slice(0, 80) }));
       if (!dom || !dom.ok) {
-        let html = '';
-        try { html = await B.ev(lane, 'document.documentElement.outerHTML'); } catch (e) { /* ignore */ }
-        throw new DriftError(`DOM submit failed: ${dom && dom.error ? dom.error : 'unknown'}`, {
-          stage: 'action', status: 0, body: String(html || '').slice(0, 200000),
+        const state = await this._pageState(B, lane);
+        const html = await B.ev(lane, 'document.documentElement.outerHTML').catch(() => '');
+        const page = classifyPageLoad({ status: state.status, html, url: state.url });
+        const ctxNow = {
+          ...journey,
+          page: { url: state.url, status: state.status, bytes: page.bytes, readyState: state.readyState },
+          blocked: page.code || journey.blocked || null,
+        };
+        if (page.code) {
+          const code = page.code === 'CHALLENGE_BLOCKED' ? CODES.CHALLENGE_BLOCKED : CODES.PAGE_LOAD_INCOMPLETE;
+          const err = new AppError(code, `dom page ${page.code}: ${state.url}`, {
+            body: String(html || '').slice(0, 200000), url: state.url, status: state.status, journey: ctxNow,
+          });
+          err.url = state.url;
+          throw err;
+        }
+        const err = new DriftError(`DOM submit failed: ${dom && dom.error ? dom.error : 'unknown'}`, {
+          stage: 'action', status: state.status || 0, body: String(html || '').slice(0, 200000),
           missing: [`dom:${dom && dom.error ? dom.error : 'unknown'}`, 'browser review form', 'submit control'],
+          journey: ctxNow, url: state.url,
         });
+        err.url = state.url;
+        throw err;
       }
       return { ...this._classify(dom.status, dom.body, false, dom.json), journey, mode: 'dom' };
     } catch (e) {
@@ -923,4 +1021,4 @@ function createYelpAdapter(opts) {
   return new YelpAdapter(opts);
 }
 
-module.exports = { createYelpAdapter, YelpAdapter, parseProfile, cookieHeader, HOST, sleep };
+module.exports = { createYelpAdapter, YelpAdapter, parseProfile, cookieHeader, classifyPageLoad, HOST, sleep };

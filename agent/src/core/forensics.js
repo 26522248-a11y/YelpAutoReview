@@ -68,6 +68,7 @@ class Forensics {
       missing,
       status: opts.status || null,
       url: redactText(opts.url || '', 200),
+      journey: opts.journey || null,
       bodyKind: out.kind,
       nodes: out.nodes,
       truncated: !!out.truncated,

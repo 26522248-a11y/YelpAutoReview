@@ -19,6 +19,7 @@ class CircuitBreaker {
     this.openUntil = 0;
     this.trips = 0;
     this.probes = 0;
+    this.halfOpenAt = 0;
     this.lastCode = null;
   }
 
@@ -59,16 +60,21 @@ class CircuitBreaker {
       if (now() >= this.openUntil) {
         this.state = 'HALF_OPEN';
         this.probes = 0;
+        this.halfOpenAt = now();
         return true;
       }
       return false;
     }
     if (this.state === 'HALF_OPEN') {
-      if (this.probes < this.halfOpenProbes) {
-        this.probes++;
-        return true;
+      // A probe that never produced a record (crash, killed CLI, branch that
+      // never claimed) must not block the stage forever.
+      if (this.probes >= this.halfOpenProbes) {
+        if (now() - this.halfOpenAt < 30000) return false;
+        this.probes = 0;
+        this.halfOpenAt = now();
       }
-      return false;
+      this.probes++;
+      return true;
     }
     return true;
   }
@@ -109,6 +115,9 @@ class CircuitBreaker {
     this.openedAt = Number(o.openedAt) || 0;
     this.openUntil = Number(o.openUntil) || 0;
     this.probes = Number(o.probes) || 0;
+    this.halfOpenAt = now();
+    // A persisted HALF_OPEN cannot be trusted to still own its probe.
+    if (this.state === 'HALF_OPEN') { this.state = 'OPEN'; this.openUntil = 0; this.probes = 0; }
     this.lastCode = o.lastCode || null;
     this.window.buf = Array.isArray(o.buf) ? o.buf.slice(-this.windowSize) : [];
     return this;
