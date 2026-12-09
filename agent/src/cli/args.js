@@ -26,6 +26,7 @@ const LIMITS = {
   concurrency: { type: 'int', min: 1, max: 64 },
   'idle-ms': { type: 'int', min: 1000, max: 3600000 },
   'dry-run': { type: 'bool' },
+  'reset-breaker': { type: 'bool' },
 };
 
 const COMMANDS = {

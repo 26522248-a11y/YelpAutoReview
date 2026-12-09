@@ -28,7 +28,7 @@ const { RunLock } = require('../src/core/lock');
 const { syncReview } = require('../src/state/legacySync');
 const { isAgentChrome, pruneProfiles, launchStagger, removeProfileDir, isCdpDisconnectError } = require('../src/ops/chrome');
 const { tlsOptions, orderHeaders } = require('../src/net/fingerprint');
-const { YelpAdapter } = require('../src/adapters/yelp');
+const { YelpAdapter, classifyPageLoad } = require('../src/adapters/yelp');
 const tls = require('tls');
 
 let seq = 0;
@@ -634,6 +634,90 @@ test('circuit breaker state survives a process restart', () => {
   second.restore(JSON.parse(JSON.stringify(first.toJSON())));
   assert.equal(second.state, 'OPEN');
   assert.equal(second.snapshot().samples, 3);
+});
+
+test('a stale persisted breaker does not leak CIRCUIT_OPEN into a new one-shot run', () => {
+  const persisted = {
+    state: 'OPEN', trips: 2, openedAt: Date.now() - 600000, openUntil: Date.now() + 60000,
+    probes: 0, lastCode: 'CHALLENGE_BLOCKED',
+    buf: [{ ok: false, code: 'TIMEOUT', t: Date.now() - 600000 }],
+  };
+  const stale = new CircuitBreaker('action', { window: 3, minSamples: 3, errorRate: 0.5, staleAfterMs: 300000 });
+  stale.restore(JSON.parse(JSON.stringify(persisted)));
+  assert.equal(stale.state, 'CLOSED');
+  assert.equal(stale.trips, 0);
+  assert.equal(stale.snapshot().samples, 0);
+  // An open window that already elapsed is equally meaningless.
+  const elapsed = new CircuitBreaker('action', { window: 3, minSamples: 3, errorRate: 0.5 });
+  elapsed.restore({ ...persisted, openedAt: Date.now() - 9000, openUntil: Date.now() - 1000 });
+  assert.equal(elapsed.state, 'CLOSED');
+  // A window that is still running is still honoured.
+  const live = new CircuitBreaker('action', { window: 3, minSamples: 3, errorRate: 0.5, staleAfterMs: 300000 });
+  live.restore({ ...persisted, openedAt: Date.now() - 1000, openUntil: Date.now() + 60000 });
+  assert.equal(live.state, 'OPEN');
+  assert.equal(live.allow(), false);
+});
+
+test('--reset-breaker is a real flag on the mutating commands', () => {
+  const a = parse(['run', '--limit', '1', '--reset-breaker', '--json']);
+  assert.equal(a.flags.resetBreaker, true);
+  assert.equal(parse(['act', '--reset-breaker']).flags.resetBreaker, true);
+  assert.throws(() => parse(['status', '--reset-breaker']), /unknown flag/i);
+});
+
+test('a 200 OK Yelp page with the DataDome sensor is not a challenge', () => {
+  const body = 'x'.repeat(60000);
+  const html = `<!doctype html><html data-cookbook-theme="light"><head>
+    <title>Ling Ling's Dim Sum & Bakery - Norfolk, VA - Yelp</title>
+    <script src="https://js.datadome.co/tags.js"></script>
+    <script>window.__DATADOME__ = {"ddjskey":"abc","datadome":"sensor"};</script>
+    </head><body><div id="yelp-main">${body}</div></body></html>`;
+  assert.equal(classifyPageLoad({ status: 200, html, url: 'https://www.yelp.com/writeareview/biz/x' }).code, null);
+  // Real Yelp writeareview shell (the 256 KB page from the failed run).
+  const war = `<!doctype html><html data-cookbook-theme="light"><head><title>· Write a Review - Yelp</title>
+    <script src="https://js.datadome.co/tags.js"></script></head>
+    <body><div id="header">Write a review</div><div id="main">${body}</div></body></html>`;
+  assert.equal(classifyPageLoad({ status: 200, html: war, url: 'https://www.yelp.com/writeareview' }).code, null);
+});
+
+test('a real DataDome interstitial is still a challenge', () => {
+  const captcha = `<html><head><title>Access to this page has been denied</title></head><body>
+    <iframe src="https://geo.captcha-delivery.com/captcha/?initialCid=abc"></iframe>
+    <p>Please verify you are a human.</p></body></html>`;
+  assert.equal(classifyPageLoad({ status: 200, html: captcha }).code, 'CHALLENGE_BLOCKED');
+  // Large page with the interstitial host but no Yelp structure.
+  const bigCaptcha = `<html><body><iframe src="https://geo.captcha-delivery.com/captcha/"></iframe>${'x'.repeat(50000)}</body></html>`;
+  assert.equal(classifyPageLoad({ status: 200, html: bigCaptcha }).code, 'CHALLENGE_BLOCKED');
+  // Hard 403 stays a challenge regardless of size.
+  assert.equal(classifyPageLoad({ status: 403, html: 'x'.repeat(60000) }).code, 'CHALLENGE_BLOCKED');
+});
+
+test('_waitStable accepts an interactive document with a rendered body', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const state = JSON.stringify({
+    url: 'https://www.yelp.com/biz/x', title: 'X - Yelp', status: 200,
+    readyState: 'interactive', bytes: 250000, hasBody: true, bodyLen: 4200,
+  });
+  const B = { ev: async (lane, expr) => (/querySelector/.test(expr) ? true : state) };
+  const t0 = Date.now();
+  const last = await adapter._waitStable(B, {}, { timeoutMs: 5000, marker: 'h1' });
+  assert.equal(last.readyState, 'interactive');
+  assert.ok(Date.now() - t0 < 3000, 'must not sit out the full timeout on interactive');
+});
+
+test('journey records the URL it was navigating to before a timeout', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  adapter.log = { debug() {}, info() {}, warn() {}, error() {} };
+  adapter.cfg = { chrome: { cdpNavMs: 1500, dwellMinMs: 0, dwellMaxMs: 1, stepWaitMs: 1000 } };
+  const B = {
+    send: async () => { throw new Error('hard timeout after 20000ms'); },
+    ev: async () => null,
+  };
+  const out = await adapter._browseJourney(B, { sid: 's' }, 's', { id: 'x', alias: 'biz-x', city: 'Norfolk' }, 1500);
+  assert.equal(out.journey.ok, false);
+  assert.equal(out.journey.steps.length, 1);
+  assert.match(out.journey.steps[0].url, /\/search\?find_desc=biz%20x/);
+  assert.equal(out.journey.steps[0].readyState, 'navigate_failed');
 });
 
 test('single worker processes queued actions sequentially', async () => {

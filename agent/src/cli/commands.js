@@ -291,6 +291,11 @@ async function runStages(ctx, mode) {
   const hardMs = ctx.hardTimeoutMs;
   const limit = f.all ? Number.MAX_SAFE_INTEGER : (f.limit || ctx.cfg.limits.default);
   if (!ctx.cfg.offline) requireProxies(ctx.proxies);
+  if (f.resetBreaker) {
+    for (const name of ['recon', 'action']) {
+      try { ctx.bridge.kvSet(`breaker:${name}`, JSON.stringify({ state: 'CLOSED', trips: 0, openedAt: 0, openUntil: 0, probes: 0, lastCode: null, buf: [] })); } catch (e) { /* best effort */ }
+    }
+  }
   const orchestrator = new Orchestrator({
     cfg: ctx.cfg,
     bridge: ctx.bridge,

@@ -13,6 +13,10 @@ class CircuitBreaker {
     this.baseMs = Number(opts.baseMs ?? 2000);
     this.maxMs = Number(opts.maxMs ?? 120000);
     this.halfOpenProbes = Number(opts.halfOpenProbes ?? 1);
+    // A breaker restored from a previous process is only trusted while its
+    // open window is still running. Old trips from a different day must not
+    // keep a fresh one-shot CLI exiting CIRCUIT_OPEN with no work attempted.
+    this.staleAfterMs = Number(opts.staleAfterMs ?? 300000);
     this.window = new SlidingWindow(this.windowSize);
     this.state = 'CLOSED';
     this.openedAt = 0;
@@ -108,6 +112,18 @@ class CircuitBreaker {
     };
   }
 
+  reset() {
+    this.state = 'CLOSED';
+    this.openedAt = 0;
+    this.openUntil = 0;
+    this.trips = 0;
+    this.probes = 0;
+    this.halfOpenAt = 0;
+    this.lastCode = null;
+    this.window.clear();
+    return this;
+  }
+
   restore(o) {
     if (!o || typeof o !== 'object') return this;
     this.state = ['CLOSED', 'OPEN', 'HALF_OPEN'].includes(o.state) ? o.state : 'CLOSED';
@@ -120,6 +136,12 @@ class CircuitBreaker {
     if (this.state === 'HALF_OPEN') { this.state = 'OPEN'; this.openUntil = 0; this.probes = 0; }
     this.lastCode = o.lastCode || null;
     this.window.buf = Array.isArray(o.buf) ? o.buf.slice(-this.windowSize) : [];
+    // A stale OPEN (window already elapsed, or opened long before this process
+    // started) is not evidence of anything current: start the new run clean.
+    if (this.state === 'OPEN'
+      && (now() >= this.openUntil || (this.openedAt && now() - this.openedAt > this.staleAfterMs))) {
+      this.reset();
+    }
     return this;
   }
 }

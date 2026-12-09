@@ -57,20 +57,65 @@ function tzOffsetMs(ms, tz) {
 
 const PAGE_MIN_BYTES = 4096;
 const PAGE_MIN_NODES = 10;
+const CHALLENGE_MIN_BYTES = 25000;
 
-// A 280-byte Cookbook shell or a DataDome page is not "selector drift".
-// Classify the page before blaming the parser.
+// Every real Yelp page embeds the DataDome sensor (<script src="https://js.datadome.co/tags.js">)
+// and the React payload repeatedly mentions "datadome". Its presence is NOT a
+// challenge: a 200 OK page of normal size is a normal Yelp page.
+function hasYelpStructure(text) {
+  return /data-cookbook-theme/i.test(text)
+    || /<title[^>]*>[^<]*yelp/i.test(text)
+    || /"businessId"\s*:|"business_id"\s*:/i.test(text)
+    || /\/biz\/[A-Za-z0-9_-]{8,}/.test(text)
+    || /application\/ld\+json/i.test(text) && /yelp/i.test(text);
+}
+
+// The only challenge markers that matter are the interstitial host/iframe and
+// the wall text of the challenge page itself.
+function challengeMarkers(text) {
+  const host = /geo\.captcha-delivery\.com|captcha-delivery\.com\/captcha/i.test(text);
+  const wall = /unusual traffic from (your )?(computer|network)|are you a robot\?|verify you are human|press (?:&|and) hold|captcha challenge/i.test(text);
+  return { host, wall };
+}
+
+// A 280-byte Cookbook shell or a real DataDome interstitial is not "selector
+// drift". Classify the page before blaming the parser.
 function classifyPageLoad({ status, html, url } = {}) {
   const text = String(html || '');
   const bytes = text.length;
   const code = Number(status) || 0;
   const hasBody = /<body[\s>]/i.test(text);
-  const challenge = code === 403
-    || /captcha-delivery|datadome|unusual traffic|are you a robot|verify you are human/i.test(text);
+  const yelp = hasYelpStructure(text);
+  const marks = challengeMarkers(text);
+  // Hard block: an actual 403, or the challenge interstitial host on a page
+  // that is too small / has no real Yelp structure. A wall of text only counts
+  // as a challenge when the page is not a normal Yelp document.
+  const interstitial = marks.host && (bytes < CHALLENGE_MIN_BYTES || !yelp);
+  const wallText = marks.wall && !yelp;
+  const challenge = code === 403 || interstitial || wallText;
   if (challenge) return { code: 'CHALLENGE_BLOCKED', bytes, status: code || null, url: url || null };
   if (bytes < PAGE_MIN_BYTES || !hasBody) return { code: 'PAGE_LOAD_INCOMPLETE', bytes, status: code || null, url: url || null };
   return { code: null, bytes, status: code || null, url: url || null };
 }
+
+// Yelp ships a generic header link whose text is also "Write a review" and whose
+// href is "/writeareview" (the pick-a-business landing page). Clicking the first
+// text match lands the browser there with no /biz/<alias>, which is not the
+// review form. Prefer the business CTA that carries /writeareview/biz/.
+const REVIEW_CTA_JS = `(() => {
+  const all = [...document.querySelectorAll('a,button,[role="button"]')];
+  const labelled = all.filter(e => /write a review/i.test((e.textContent || '').trim()));
+  const href = e => (e && e.tagName === 'A' ? (e.getAttribute('href') || '') : '');
+  const bizCta = labelled.find(e => /\\/writeareview\\/biz\\//i.test(href(e)))
+    || labelled.find(e => /data-testid\\*?[^;]*review/i.test(e.getAttribute('data-testid') || ''));
+  if (bizCta) return bizCta;
+  return labelled.find(e => {
+    if (e.tagName !== 'A') return true;
+    const h = href(e);
+    if (/^\\/writeareview\\/?(?:[?#]|$)/i.test(h)) return false;
+    return /\\/biz\\//i.test(h) || /review/i.test(e.getAttribute('data-testid') || '');
+  }) || null;
+})()`;
 
 function timeVisitedFor(ts, tz, seedKey) {
   const dayMs = 86400e3;
@@ -407,20 +452,35 @@ class YelpAdapter {
     catch (e) { return { url: '', title: '', status: 0, readyState: 'unknown', bytes: 0, hasBody: false, bodyLen: 0 }; }
   }
 
-  // Wait until the document is complete AND actually rendered content. A bare
-  // readyState=complete with a 280-byte shell is exactly what broke the run.
+  // Wait until the DOM has real rendered content. A bare readyState=complete
+  // with a 280-byte shell is exactly what broke the run; but demanding
+  // readyState=complete with assets:true through a proxy hangs forever on a
+  // third-party tracker, so an interactive document with a rendered body counts
+  // once the step's own DOM marker is present.
   async _waitStable(B, lane, opts = {}) {
     const timeout = Math.max(1000, Number(opts.timeoutMs || 20000));
     const minBytes = Math.max(512, Number(opts.minBytes || PAGE_MIN_BYTES));
+    const acceptInteractive = opts.acceptInteractive !== false;
+    const marker = opts.marker ? String(opts.marker) : '';
     const end = now() + timeout;
     let last = null;
     while (now() < end) {
       // eslint-disable-next-line no-await-in-loop
       last = await this._pageState(B, lane);
-      if (last.readyState === 'complete' && last.hasBody && last.bytes >= minBytes) return last;
       if (last.status === 403) return last;
+      const loaded = last.readyState === 'complete'
+        || (acceptInteractive && last.readyState === 'interactive');
+      if (loaded && last.hasBody && last.bytes >= minBytes) {
+        if (!marker) return last;
+        // eslint-disable-next-line no-await-in-loop
+        const found = await withTimeout(
+          B.ev(lane, `!!document.querySelector(${JSON.stringify(marker)})`),
+          2000, CODES.TIMEOUT,
+        ).catch(() => false);
+        if (found) return last;
+      }
       // eslint-disable-next-line no-await-in-loop
-      await sleep(300);
+      await sleep(250);
     }
     return last;
   }
@@ -432,10 +492,26 @@ class YelpAdapter {
     const minDwell = Math.max(0, Number(C.dwellMinMs || 2500));
     const maxDwell = Math.max(minDwell + 1, Number(C.dwellMaxMs || 7000));
     const dwell = () => sleep(rng.int(minDwell, maxDwell));
-    const go = async url => {
-      await withTimeout(B.send('Page.navigate', { url }, sid), navMs, CODES.TIMEOUT);
-      const state = await this._waitStable(B, lane, { timeoutMs: navMs });
-      steps.push({ url: state.url || url, title: state.title, status: state.status, readyState: state.readyState, bytes: state.bytes });
+    // Per-step wait: navigation is one timeout, the DOM settle is another. A
+    // single 20s budget for both is what left the journey with no steps when a
+    // tracker stalled the load.
+    const stepMs = Math.max(3000, Math.min(navMs, Number(C.stepWaitMs || 12000)));
+    const go = async (url, marker) => {
+      // Log the step BEFORE waiting: a timeout must still show the URL chain.
+      const step = { url, title: '', status: 0, readyState: 'navigate', bytes: 0, marker: marker || null, at: now() };
+      steps.push(step);
+      try {
+        await withTimeout(B.send('Page.navigate', { url }, sid), navMs, CODES.TIMEOUT);
+      } catch (e) {
+        step.readyState = 'navigate_failed';
+        step.error = String((e && e.message) || e).slice(0, 80);
+        throw e;
+      }
+      const state = await this._waitStable(B, lane, { timeoutMs: stepMs, marker });
+      Object.assign(step, {
+        url: state.url || url, title: state.title, status: state.status,
+        readyState: state.readyState, bytes: state.bytes,
+      });
       return state;
     };
     try {
@@ -444,7 +520,7 @@ class YelpAdapter {
       await go(`https://${HOST}/search?find_desc=${q}${loc ? `&find_loc=${loc}` : ''}`);
       await dwell();
       await withTimeout(B.ev(lane, 'window.scrollBy(0, Math.round(window.innerHeight*0.6))'), 3000, CODES.TIMEOUT).catch(() => {});
-      const bizState = await go(`https://${HOST}/biz/${encodeURIComponent(input.alias)}`);
+      const bizState = await go(`https://${HOST}/biz/${encodeURIComponent(input.alias)}`, 'h1');
       await withTimeout(B.ev(lane, 'window.scrollBy(0, Math.round(window.innerHeight*0.45))'), 3000, CODES.TIMEOUT).catch(() => {});
       await dwell();
       const probe = await withTimeout(B.ev(lane, `(() => {
@@ -452,7 +528,7 @@ class YelpAdapter {
         const txt = document.body ? document.body.innerText : '';
         const open = (txt.match(/(\\d{1,2}(?::\\d{2})?\\s*(?:AM|PM)?\\s*[-–]\\s*\\d{1,2}(?::\\d{2})?\\s*(?:AM|PM)?)/i) || [])[1] || '';
         const btn = document.querySelector('[data-testid*="review" i], a[href*="writeareview"], button[aria-label*="review" i]');
-        const cta = [...document.querySelectorAll('a,button,[role="button"]')].find(e => /write a review/i.test((e.textContent || '').trim()));
+        const cta = ${REVIEW_CTA_JS};
         const ta = document.querySelector('textarea');
         const ce = document.querySelector('[contenteditable="true"]');
         return JSON.stringify({
@@ -477,11 +553,30 @@ class YelpAdapter {
       };
       return { journey, html };
     } catch (e) {
+      const lastStep = steps.length ? steps[steps.length - 1] : null;
       return {
-        journey: { ok: false, steps, error: String((e && e.message) || e).slice(0, 120) },
+        journey: {
+          ok: false, steps,
+          error: String((e && e.message) || e).slice(0, 120),
+          page: lastStep ? { url: lastStep.url, status: lastStep.status, bytes: lastStep.bytes, readyState: lastStep.readyState } : null,
+        },
         html: '',
       };
     }
+  }
+
+  // The generic header link lands on /writeareview with no business attached.
+  // Recover by opening the business review URL we already resolved in Recon.
+  async _recoverReviewUrl(B, lane, input) {
+    if (!input || !input.biz) return false;
+    const cur = await B.ev(lane, 'location.pathname + location.search').catch(() => '');
+    const pathOnly = String(cur || '');
+    if (!/^\/writeareview\/?(?:[?#]|$)/i.test(pathOnly)) return false;
+    const url = `https://${HOST}/writeareview/biz/${encodeURIComponent(input.biz)}`;
+    await withTimeout(B.send('Page.navigate', { url }, lane.sid), 20000, CODES.TIMEOUT).catch(() => null);
+    await this._waitStable(B, lane, { timeoutMs: 12000, marker: 'textarea, [contenteditable="true"]' });
+    this.log.warn('review_url_recovered', { alias: input.alias, biz: input.biz, from: pathOnly });
+    return true;
   }
 
   // Exact star selection: Yelp renders a radio group (name="rating-...",
@@ -519,13 +614,14 @@ class YelpAdapter {
   async _openReviewForm(B, lane, input) {
     const rng = createSeededRng(`open:${input.id || input.alias || 'unknown'}`);
     const clicked = await B.ev(lane, `(() => {
-      const el = [...document.querySelectorAll('a,button,[role="button"]')].find(e => /write a review/i.test((e.textContent || '').trim()));
+      const el = ${REVIEW_CTA_JS};
       if (!el) return 'missing';
       el.scrollIntoView({ block: 'center' });
       el.click();
       return 'clicked';
     })()`).catch(() => 'error');
     if (clicked !== 'clicked') return { ctaClicked: clicked, opened: false, error: 'cta_' + clicked };
+    await this._recoverReviewUrl(B, lane, input).catch(() => false);
 
     let probe = null;
     for (let i = 0; i < 18; i++) {
@@ -585,12 +681,13 @@ class YelpAdapter {
     })()`).catch(() => {});
 
     const cta = await B.ev(lane, `(() => {
-      const el = [...document.querySelectorAll('a,button,[role="button"]')].find(e => /write a review/i.test((e.textContent || '').trim()));
+      const el = ${REVIEW_CTA_JS};
       if (!el) return 'missing';
       el.click();
       return 'clicked';
     })()`).catch(() => 'error');
     if (cta !== 'clicked') return { ok: false, error: 'cta_' + cta };
+    await this._recoverReviewUrl(B, lane, input).catch(() => false);
 
     let ready = false;
     for (let i = 0; i < 12 && !ready; i++) {
