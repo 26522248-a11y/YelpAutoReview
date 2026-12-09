@@ -2227,6 +2227,14 @@ test('a drift from _classify keeps journey and submit_attempt in meta', () => {
   assert.equal(err.meta.url, 'https://www.yelp.com/gql/batch');
 });
 
+test('_gql returns the batch error through the shared helper', () => {
+  const { createReviewEntry, findCreateReviewPayload } = require('../src/adapters/yelp');
+  const batch = [{ data: { business: {} } }, { errors: [{ message: 'boom', extensions: { code: 'BAD' } }] }];
+  assert.equal(createReviewEntry(batch).error.code, 'BAD');
+  assert.ok(findCreateReviewPayload(batch, ['CreateReview']), 'errors count for a create op');
+  assert.equal(findCreateReviewPayload(batch, ['GetBusiness']), null, 'foreign op errors do not count');
+});
+
 test('page shells and challenges are not classified as SCHEMA_DRIFT', () => {
   const { classifyPageLoad } = require('../src/adapters/yelp');
   const short = classifyPageLoad({ status: 200, html: '<html data-cookbook-theme="light"><head></head></html>' });

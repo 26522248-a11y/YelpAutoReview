@@ -45,6 +45,16 @@ function isCreateReviewOp(names) {
   return (names || []).some(n => /create\s*review|post\s*review|submit\s*review|createReview/i.test(String(n)));
 }
 
+function firstError(arr) {
+  for (const e of batchEntries(arr)) {
+    const errs = e && e.errors;
+    if (Array.isArray(errs) && errs.length) {
+      return { message: String(errs[0].message || ''), code: String((errs[0].extensions && errs[0].extensions.code) || '') };
+    }
+  }
+  return null;
+}
+
 // A GQL batch can hold several operations; the create result is not necessarily
 // at index 0. Scan every entry.
 function createReviewEntry(json) {
