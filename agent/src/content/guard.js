@@ -23,11 +23,9 @@ function uniq(list) {
 const TRANSIENT = [
   /^pacing:weekly_cap/,
   /^pacing:min_gap/,
-  /^pacing:risk_flag/,
   /^timing:too_recent$/,
   /^graph:lockstep_gap/,
   /^identity:asn_churn/,
-  /^identity:transport_switch/,
   /^identity:monthly_cap/,
 ];
 

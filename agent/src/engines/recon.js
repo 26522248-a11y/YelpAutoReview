@@ -78,7 +78,7 @@ class ReconEngine {
     const fresh = this._proxyFor();
     if (!this.offline && !fresh) throw new AppError(CODES.PROXY_EXHAUSTED, 'proxy pool is empty');
     const run = () => withTimeout(
-      this.adapter.login({ email: acc.email, pass: acc.pass, proxy: fresh, tz: this.cfg.recon.tz }),
+      this.adapter.login({ email: acc.email, pass: acc.pass, proxy: fresh, tz: this.cfg.recon.defaultTz }),
       this.cfg.timeouts.loginMs,
       CODES.NETWORK_TIMEOUT,
     );

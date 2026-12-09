@@ -1,8 +1,8 @@
-# Single configuration file for the agent pipeline, daemon and watchdog.
+# Single configuration file for the agent worker, CLI and service manager.
 # Secrets never live here: accounts/proxies are separate files (gitignored).
-# The CLI reads the `agent:` block; runner/watchdog read the `runner:`,
-# `telemetry:` and `watchdog:` blocks. Env overrides: AGENT_DATA, AGENT_PROXIES,
-# AGENT_CONFIG, AGENT_HOOK_COMMAND.
+# Unknown keys and wrong types are rejected at boot (strict schema in
+# agent/src/core/config.js). Env overrides: AGENT_DATA, AGENT_PROXIES,
+# AGENT_CONFIG, AGENT_HOOK_COMMAND, AGENT_OFFLINE.
 
 agent:
   dataDir: agent/data
@@ -32,28 +32,30 @@ agent:
     sweepMs: 5000
     outboxMax: 1000
   recon:
-    concurrency: 6
+    concurrency: 1
     maxAttempts: 3
     loginConcurrency: 1
     sessionTtlMs: 1800000           # RECON_PASSED expires after 30 min
     proxyTtlSec: 1800
-    tz: America/New_York            # must match the proxy exit zone (US East) and the business city
+    defaultTz: null                 # no implicit fallback; account city decides
     actionWatermark: 4              # stop recon when action backlog >= this
-    linkMaxAttempts: 5              # 5 clean exits hit link before quarantine (playbook: dirty IP first)
+    linkMaxAttempts: 1              # magic link = needs_email, never proxy chase
   action:
-    concurrency: 2
+    concurrency: 1
     ratePerSec: 0.8
     maxAttempts: 4
     retryBaseMs: 1500
     retryMaxMs: 120000
     browserConcurrency: 1
-    targetCooldownMs: 300000      # 5 min / business
-    accountCooldownMs: 86400000   # 24h / account
-    proxyCooldownMs: 750          # spacing on same proxy
+    targetCooldownMs: 300000        # floor only; target freshness is enforced in seed
+    accountCooldownMs: 86400000
+    proxyCooldownMs: 750
     proxyJitterMs: 750
     proxyMaxWaitMs: 5000
+    guardDeferMs: 21600000          # 6h release for time-dependent guard blocks
+    maxDefers: 6                    # Nth defer quarantines as MAX_DEFERS_EXCEEDED
   chrome:
-    launchMinMs: 2000             # stagger when Chrome launches overlap
+    launchMinMs: 2000
     launchMaxMs: 5000
     launchWindowMs: 15000
     launchLockTtlMs: 60000
@@ -62,8 +64,8 @@ agent:
     cdpCreateMs: 30000
     profileDeleteRetries: 3
     profileDeleteDelayMs: 250
-    journey: true                 # search -> biz page -> dwell -> mutation
-    loadAssets: true              # render images/fonts in action sessions
+    journey: true                   # search -> biz page -> dwell -> mutation
+    loadAssets: true                # render images/fonts in browser sessions
     dwellMinMs: 2500
     dwellMaxMs: 7000
     preSubmitMs: 400
@@ -96,11 +98,10 @@ agent:
     archiveQuarantineDays: 60
     backupKeep: 7
   legacy:
-    dir: null                        # null -> YAR_DATA > autoreview/data > ../YelpAutoReview/data
-    syncReview: true                 # outbox writes reviews/queue/accounts back to legacy DB
-  # ---- Anti-detection tiers. All default to shadow (enforce: false) so the
-  # plan's G0 instrumentation runs before anything is blocked. Flip one block
-  # at a time after its gate passes.
+    dir: null                       # null -> YAR_DATA > autoreview/data > ../YelpAutoReview/data
+    syncReview: false
+
+  # ---- Antidetection gates. Shadow by default; flip one at a time. ----
   identity:
     enforce: false
     maxAsnPerWeek: 2
@@ -111,15 +112,15 @@ agent:
     tierForRisky: 3
   baseline:
     enforce: false
-    ratio: 1.5                       # weekly cap = round(mu_90d * 1.5)
+    ratio: 1.5
     minGapDays: 3
-    coldGapDays: 5                   # cold page: 1 review/week, 5-day gap
+    coldGapDays: 5
     coldMax: 1
     staleMs: 21600000
   graph:
     enforce: false
-    maxShared: 2                     # shared businesses with one peer account
-    maxSharedSmall: 1                # page with < smallDeg reviews
+    maxShared: 2
+    maxSharedSmall: 1
     smallDeg: 50
     minGapDays: 7
     minRatingDelta: 1
@@ -134,23 +135,22 @@ agent:
     maxChecklist: 2
     requireFriction: true
     minScore: 70
-  postcare:
-    enabled: false                   # no runner yet; manual `postcare plan` only
-    weeks: 13
-    blankEvery: 8
-    maxReviewShare: 0.3
-    minHourEntropy: 3
-  governance:
-    tierTargetM1: 0.625
-    tolerancePct: 5
+
+  profiles:
+    dir: null                       # derived: <dataDir>/profiles
+  observer:
+    proxyPoolPath: null             # MUST be a separate pool from the posting accounts
+    cohortsDays: [1, 3, 7, 30]
+  legacyOutbox:
+    enabled: false
 
   adapters:
     yelpHost: www.yelp.com
     protocol: auto                  # auto | h1 | h2
     fingerprint: chrome             # chrome | node
-    actionTransport: impit          # impit (Chrome TLS) | http (Node OpenSSL) | browser (exact Chrome)
+    actionTransport: impit          # impit (debug) | http | browser (phase 2 default)
     maxBodyBytes: 4194304
-    reviewOrigin: biz-details-war-button   # overridden by the button observed in the DOM
+    reviewOrigin: biz-details-war-button
 
   socksnode:
     baseUrl: https://socksnode.com/api/v1
@@ -159,12 +159,8 @@ agent:
   daemon:
     host: 127.0.0.1
     port: 4789
-    maxReconSlots: 8
+    maxReconSlots: 8                # kept for status compatibility; worker is 1
     maxActionSlots: 4
-    adaptive: true
-    lagMaxMs: 250
-    heapMaxMb: 600
-    history: 120
     minFreeGb: 2.0
 
   alerting:
@@ -175,45 +171,28 @@ agent:
     dedupeSec: 900
 
 runner:
-  intervalSec: 60                   # idle poll / loop cadence
-  runLimit: 10                      # items per batch (hard guardrail)
-  rate: 0.8                         # action requests per second
-  idleMs: 30000                     # exit a batch when nothing is ready
-  runTimeoutSec: 3600               # kill a hung child batch
+  intervalSec: 60
+  runLimit: 10
+  rate: 0.8
+  idleMs: 30000
+  runTimeoutSec: 3600
   maxConsecutiveFailures: 3
   backoffMaxSec: 1800
-  majorMilestone: 25                # notify hook every N completed actions
-  maintenanceHour: 3                # daily clean --auto at 03:00 local
+  majorMilestone: 25
+  maintenanceHour: 3                # housekeeping (logs) after this local hour
   inboxDir: inbox
   processedDir: inbox/processed
   preflightOffline: false
-  # SocksNode API: generate fresh proxies only when the pool is low.
   autoProxy: true
   proxyMin: 3
   proxyCount: 3
   proxyProtocol: http
   proxyCountry: us
-  # Local alert hook only (no remote alerting). Exit 2/3/4 and PAUSED_NEEDS_HUMAN
-  # write agent/data/ALERT.json + beep on Windows.
   hookCommand: "node agent/bin/alert.js"
   hookTimeoutSec: 30
-  # First real run MUST keep this false: no automatic parser patching.
   autoFix: false
-  backupHour: 2                  # VACUUM INTO daily backup
-  recycleDay: 0                  # weekly graceful recycle (0=Sunday)
-  recycleHour: 4
   shutdownGraceSec: 90
 
 telemetry:
   enabled: true
   intervalSec: 300
-
-watchdog:
-  checkIntervalSec: 30
-  staleAfterSec: 180                # heartbeat older than this = hung
-  killGraceSec: 10
-  restartDelaySec: 5
-  restartBaseSec: 5                 # exponential restart backoff
-  restartMaxSec: 600
-  maxRestartsPerHour: 5
-  stableAfterSec: 300               # reset backoff after stable heartbeat

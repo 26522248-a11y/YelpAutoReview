@@ -7,7 +7,7 @@
 
 Hai tầng tách rời qua SQLite WAL (`agent/data/bridge.db`):
 `Recon` (login/validate session + resolve target, read-only) → `Action` (post review, chậm, có rate limit).
-Long-lived daemon (`agent/bin/daemon.js`) chạy 24/7 với continuous slot pool; watchdog (`agent/bin/watchdog.js`) kill/restart khi treo.
+Long-lived worker (`agent/bin/daemon.js`) chạy 24/7, một vòng tuần tự (concurrency = 1). Tự khởi động lại do service manager của OS (NSSM/systemd) đảm nhận — xem `docs/OPS_SERVICE.md`.
 CLI là giao diện duy nhất cho agent. Không có prompt, không có stdin, không có "yes/no".
 
 ## 2. Luật cứng
@@ -40,7 +40,7 @@ node agent/bin/cli.js inspect --state ACTION_DONE --limit 1 --json
 
 # 4) chỉ khi (2)+(3) sạch mới bật daemon
 node agent/bin/daemon.js
-node agent/bin/watchdog.js
+# restart do NSSM/systemd quan ly, xem docs/OPS_SERVICE.md
 ```
 
 Nếu bước 1–3 lỗi: **dừng**, đọc `error.hint` + snapshot, sửa tay, test, rồi làm lại từ (1). Không bật `daemon.js` khi chưa qua (3).
@@ -67,10 +67,10 @@ Nếu bước 1–3 lỗi: **dừng**, đọc `error.hint` + snapshot, sửa tay
 | `node agent/bin/cli.js proxies --action ensure --json` | tự lấy proxy khi pool < min | tốn bandwidth API |
 | `node agent/bin/cli.js proxies --action fetch --count 3 --json` | lấy thêm proxy | dùng `--dry-run` trước |
 | `node agent/bin/alert.js` | hook cảnh báo cục bộ | ghi `ALERT.json` + beep Windows |
-| `node agent/bin/cli.js pause --reason "..."` / `resume` | dừng/tiếp | daemon nhận qua control port |
-| `node agent/bin/daemon.js` | **long-lived daemon 24/7** | 1 SQLite, 1 pool, continuous slots |
+| `node agent/bin/cli.js pause --reason "..."` / `resume` | dừng/tiếp | ghi khóa `PAUSED` trong bảng kv; worker đọc trước mỗi claim |
+| `node agent/bin/daemon.js` | **long-lived worker 24/7** | 1 SQLite, 1 vòng tuần tự (concurrency = 1) |
 | `node agent/bin/cli.js health --json` | health daemon nóng | fallback SQLite nếu daemon tắt |
-| `node agent/bin/watchdog.js` | giám sát ngoài | `--once` cho cron |
+| `nssm restart YelpAgent` / `systemctl restart yelp-agent` | service manager | xem `docs/OPS_SERVICE.md` |
 | `node agent/bin/soak.js --json --hours 24` | đọc telemetry 24h | PASS/FAIL: RSS trend, lag <100ms, WAL drain |
 | `npm run test:agent` | 41 test offline | phải xanh trước khi commit |
 
@@ -106,9 +106,9 @@ Flags chung: `--json --offline --data DIR --proxies FILE --config FILE --timeout
 | Timeout/backoff/rate/concurrency | `agent/src/engines/orchestrator.js` + `config.yaml` |
 | Log/redaction/snapshot | `agent/src/core/{log,redact,forensics,cpu}.js` |
 | CLI/flags/exit code | `agent/src/cli/{args,commands,context,output}.js` |
-| Daemon/watchdog | `agent/src/ops/{daemon,watchdog}.js` |
-| Long-lived daemon/control | `agent/src/ops/{daemon,control,outbox,notify,maintenance}.js` |
-| Continuous slots | `agent/src/engines/daemonEngine.js` |
+| Daemon/worker | `agent/src/ops/daemon.js` + `agent/src/engines/daemonEngine.js` |
+| Daemon/control | `agent/src/ops/{daemon,control,outbox,notify,maintenance}.js` |
+| Worker loop / pause | `agent/src/engines/daemonEngine.js` + bảng kv |
 
 Sau MỌI thay đổi: `node --test agent/test/agent.test.js` và `node agent/bin/cli.js run --offline --limit 2 --dry-run --json`.
 
@@ -176,9 +176,9 @@ Snapshot nằm ở `agent/data/debug_snapshots/latest_drift.{html,json}`. File H
 | `agent/data/logs/` | log JSONL rotate |
 | `agent/data/debug_snapshots/` | drift snapshot đã làm sạch |
 | `agent/data/telemetry.jsonl` | RSS/CPU/handles/throughput |
-| `agent/data/heartbeat.json` | watchdog đọc |
+| `agent/data/runner.pid` | service manager / ops đọc |
 | `agent/data/PAUSED`, `PAUSED_NEEDS_HUMAN` | chốt dừng |
 | `agent/data/archive/` | CSV lạnh của item đã xong/cách ly |
-| `config.yaml` | cấu hình duy nhất (agent + runner + watchdog) |
+| `config.yaml` | cấu hình duy nhất (agent + runner) — schema nghiêm ngặt |
 
 `config.yaml` không chứa secret. Secret nằm ở `proxies.txt`, `autoreview/.env`, `agent/data/` (đều gitignored).

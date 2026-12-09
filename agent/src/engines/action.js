@@ -41,7 +41,6 @@ class ActionEngine {
     this.baseline = opts.baseline || new BaselineStore({ bridge: opts.bridge, cfg: opts.cfg, log: this.log });
     this.graph = opts.graph || new CoReviewGraph({ bridge: opts.bridge, cfg: opts.cfg, log: this.log });
     this.content = opts.content || new ContentAuditor({ bridge: opts.bridge, cfg: opts.cfg });
-    this.postcare = opts.postcare || null;
     this.guard = opts.guard || new PreflightGuard({
       cfg: opts.cfg, bridge: opts.bridge, log: this.log,
       identity: this.identity, baseline: this.baseline, graph: this.graph,
@@ -110,20 +109,6 @@ class ActionEngine {
         if (ident) this.identity.update(item.account, { reviewsTotal: Number(ident.reviews_total || 0) + 1 });
       }
     } catch (e) { /* never fail an action for stats */ }
-  }
-
-  // Post-care is opt-in. Generating a 13-week calendar for a worker that does
-  // not exist yet writes dead rows: they look like a feature in the database and
-  // nothing ever executes them. Default off until the runner is real.
-  _schedulePostCare(item) {
-    try {
-      if (!this.postcare) return;
-      if (!this.cfg.postcare || this.cfg.postcare.enabled !== true) return;
-      const pending = this.bridge.db.prepare("SELECT COUNT(*) n FROM activity_plan WHERE email=? AND status='pending'").get(item.account);
-      if (Number((pending && pending.n) || 0) > 0) return;
-      const ident = this.identity.get(item.account);
-      this.postcare.generate(item.account, { tier: ident ? Number(ident.tier || 0) : 0, startAt: now() });
-    } catch (e) { /* best effort */ }
   }
 
   async tick(owner, opts = {}) {
@@ -211,13 +196,18 @@ class ActionEngine {
           this.log.warn('action_guard_static', { id: item.id, account: item.account, reasons: guard.staticBlockers.slice(0, 4).join(',') });
           return { id: item.id, state: 'QUARANTINE', code: CODES.GUARD_BLOCKED, guard, ms: now() - t0, mutated: false };
         }
-        // Time-dependent refusal: release with a new date, no attempt burned.
-        this.bridge.deferAction(item.id, {
-          code: CODES.GUARD_BLOCKED,
-          message: guard.blockers.join(','),
-          nextRunAt: now() + guard.deferMs,
+        // Time-dependent refusal: release with a new date, no attempt burned,
+        // but counted against the defer budget. The Nth defer quarantines.
+        const defer = this.bridge.deferAction(item.id, owner, {
+          delayMs: guard.deferMs,
+          reason: guard.blockers.join(','),
+          maxDefers: Number(this.cfg.action.maxDefers || 6),
         });
-        this.log.info('action_guard_deferred', { id: item.id, account: item.account, reasons: guard.blockers.slice(0, 4).join(','), deferMs: guard.deferMs });
+        if (defer.quarantined) {
+          this.log.warn('action_guard_max_defers', { id: item.id, account: item.account, deferCount: defer.deferCount });
+          return { id: item.id, state: 'QUARANTINE', code: CODES.MAX_DEFERS_EXCEEDED, guard, ms: now() - t0, mutated: false };
+        }
+        this.log.info('action_guard_deferred', { id: item.id, account: item.account, reasons: guard.blockers.slice(0, 4).join(','), deferMs: guard.deferMs, deferCount: defer.deferCount });
         return { id: item.id, state: 'RECON_PASSED', code: CODES.GUARD_BLOCKED, guard, ms: now() - t0, mutated: false };
       }
       if (guard.wouldBlock) this.log.info('action_guard_shadow', { id: item.id, reasons: guard.blockers.slice(0, 4).join(',') });
@@ -253,7 +243,6 @@ class ActionEngine {
         if (res.journey) result.shape = { ...(result.shape || {}), journey: res.journey };
         this.bridge.completeAction(item.id, result);
         this._bumpAccount(item, res.verdict === 'created');
-        this._schedulePostCare(item);
         this.bridge.touchAccountAction(item.account);
         this._reportProxy(ctx, true, String(res.status));
         this.log.info('action_done', { id: item.id, account: item.account, alias: item.target, verdict: res.verdict, encid: res.encid });

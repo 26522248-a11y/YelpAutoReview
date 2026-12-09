@@ -1,0 +1,87 @@
+'use strict';
+// Single wiring point. Both execution paths — one-shot CLI (orchestrator) and
+// long-lived worker (daemonEngine) — must build their engines through this
+// factory. Before this file existed the two paths constructed ActionEngine
+// differently (the daemon silently dropped post-care wiring), which is exactly
+// the class of bug that hides behind green tests.
+//
+// createRuntime takes optional deps so a caller that already owns a Bridge,
+// proxies or forensics (CLI context, daemon start) does not open a second one.
+
+const { Bridge } = require('../state/bridge');
+const { Forensics } = require('../core/forensics');
+const { ProxyPool } = require('../state/proxies');
+const { IdentityStore } = require('../state/identity');
+const { BaselineStore } = require('../state/baseline');
+const { CoReviewGraph } = require('../analytics/graph');
+const { ContentAuditor } = require('../content/style');
+const { PreflightGuard } = require('../content/guard');
+const timing = require('../content/timing');
+const { ReconEngine } = require('./recon');
+const { ActionEngine } = require('./action');
+const { createYelpAdapter } = require('../adapters/yelp');
+const { MockAdapter, faultsFromEnv } = require('../adapters/mock');
+
+const NOOP_LOG = { debug() {}, info() {}, warn() {}, error() {} };
+
+function createRuntime(cfg, deps = {}) {
+  const log = deps.log || NOOP_LOG;
+  const bridge = deps.bridge || new Bridge(cfg.bridge.file, {
+    leaseReconMs: cfg.bridge.leaseReconMs,
+    leaseActionMs: cfg.bridge.leaseActionMs,
+    busyTimeoutMs: cfg.timeouts.dbBusyMs,
+    outboxMax: cfg.bridge.outboxMax,
+  });
+  const forensics = deps.forensics || new Forensics({
+    dir: cfg.snapshot.dir,
+    maxBytes: cfg.snapshot.maxBytes,
+    maxNodes: cfg.snapshot.maxNodes,
+    keep: cfg.snapshot.keep,
+    log,
+  });
+  const proxies = deps.proxies || ProxyPool.fromFile(cfg.proxiesFile);
+  const identity = deps.identity || new IdentityStore({ bridge, cfg, log });
+  const baseline = deps.baseline || new BaselineStore({ bridge, cfg, log });
+  const graph = deps.graph || new CoReviewGraph({ bridge, cfg, log });
+  const content = deps.content || new ContentAuditor({ bridge, cfg });
+  const guard = deps.guard || new PreflightGuard({
+    cfg, bridge, log,
+    identity, baseline, graph, content, timing,
+  });
+  const adapterFactory = deps.adapterFactory || (kind => {
+    if (cfg.offline) return new MockAdapter({ cfg, log, faults: faultsFromEnv() });
+    return createYelpAdapter({ cfg, log });
+  });
+
+  const runtime = {
+    cfg, log, bridge, forensics, proxies,
+    identity, baseline, graph, content, guard, adapterFactory,
+
+    reconEngine(adapter, opts = {}) {
+      return new ReconEngine({
+        cfg, bridge, adapter, proxies, forensics, log,
+        loginSemaphore: opts.loginSemaphore || null,
+        offline: !!cfg.offline,
+        filter: opts.filter || {},
+        signal: opts.signal || null,
+      });
+    },
+
+    actionEngine(adapter, opts = {}) {
+      return new ActionEngine({
+        cfg, bridge, adapter, proxies, forensics, log,
+        offline: !!cfg.offline,
+        filter: opts.filter || {},
+        signal: opts.signal || null,
+        identity, baseline, graph, content, guard,
+      });
+    },
+
+    close() {
+      try { if (deps.adapterClose) deps.adapterClose(); } catch (e) { /* ignore */ }
+    },
+  };
+  return runtime;
+}
+
+module.exports = { createRuntime };

@@ -4,6 +4,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const { AppError, CODES } = require('./errors');
 
 const ROOT = path.resolve(__dirname, '..', '..', '..');
 const AGENT_ROOT = path.resolve(__dirname, '..', '..');
@@ -38,8 +39,8 @@ const DEFAULTS = {
     sweepMs: 5000,
     outboxMax: 1000,
   },
-  recon: { concurrency: 6, maxAttempts: 3, loginConcurrency: 1, sessionTtlMs: 1800000, proxyTtlSec: 1800, tz: 'America/Chicago', actionWatermark: 4, linkMaxAttempts: 2 },
-  action: { concurrency: 2, ratePerSec: 0.8, maxAttempts: 4, retryBaseMs: 1500, retryMaxMs: 120000, browserConcurrency: 1, targetCooldownMs: 300000, accountCooldownMs: 86400000, proxyCooldownMs: 750, proxyJitterMs: 750, proxyMaxWaitMs: 5000 },
+  recon: { concurrency: 1, maxAttempts: 3, loginConcurrency: 1, sessionTtlMs: 1800000, proxyTtlSec: 1800, defaultTz: null, actionWatermark: 4, linkMaxAttempts: 1 },
+  action: { concurrency: 1, ratePerSec: 0.8, maxAttempts: 4, retryBaseMs: 1500, retryMaxMs: 120000, browserConcurrency: 1, targetCooldownMs: 300000, accountCooldownMs: 86400000, proxyCooldownMs: 750, proxyJitterMs: 750, proxyMaxWaitMs: 5000, guardDeferMs: 21600000, maxDefers: 6 },
   chrome: {
     launchMinMs: 2000,
     launchMaxMs: 5000,
@@ -103,16 +104,15 @@ const DEFAULTS = {
     requireFriction: true,
     minScore: 70,
   },
-  postcare: {
-    enabled: false,       // no runner yet: do not write calendars nothing executes
-    weeks: 13,
-    blankEvery: 8,
-    maxReviewShare: 0.3,
-    minHourEntropy: 3,
+  profiles: {
+    dir: null,            // derived: <dataDir>/profiles (persistent Chrome profiles)
   },
-  governance: {
-    tierTargetM1: 0.625,
-    tolerancePct: 5,
+  observer: {
+    proxyPoolPath: null,  // MUST differ from the posting proxy pool
+    cohortsDays: [1, 3, 7, 30],
+  },
+  legacyOutbox: {
+    enabled: false,       // no legacy sync unless explicitly turned on
   },
   adapters: {
     yelpHost: 'www.yelp.com',
@@ -131,10 +131,6 @@ const DEFAULTS = {
     port: 4789,
     maxReconSlots: 8,
     maxActionSlots: 4,
-    adaptive: true,
-    lagMaxMs: 250,
-    heapMaxMb: 600,
-    history: 120,
     minFreeGb: 2.0,
   },
   alerting: {
@@ -155,6 +151,138 @@ function merge(base, extra) {
   const out = isPlain(base) ? { ...base } : {};
   for (const [k, v] of Object.entries(extra)) out[k] = merge(out[k], v);
   return out;
+}
+
+// ---- strict config schema -------------------------------------------------
+// Unknown keys and wrong types are boot errors, not warnings. A typo such as
+// `action.maxDefer` silently ignored is exactly how an operator believes a
+// guard is active while it is not.
+const D = {
+  str: { type: 'string' },
+  num: { type: 'number' },
+  bool: { type: 'boolean' },
+  strNull: { type: 'string|null' },
+  nums: { type: 'array:number' },
+};
+
+const SCHEMA = {
+  dataDir: D.str,
+  proxiesFile: D.strNull,
+  offline: D.bool,
+  limits: { default: D.num, reconMax: D.num, actionMax: D.num },
+  timeouts: {
+    commandMs: D.num, maxCommandMs: D.num, dbBusyMs: D.num, connectMs: D.num,
+    resolveMs: D.num, profileMs: D.num, loginMs: D.num, precheckMs: D.num,
+    createMs: D.num, browserCreateMs: D.num, probeMs: D.num, idlePollMs: D.num,
+    idleExitMs: D.num,
+  },
+  bridge: { leaseReconMs: D.num, leaseActionMs: D.num, sweepMs: D.num, outboxMax: D.num },
+  recon: {
+    concurrency: D.num, maxAttempts: D.num, loginConcurrency: D.num,
+    sessionTtlMs: D.num, proxyTtlSec: D.num, defaultTz: D.strNull,
+    actionWatermark: D.num, linkMaxAttempts: D.num,
+  },
+  action: {
+    concurrency: D.num, ratePerSec: D.num, maxAttempts: D.num, retryBaseMs: D.num,
+    retryMaxMs: D.num, browserConcurrency: D.num, targetCooldownMs: D.num,
+    accountCooldownMs: D.num, proxyCooldownMs: D.num, proxyJitterMs: D.num,
+    proxyMaxWaitMs: D.num, guardDeferMs: D.num, maxDefers: D.num,
+  },
+  chrome: {
+    launchMinMs: D.num, launchMaxMs: D.num, launchWindowMs: D.num,
+    launchLockTtlMs: D.num, cdpConnectMs: D.num, cdpNavMs: D.num, cdpCreateMs: D.num,
+    profileDeleteRetries: D.num, profileDeleteDelayMs: D.num, journey: D.bool,
+    loadAssets: D.bool, dwellMinMs: D.num, dwellMaxMs: D.num, preSubmitMs: D.num,
+  },
+  breaker: { window: D.num, minSamples: D.num, errorRate: D.num, baseMs: D.num, maxMs: D.num, halfOpenProbes: D.num },
+  worker: { recycleAfter: D.num },
+  log: { level: D.str, maxBytes: D.num, keepFiles: D.num, maxTotalBytes: D.num },
+  snapshot: { maxBytes: D.num, maxNodes: D.num, keep: D.num },
+  retention: {
+    eventsDays: D.num, runsDays: D.num, vacuumDays: D.num, chromeCacheHours: D.num,
+    chromeProfileHours: D.num, snapshotsDays: D.num, archiveDoneDays: D.num,
+    archiveQuarantineDays: D.num, backupKeep: D.num,
+  },
+  legacy: { dir: D.strNull, syncReview: D.bool },
+  identity: {
+    enforce: D.bool, maxAsnPerWeek: D.num, hiddenRateMax: D.num, strikesMax: D.num,
+    tierForDefault: D.num, tierForVip: D.num, tierForRisky: D.num,
+  },
+  baseline: { enforce: D.bool, ratio: D.num, minGapDays: D.num, coldGapDays: D.num, coldMax: D.num, staleMs: D.num },
+  graph: {
+    enforce: D.bool, maxShared: D.num, maxSharedSmall: D.num, smallDeg: D.num,
+    minGapDays: D.num, minRatingDelta: D.num, densityMax: D.num,
+  },
+  content: {
+    enforce: D.bool, maxCosine: D.num, minWords: D.num, maxWords: D.num,
+    minBurstiness: D.num, minDiversity: D.num, maxChecklist: D.num,
+    requireFriction: D.bool, minScore: D.num,
+  },
+  profiles: { dir: D.strNull },
+  observer: { proxyPoolPath: D.strNull, cohortsDays: D.nums },
+  legacyOutbox: { enabled: D.bool },
+  adapters: {
+    yelpHost: D.str, protocol: D.str, fingerprint: D.str, actionTransport: D.str,
+    maxBodyBytes: D.num, reviewOrigin: D.str,
+  },
+  socksnode: { baseUrl: D.str, cooldownSec: D.num },
+  daemon: { host: D.str, port: D.num, maxReconSlots: D.num, maxActionSlots: D.num, minFreeGb: D.num },
+  alerting: { enabled: D.bool, webhookEnv: D.str, telegramTokenEnv: D.str, telegramChatEnv: D.str, dedupeSec: D.num },
+};
+
+const TOP_SECTIONS = new Set(['agent', 'runner', 'telemetry']);
+
+class ConfigValidationError extends AppError {
+  constructor(errors) {
+    super(CODES.CONFIG_ERROR, `config validation failed: ${errors.slice(0, 8).join('; ')}`, {
+      errors,
+      hint: 'Unknown keys and wrong types are rejected at boot. Fix the config file; see config.yaml for the current schema.',
+    });
+    this.name = 'ConfigValidationError';
+    this.errors = errors;
+  }
+}
+
+function describeType(v) {
+  if (v === null) return 'null';
+  if (Array.isArray(v)) return 'array';
+  return typeof v;
+}
+
+function checkSchema(value, schema, path, errors) {
+  if (schema.type) {
+    const t = schema.type;
+    let ok = false;
+    if (t === 'string') ok = typeof value === 'string';
+    else if (t === 'number') ok = typeof value === 'number' && Number.isFinite(value);
+    else if (t === 'boolean') ok = typeof value === 'boolean';
+    else if (t === 'string|null') ok = value === null || typeof value === 'string';
+    else if (t === 'array:number') ok = Array.isArray(value) && value.every(v => typeof v === 'number' && Number.isFinite(v));
+    if (!ok) errors.push(`${path} must be ${t} (got ${describeType(value)})`);
+    return;
+  }
+  if (!isPlain(value)) { errors.push(`${path} must be an object (got ${describeType(value)})`); return; }
+  for (const key of Object.keys(value)) {
+    if (!Object.prototype.hasOwnProperty.call(schema, key)) errors.push(`unknown key: ${path}.${key}`);
+  }
+  for (const [key, sub] of Object.entries(schema)) {
+    if (value[key] === undefined) continue;
+    checkSchema(value[key], sub, `${path}.${key}`, errors);
+  }
+}
+
+function validateConfigFile(parsed) {
+  const errors = [];
+  if (!isPlain(parsed)) return errors;
+  const wrapped = isPlain(parsed.agent);
+  if (wrapped) {
+    for (const key of Object.keys(parsed)) {
+      if (!TOP_SECTIONS.has(key)) errors.push(`unknown config section: ${key}`);
+    }
+  }
+  const agent = wrapped ? parsed.agent : parsed;
+  checkSchema(agent, SCHEMA, 'agent', errors);
+  return errors;
 }
 
 function findProxies(explicit) {
@@ -231,6 +359,8 @@ function load(opts = {}) {
   const configPath = resolveConfigPath(opts.configPath);
   let cfg = JSON.parse(JSON.stringify(DEFAULTS));
   const fileCfg = readConfigFile(configPath);
+  const schemaErrors = validateConfigFile(fileCfg);
+  if (schemaErrors.length) throw new ConfigValidationError(schemaErrors);
   cfg = merge(cfg, agentSection(fileCfg));
   cfg.configPath = fs.existsSync(configPath) ? path.resolve(configPath) : null;
 
@@ -245,10 +375,13 @@ function load(opts = {}) {
   cfg.snapshot.dir = path.join(cfg.dataDir, 'debug_snapshots');
   cfg.cacheDir = path.join(cfg.dataDir, 'cache');
   cfg.tmpDir = path.join(cfg.dataDir, 'tmp');
+  cfg.profiles.dir = path.join(cfg.dataDir, 'profiles');
+  if (cfg.observer && cfg.observer.proxyPoolPath && !path.isAbsolute(cfg.observer.proxyPoolPath)) {
+    cfg.observer.proxyPoolPath = path.resolve(ROOT, cfg.observer.proxyPoolPath);
+  }
   cfg.lockFile = path.join(cfg.dataDir, 'agent.lock');
   cfg.pauseFile = path.join(cfg.dataDir, 'PAUSED');
   cfg.pausedHumanFile = path.join(cfg.dataDir, 'PAUSED_NEEDS_HUMAN');
-  cfg.heartbeatFile = path.join(cfg.dataDir, 'heartbeat.json');
   cfg.pidFile = path.join(cfg.dataDir, 'runner.pid');
   cfg.telemetryFile = path.join(cfg.dataDir, 'telemetry.jsonl');
   cfg.controlTokenFile = path.join(cfg.dataDir, 'control.token');
@@ -324,21 +457,9 @@ const OPS_DEFAULTS = {
     proxyProtocol: 'http',
     proxyCountry: 'us',
     backupHour: 2,
-    recycleDay: 0,
-    recycleHour: 4,
     shutdownGraceSec: 90,
   },
   telemetry: { enabled: true, intervalSec: 300 },
-  watchdog: {
-    checkIntervalSec: 30,
-    staleAfterSec: 180,
-    killGraceSec: 10,
-    restartDelaySec: 5,
-    restartBaseSec: 5,
-    restartMaxSec: 600,
-    maxRestartsPerHour: 5,
-    stableAfterSec: 300,
-  },
 };
 
 function loadOps(opts = {}) {
@@ -347,7 +468,6 @@ function loadOps(opts = {}) {
   const ops = merge(JSON.parse(JSON.stringify(OPS_DEFAULTS)), {
     runner: fileCfg.runner || {},
     telemetry: fileCfg.telemetry || {},
-    watchdog: fileCfg.watchdog || {},
   });
   if (process.env.AGENT_HOOK_COMMAND) ops.runner.hookCommand = process.env.AGENT_HOOK_COMMAND;
   ops.configPath = fs.existsSync(configPath) ? path.resolve(configPath) : null;
@@ -357,8 +477,6 @@ function loadOps(opts = {}) {
   const dataDir = agentCfg.dataDir || path.join('agent', 'data');
   ops.dataDir = path.isAbsolute(dataDir) ? dataDir : path.resolve(ROOT, dataDir);
   ops.runner.entry = path.join(AGENT_ROOT, 'bin', 'cli.js');
-  ops.watchdog.entry = path.join(AGENT_ROOT, 'bin', 'daemon.js');
-  ops.runner.heartbeatFile = path.join(ops.dataDir, 'heartbeat.json');
   ops.runner.pidFile = path.join(ops.dataDir, 'runner.pid');
   ops.runner.pauseFile = path.join(ops.dataDir, 'PAUSED');
   ops.runner.pausedHumanFile = path.join(ops.dataDir, 'PAUSED_NEEDS_HUMAN');
@@ -366,8 +484,7 @@ function loadOps(opts = {}) {
   ops.runner.telemetryFile = path.join(ops.dataDir, 'telemetry.jsonl');
   ops.runner.loopFile = path.join(ops.dataDir, 'agent-loop.json');
   ops.runner.logFile = path.join(ops.dataDir, 'logs', 'runner.log');
-  ops.runner.watchdogLock = path.join(ops.dataDir, 'watchdog.lock');
   return ops;
 }
 
-module.exports = { load, loadOps, ensureDirs, DEFAULTS, OPS_DEFAULTS, ROOT, AGENT_ROOT, merge, resolveConfigPath };
+module.exports = { load, loadOps, ensureDirs, DEFAULTS, OPS_DEFAULTS, SCHEMA, ConfigValidationError, validateConfigFile, ROOT, AGENT_ROOT, merge, resolveConfigPath };

@@ -84,7 +84,7 @@ function cmdIdentity(ctx) {
     if (!Object.keys(patch).length) bad('identity --action pin needs at least one of --city --ip --asn --tier --age --reviews --hidden --social --verified');
     if (patch.city) {
       const { deriveProfile } = require('../core/geo');
-      const p = deriveProfile({ city: patch.city, fallbackTz: ctx.cfg.recon.tz });
+      const p = deriveProfile({ city: patch.city, fallbackTz: ctx.cfg.recon.defaultTz });
       patch.city = p.city; patch.tz = p.tz; patch.lat = p.lat; patch.lon = p.lon;
     }
     const row = s.update(f.email, patch);

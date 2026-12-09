@@ -48,7 +48,6 @@ class IdentityStore {
     this.maxAsnPerWeek = Number(id.maxAsnPerWeek || 2);
     this.hiddenRateMax = Number(id.hiddenRateMax || 0.2);
     this.strikesMax = Number(id.strikesMax || 2);
-    this.grade = opts.grade || { T0: 0, T1: 1, T2: 2, T3: 3 };
   }
 
   get(email) {
@@ -66,10 +65,12 @@ class IdentityStore {
     const cur = this.get(email);
     if (cur) return cur;
     const t = now();
-    const profile = deriveProfile({
-      city: seed.city,
-      fallbackTz: (this.cfg.recon && this.cfg.recon.tz) || null,
-    });
+    // No city means no geo. Phase 2 refuses such an account at seed time
+    // (ACCOUNT_GEO_UNPINNED); until then the ledger stores nulls instead of
+    // silently claiming a fallback timezone that the proxy does not match.
+    const profile = seed.city
+      ? deriveProfile({ city: seed.city })
+      : { city: null, tz: null, locale: 'en-US', lat: null, lon: null, confident: false };
     this.bridge.db.prepare(`INSERT INTO account_identity
       (email,tier,age_days,home_city,home_tz,home_locale,home_lat,home_lon,home_ip,home_asn,device_id,
        verified_email,verified_phone,hidden_rate,reviews_total,rating_entropy,social_edges,strikes,asn_history,created_at,updated_at)

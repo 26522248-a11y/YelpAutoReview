@@ -54,24 +54,6 @@ function tailJsonl(file, maxBytes = 4096) {
   }
 }
 
-function heartbeatInfo(cfg) {
-  try {
-    const raw = parseJson(fs.readFileSync(cfg.heartbeatFile, 'utf8'), null);
-    if (!raw) return null;
-    const ts = Number(raw.ts || raw.at || 0);
-    return {
-      ts,
-      ageSec: ts ? Math.round((now() - ts) / 1000) : null,
-      stale: ts ? (now() - ts) > 180000 : true,
-      state: raw.state || null,
-      pid: raw.pid || null,
-      childPid: raw.childPid || null,
-    };
-  } catch (e) {
-    return null;
-  }
-}
-
 function controlUrl(cfg, path) {
   const host = cfg.daemon && cfg.daemon.host ? cfg.daemon.host : '127.0.0.1';
   const port = cfg.daemon && cfg.daemon.port ? cfg.daemon.port : 4789;
@@ -104,6 +86,12 @@ function statusData(ctx) {
   const px = ctx.proxies.summary();
   const errorsTop = Object.entries(s.errors || {}).slice(0, 3).map(([code, count]) => ({ code, count }));
   const paused = readPause(ctx.cfg);
+  if (!paused.active && ctx.bridge.isPaused()) {
+    paused.active = true;
+    paused.kind = 'paused';
+    paused.reason = ctx.bridge.kvGet('PAUSED_REASON') || 'kv pause';
+    paused.source = 'kv';
+  }
   return {
     items: { total: s.total },
     counts: s.byState,
@@ -112,7 +100,7 @@ function statusData(ctx) {
     leased: s.leased,
     expiredLeases: s.expiredLeases,
     paused,
-    heartbeat: heartbeatInfo(ctx.cfg),
+    heartbeat: null,
     telemetry: tailJsonl(ctx.cfg.telemetryFile),
     drift: drift ? {
       open: s.driftOpen > 0,
@@ -154,46 +142,24 @@ function flatStatus(st) {
 }
 
 async function cmdStatus(ctx) {
-  const live = await controlRequest(ctx.cfg, '/status');
-  if (live && live.stats) {
-    const s = live.stats;
-    const snap = live.daemon || {};
-    const st = {
-      source: 'daemon',
-      items: { total: s.total },
-      counts: s.byState,
-      ready: s.ready,
-      progress: s.progress,
-      leased: s.leased,
-      expiredLeases: s.expiredLeases,
-      paused: { active: !!(live.engine && live.engine.paused), kind: live.engine && live.engine.paused ? 'paused' : null, reason: null, at: null, file: null },
-      heartbeat: snap.telemetry || null,
-      telemetry: snap.telemetry || null,
-      drift: { open: s.driftOpen > 0, at: null, missing: [], file: null },
-      errors: Object.entries(s.errors || {}).slice(0, 3).map(([code, count]) => ({ code, count })),
-      accounts: s.accounts,
-      targets: s.targets,
-      proxies: snap.proxies || { total: 0, alive: 0, dead: 0 },
-      lock: snap.control ? { cmd: 'daemon', pid: snap.pid, owner: `pid:${snap.pid}`, expiresAt: null } : null,
-      db: { bytes: s.dbBytes, human: formatBytes(s.dbBytes) },
-      lastRuns: [],
-      engine: live.engine,
-      outbox: snap.outbox,
-      // Computed locally so an older daemon build still reports the ledger
-      // numbers instead of silently omitting them.
-      plan: planPosture(ctx),
-    };
-    return {
-      ok: true, code: CODES.OK, exit: EXIT.OK,
-      summary: { ...flatStatus(st), daemon: 'up' },
-      data: st,
-      next: suggestNext({ status: st }),
-    };
-  }
+  // /status is gone. Liveness comes from /health; the numbers come from the
+  // local WAL read, which is safe while the daemon is running and is the same
+  // source of truth.
+  const live = await controlRequest(ctx.cfg, '/health');
   const st = statusData(ctx);
+  st.source = live ? 'daemon' : 'local';
+  if (live) {
+    // Never let an older daemon build mask a kv pause written by the CLI:
+    // local kv is authoritative, /health can only add to it.
+    if (live.paused && !st.paused.active) {
+      st.paused = { active: true, kind: 'paused', reason: 'daemon /health', at: null, file: null };
+    }
+    st.engine = { pid: live.pid, uptimeSec: live.uptimeSec, slots: { recon: 1, action: 1 }, maxSlots: { recon: 1, action: 1 } };
+    st.queueCounts = live.queueCounts || null;
+  }
   return {
     ok: true, code: CODES.OK, exit: EXIT.OK,
-    summary: { ...flatStatus(st), daemon: 'down' },
+    summary: { ...flatStatus(st), daemon: live ? 'up' : 'down' },
     data: st,
     next: suggestNext({ status: st }),
   };
@@ -202,9 +168,10 @@ async function cmdStatus(ctx) {
 async function cmdHealth(ctx) {
   const live = await controlRequest(ctx.cfg, '/health');
   if (live) {
+    const q = live.queueCounts || {};
     return {
       ok: true, code: CODES.OK, exit: EXIT.OK,
-      summary: { daemon: 'up', paused: live.paused ? 'yes' : 'no', slots: `${live.slots.recon}/${live.slots.action}`, outbox: live.outbox },
+      summary: { daemon: 'up', paused: live.paused ? 'yes' : 'no', slots: '1/1', outbox: q.outbox || 0, queue: q },
       data: live,
       next: ['node agent/bin/cli.js status --json'],
     };
@@ -822,21 +789,21 @@ function cmdSnapshot(ctx) {
 
 async function cmdPause(ctx) {
   const reason = String(ctx.args.flags.reason || 'operator pause').slice(0, 200);
-  const live = await controlRequest(ctx.cfg, '/pause', 'POST');
-  if (!live) {
-    atomicWrite(ctx.cfg.pauseFile, JSON.stringify({ at: new Date().toISOString(), reason, by: `pid:${process.pid}` }) + '\n');
-  }
+  // kv is the authority the worker reads before every claim; the file remains
+  // for human inspection and older tooling.
+  ctx.bridge.setPaused(true, reason);
+  atomicWrite(ctx.cfg.pauseFile, JSON.stringify({ at: new Date().toISOString(), reason, by: `pid:${process.pid}` }) + '\n');
   return {
     ok: true, code: CODES.OK, exit: EXIT.OK,
-    summary: { paused: 'yes', reason, daemon: live ? 'up' : 'down' },
-    data: { file: ctx.cfg.pauseFile, reason },
+    summary: { paused: 'yes', reason, daemon: 'kv' },
+    data: { file: ctx.cfg.pauseFile, kv: true, reason },
     next: ['node agent/bin/cli.js status --json', 'node agent/bin/cli.js resume --json'],
   };
 }
 
 async function cmdResume(ctx) {
   let cleared = 0;
-  const live = await controlRequest(ctx.cfg, '/resume', 'POST');
+  ctx.bridge.setPaused(false);
   const files = [
     ctx.cfg.pauseFile,
     ctx.cfg.pausedHumanFile,
@@ -848,8 +815,8 @@ async function cmdResume(ctx) {
   }
   return {
     ok: true, code: CODES.OK, exit: EXIT.OK,
-    summary: { paused: 'no', cleared, daemon: live ? 'up' : 'down' },
-    data: { cleared },
+    summary: { paused: 'no', cleared, daemon: 'kv' },
+    data: { cleared, kv: false },
     next: ['node agent/bin/cli.js status --json'],
   };
 }

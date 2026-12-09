@@ -264,7 +264,7 @@ class YelpAdapter {
         || 'biz-details-war-button',
     };
     if (job.timeVisited !== false) {
-      const tz = job.tz || (this.cfg && this.cfg.recon && this.cfg.recon.tz) || 'America/Chicago';
+      const tz = job.tz || (this.cfg && this.cfg.recon && this.cfg.recon.defaultTz) || null;
       input.timeVisited = timeVisitedFor(job.ts, tz, job.id);
     }
     return input;
@@ -516,7 +516,7 @@ class YelpAdapter {
       const sid = attached && attached.result && attached.result.sessionId;
       if (!sid) throw new AppError(CODES.NETWORK_TIMEOUT, 'browser: cannot attach to page');
       const lane = { sid };
-      await withTimeout(setupTab(B, lane, { tz: ctx.tz || this.cfg.recon.tz, locale: 'en-US', assets: C.loadAssets !== false }), cdpNavMs, CODES.TIMEOUT);
+      await withTimeout(setupTab(B, lane, { tz: ctx.tz || this.cfg.recon.defaultTz, locale: 'en-US', assets: C.loadAssets !== false }), cdpNavMs, CODES.TIMEOUT);
       for (const c of ctx.cookies || []) {
         try {
           await withTimeout(B.send('Network.setCookie', {
@@ -610,7 +610,7 @@ class YelpAdapter {
       accounts: [{ email, pass }],
       proxy,
       lanes: 1,
-      tz: tz || this.cfg.recon.tz,
+      tz: tz || this.cfg.recon.defaultTz,
       budget: 1,
       cacheDir: require('path').join(this.cfg.cacheDir, 'farm'),
       ip: proxy && proxy.key,

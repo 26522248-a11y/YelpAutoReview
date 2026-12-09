@@ -1,28 +1,35 @@
 'use strict';
-// Long-lived daemon: one SQLite connection, one set of connection pools,
-// in-memory breaker/pacing state, a local control port and an async outbox.
-// `cli.js` stays thin: it either talks to /control or opens SQLite READONLY.
+// Long-lived daemon: one SQLite connection, one worker loop, two housekeeping
+// timers. Restart supervision belongs to the OS service manager (NSSM/systemd),
+// not to a second Node process.
+//
+// Loops:
+//   1. worker      — sequential claim (recon then action), concurrency 1
+//   2. lease sweep — every 15s
+//   3. housekeeping— every 60s: disk guard, log compaction, lock refresh,
+//                    telemetry row (no separate telemetry loop)
 
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { monitorEventLoopDelay } = require('perf_hooks');
 const { load, loadOps, ensureDirs, ROOT } = require('../core/config');
 const { Bridge } = require('../state/bridge');
 const { Forensics } = require('../core/forensics');
 const { ProxyPool } = require('../state/proxies');
 const { RunLock, readLock } = require('../core/lock');
 const { DaemonEngine } = require('../engines/daemonEngine');
+const { createRuntime } = require('../engines/runtimeFactory');
 const { createYelpAdapter } = require('../adapters/yelp');
 const { MockAdapter, faultsFromEnv } = require('../adapters/mock');
 const { startControl } = require('./control');
 const { OutboxWorker } = require('./outbox');
 const { syncReview } = require('../state/legacySync');
 const { compressLogs } = require('./maintenance');
-const { cmdClean } = require('../cli/commands');
 const { now, sleep, atomicWrite } = require('../core/util');
-const { BoundedBuffer } = require('../core/buffer');
 const { send: notify } = require('./notify');
+
+const SWEEP_MS = 15000;
+const HOUSEKEEPING_MS = 60000;
 
 class AgentDaemon {
   constructor(opts = {}) {
@@ -34,6 +41,7 @@ class AgentDaemon {
     this.bridge = null;
     this.forensics = null;
     this.proxies = null;
+    this.runtime = null;
     this.engine = null;
     this.control = null;
     this.outbox = null;
@@ -41,11 +49,8 @@ class AgentDaemon {
     this.timers = [];
     this.startedAt = now();
     this.lastTelemetry = null;
-    this.telemetryHistory = new BoundedBuffer(Number(this.cfg.daemon.history || 120));
     this.lastMaintenanceDay = null;
-    this.lastHealthyAt = now();
-    this.loopMonitor = monitorEventLoopDelay({ resolution: 20 });
-    try { this.loopMonitor.enable(); } catch (e) { /* unavailable */ }
+    this.diskPaused = false;
   }
 
   _adapterFactory(kind) {
@@ -54,7 +59,6 @@ class AgentDaemon {
   }
 
   _ensureAbsolute() {
-    // Session 0/NSSM: make cwd-independent paths explicit.
     process.chdir(ROOT);
     process.env.TMP = this.cfg.tmpDir;
     process.env.TEMP = this.cfg.tmpDir;
@@ -68,7 +72,7 @@ class AgentDaemon {
       startedAt: new Date(this.startedAt).toISOString(),
       uptimeSec: Math.round(process.uptime()),
       stopping: this.stopping,
-      control: this.control ? { host: this.cfg.daemon.host, port: this.control.port } : null,
+      control: this.control ? { host: '127.0.0.1', port: this.control.port } : null,
       engine: this.engine ? this.engine.snapshot() : null,
       stats,
       proxies: this.proxies ? this.proxies.summary() : null,
@@ -79,15 +83,6 @@ class AgentDaemon {
     };
   }
 
-  _metrics() {
-    return {
-      telemetry: this.lastTelemetry,
-      engine: this.engine ? this.engine.snapshot() : null,
-      memory: process.memoryUsage(),
-      diskFreeGb: this._diskFreeGb(),
-    };
-  }
-
   _diskFreeGb() {
     try {
       const s = fs.statfsSync(this.cfg.dataDir);
@@ -95,33 +90,23 @@ class AgentDaemon {
     } catch (e) { return null; }
   }
 
-  async _telemetryLoop() {
-    while (!this.stopping) {
-      this._telemetryOnce();
-      await sleep(Math.max(10, Number(this.cfg.daemon.telemetrySec || this.ops.telemetry.intervalSec || 300)) * 1000, this.controller.signal).catch(() => {});
-    }
-  }
-
   _telemetryOnce() {
     if (this.stopping) return;
     const mem = process.memoryUsage();
     const db = this.bridge ? this.bridge.dbSizes() : { db: 0, wal: 0, bytes: 0 };
-    const lag = this.loopMonitor ? Math.round((this.loopMonitor.mean / 1e6) * 10) / 10 : null;
-    try { if (this.loopMonitor) this.loopMonitor.reset(); } catch (e) {}
     this.lastTelemetry = {
       at: new Date().toISOString(),
       pid: process.pid,
       state: this.engine && this.engine.paused ? 'paused' : 'running',
       rss_mb: Math.round((mem.rss / 1024 / 1024) * 10) / 10,
       heap_used_mb: Math.round((mem.heapUsed / 1024 / 1024) * 10) / 10,
-      event_loop_lag_ms: lag,
+      event_loop_lag_ms: null,
       db_bytes: db.db,
       wal_bytes: db.wal,
       disk_free_gb: (() => { const g = this._diskFreeGb(); return g == null ? null : Math.round(g * 100) / 100; })(),
       counters: this.engine ? this.engine.counters : null,
       latency: this.engine ? { recon: this.engine.latency.recon.percentiles(), action: this.engine.latency.action.percentiles() } : null,
     };
-    this.telemetryHistory.push(this.lastTelemetry);
     try {
       this.bridge.db.prepare("INSERT INTO kv(k,v) VALUES('daemon:telemetry',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v")
         .run(JSON.stringify(this.lastTelemetry));
@@ -129,106 +114,33 @@ class AgentDaemon {
     if (this.log) this.log.info('telemetry', this.lastTelemetry);
   }
 
-  _adaptiveLoop() {
-    const tick = () => {
-      if (this.stopping || !this.engine) return;
-      const mem = process.memoryUsage();
-      const lag = this.loopMonitor ? this.loopMonitor.mean / 1e6 : 0;
-      const lagMax = Number(this.cfg.daemon.lagMaxMs || 250);
-      const heapMax = Number(this.cfg.daemon.heapMaxMb || 600) * 1024 * 1024;
-      if (this.cfg.daemon.adaptive !== false && (lag > lagMax || mem.heapUsed > heapMax)) {
-        this.engine.setSlots('recon', Math.max(1, this.engine.slots.recon - 1));
-        this.engine.setSlots('action', Math.max(1, this.engine.slots.action - 1));
-        this.lastHealthyAt = 0;
-        if (this.log) this.log.warn('adaptive_down', { lagMs: Math.round(lag), heapMb: Math.round(mem.heapUsed / 1024 / 1024) });
-      } else if (this.cfg.daemon.adaptive !== false) {
-        if (!this.lastHealthyAt) this.lastHealthyAt = now();
-        if (now() - this.lastHealthyAt > 60000) {
-          if (this.engine.slots.recon < this.engine.maxRecon) this.engine.setSlots('recon', this.engine.slots.recon + 1);
-          if (this.engine.slots.action < this.engine.maxAction) this.engine.setSlots('action', this.engine.slots.action + 1);
-          this.lastHealthyAt = now();
-        }
-      }
-    };
-    const id = setInterval(tick, 10000);
-    if (id.unref) id.unref();
-    this.timers.push(id);
-  }
-
-  async _diskGuardOnce() {
-    if (this.stopping || !this.engine) return true;
+  _diskGuardOnce() {
+    if (this.stopping) return true;
     const free = this._diskFreeGb();
     const min = Math.max(0.5, Number(this.cfg.daemon.minFreeGb || 2));
     if (free != null && free < min) {
       if (!this.diskPaused) {
         this.diskPaused = true;
-        this.engine.pause();
+        if (this.bridge) this.bridge.setPaused(true, `disk free ${free.toFixed(2)}GB < ${min}GB`);
+        else if (this.engine) this.engine.pause();
         atomicWrite(this.cfg.pausedHumanFile, JSON.stringify({
           at: new Date().toISOString(),
           reason: `disk free ${free.toFixed(2)}GB < ${min}GB`,
           code: 'ENOSPC_GUARD',
         }) + '\n');
         this.log.warn('disk_guard_pause', { freeGb: free, minFreeGb: min });
-        await notify(this.cfg, 'disk_low', { code: 'ENOSPC_GUARD', summary: { freeGb: free, minFreeGb: min } });
+        this._alert('disk_low', { code: 'ENOSPC_GUARD', summary: { freeGb: free, minFreeGb: min } });
       }
       return false;
     }
     if (this.diskPaused && free != null && free > min + 0.5) {
       this.diskPaused = false;
-      this.engine.resume();
+      if (this.bridge) this.bridge.setPaused(false);
+      else if (this.engine) this.engine.resume();
       try { fs.unlinkSync(this.cfg.pausedHumanFile); } catch (e) { /* already gone */ }
       this.log.info('disk_guard_resume', { freeGb: free });
     }
     return true;
-  }
-
-  _diskGuardLoop() {
-    const id = setInterval(() => {
-      this._diskGuardOnce().catch(() => {});
-    }, 60000);
-    if (id.unref) id.unref();
-    this.timers.push(id);
-  }
-
-  _recycleLoop() {
-    const id = setInterval(async () => {
-      if (this.stopping) return;
-      const day = Number(this.ops.runner.recycleDay);
-      const hour = Number(this.ops.runner.recycleHour);
-      if (!Number.isInteger(day) || day < 0 || !Number.isInteger(hour) || hour < 0) return;
-      const d = new Date();
-      if (d.getDay() !== day || d.getHours() !== hour) return;
-      const file = path.join(this.ops.dataDir, 'last-recycle.json');
-      const last = Number((require('../ops/util').readJson(file, {}) || {}).at || 0);
-      if (now() - last < 6 * 86400e3) return;
-      require('../ops/util').writeJson(file, { at: now() });
-      this.log.info('scheduled_recycle', { day, hour });
-      this.recycling = true;
-      await this.stop('weekly-recycle');
-      process.exit(0);
-    }, 60000);
-    if (id.unref) id.unref();
-    this.timers.push(id);
-  }
-
-  _writeHeartbeat(state) {
-    try {
-      atomicWrite(this.cfg.heartbeatFile, JSON.stringify({
-        ts: now(),
-        at: new Date().toISOString(),
-        pid: process.pid,
-        state: state || (this.engine && this.engine.paused ? 'paused' : 'running'),
-        childPid: null,
-      }, null, 1) + '\n');
-    } catch (e) { /* ignore */ }
-  }
-
-  _startTimers() {
-    this._writeHeartbeat();
-    const hb = setInterval(() => { if (!this.stopping) this._writeHeartbeat(); }, 30000);
-    if (hb.unref) hb.unref();
-    this.timers.push(hb);
-    this._lockGuardLoop();
   }
 
   _lockGuardOnce() {
@@ -251,56 +163,40 @@ class AgentDaemon {
     }
   }
 
-  _lockGuardLoop() {
-    const id = setInterval(() => { this._lockGuardOnce(); }, 15000);
-    if (id.unref) id.unref();
-    this.timers.push(id);
-  }
-
-  _maintenanceLoop() {
-    const id = setInterval(async () => {
-      if (this.stopping) return;
-      const day = new Date().toISOString().slice(0, 10);
-      const hour = new Date().getHours();
-      if (this.lastMaintenanceDay === day || hour < Number(this.ops.runner.maintenanceHour || 3)) return;
+  _housekeepingOnce() {
+    if (this.stopping) return;
+    if (!this._lockGuardOnce()) return;
+    const ok = this._diskGuardOnce();
+    if (!ok) return;
+    try { this._telemetryOnce(); } catch (e) { /* ignore */ }
+    const day = new Date().toISOString().slice(0, 10);
+    const hour = new Date().getHours();
+    if (this.lastMaintenanceDay !== day && hour >= Number(this.ops.runner.maintenanceHour || 3)) {
       this.lastMaintenanceDay = day;
-      let wasPaused = false;
-      let keepPaused = false;
       try {
-        wasPaused = this.engine.paused;
-        if (!wasPaused) this.engine.pause();
-        const waitUntil = now() + 60000;
-        while (this.engine.inflight > 0 && now() < waitUntil && !this.stopping) await sleep(250, this.controller.signal).catch(() => {});
-        const ctx = {
-          root: ROOT,
-          cfg: this.cfg,
-          bridge: this.bridge,
-          forensics: this.forensics,
-          proxies: this.proxies,
-          log: this.log,
-          lock: this.lock,
-          args: { flags: { auto: true } },
-        };
-        const res = cmdClean(ctx);
         const logs = compressLogs({
           dir: this.cfg.log.dir,
           keepDays: 14,
           maxBytes: Number(this.cfg.log.maxTotalBytes || 200 * 1024 * 1024),
         });
-        this.log.info('daemon_maintenance', { summary: res.summary, logs });
-        if (res.data && res.data.integrity && res.data.integrity.ok === false) {
-          await notify(this.cfg, 'quick_check_failed', { code: 'SQLITE_CORRUPT', summary: res.summary });
-          this.engine.pause();
-          keepPaused = true;
-        }
+        this.log.info('housekeeping_logs', logs);
       } catch (e) {
-        this.log.warn('daemon_maintenance_failed', { error: String(e.message || e).slice(0, 200) });
-      } finally {
-        if (!wasPaused && !keepPaused) this.engine.resume();
+        this.log.warn('housekeeping_failed', { error: String(e.message || e).slice(0, 200) });
       }
-    }, 60000);
-    if (id.unref) id.unref();
-    this.timers.push(id);
+    }
+  }
+
+  _startTimers() {
+    const sweep = setInterval(() => {
+      try { this.bridge.sweep(); } catch (e) { /* next tick */ }
+    }, SWEEP_MS);
+    if (sweep.unref) sweep.unref();
+    this.timers.push(sweep);
+
+    const house = setInterval(() => { this._housekeepingOnce(); }, HOUSEKEEPING_MS);
+    if (house.unref) house.unref();
+    this.timers.push(house);
+    this._housekeepingOnce();
   }
 
   _alert(event, payload) {
@@ -331,6 +227,7 @@ class AgentDaemon {
       if (next.errors && next.errors.length) throw new Error(next.errors.join('; '));
       this.cfg = next;
       if (this.engine) this.engine.cfg = next;
+      if (this.runtime) this.runtime.cfg = next;
       if (this.log) this.log.info('config_reloaded', { config: next.configPath });
       return true;
     } catch (e) {
@@ -357,11 +254,15 @@ class AgentDaemon {
       maxNodes: this.cfg.snapshot.maxNodes, keep: this.cfg.snapshot.keep, log: this.log,
     });
     this.proxies = ProxyPool.fromFile(this.cfg.proxiesFile);
+    this.runtime = createRuntime(this.cfg, {
+      bridge: this.bridge, proxies: this.proxies, forensics: this.forensics,
+      log: this.log, adapterFactory: kind => this._adapterFactory(kind),
+    });
     this.engine = new DaemonEngine({
-      cfg: this.cfg, bridge: this.bridge, adapterFactory: kind => this._adapterFactory(kind),
-      proxies: this.proxies, forensics: this.forensics, log: this.log,
-      offline: this.cfg.offline, signal: this.controller.signal,
+      cfg: this.cfg, bridge: this.bridge, proxies: this.proxies, forensics: this.forensics,
+      log: this.log, offline: this.cfg.offline, signal: this.controller.signal,
       alert: (event, payload) => this._alert(event, payload),
+      runtime: this.runtime,
     });
     atomicWrite(this.cfg.pidFile, JSON.stringify({ pid: process.pid, role: 'daemon', startedAt: new Date().toISOString() }, null, 1) + '\n');
     this._startTimers();
@@ -369,32 +270,28 @@ class AgentDaemon {
     try { atomicWrite(this.cfg.controlTokenFile, this.controlToken + '\n'); fs.chmodSync(this.cfg.controlTokenFile, 0o600); } catch (e) {}
     this.control = await startControl({
       cfg: this.cfg, engine: this.engine, bridge: this.bridge, log: this.log,
+      port: this.cfg.daemon.port,
       token: this.controlToken,
-      snapshot: () => this._snapshot(), metrics: () => this._metrics(),
-      stop: () => this.stop('control'), reload: () => {
-        try { return this._reloadConfig(); } catch (e) { this.log.warn('config_reload_failed', { error: String(e.message || e).slice(0, 200) }); return false; }
-      },
+      snapshot: () => this._snapshot(),
+      reload: () => this._reloadConfig(),
     });
-    this.outbox = new OutboxWorker({
-      bridge: this.bridge, handler: this._outboxHandler(), log: this.log, intervalMs: 5000,
-      onFailed: (row, e, attempts) => {
-        if (attempts >= 5) {
-          return this._alert('outbox_failed', {
-            key: `${row.type}:${row.id}`, code: 'OUTBOX_FAILED',
-            summary: { id: row.id, type: row.type, attempts, error: String(e.message || e).slice(0, 200) },
-          });
-        }
-        return null;
-      },
-    });
-    notify(this.cfg, 'daemon_started', { code: 'OK', summary: { pid: process.pid, port: this.cfg.daemon.port, dataDir: this.cfg.dataDir } }).catch(() => {});
+    if (this.cfg.legacyOutbox && this.cfg.legacyOutbox.enabled === true) {
+      this.outbox = new OutboxWorker({
+        bridge: this.bridge, handler: this._outboxHandler(), log: this.log, intervalMs: 5000,
+        onFailed: (row, e, attempts) => {
+          if (attempts >= 5) {
+            return this._alert('outbox_failed', {
+              key: `${row.type}:${row.id}`, code: 'OUTBOX_FAILED',
+              summary: { id: row.id, type: row.type, attempts, error: String(e.message || e).slice(0, 200) },
+            });
+          }
+          return null;
+        },
+      });
+    }
+    this._alert('daemon_started', { code: 'OK', summary: { pid: process.pid, port: this.cfg.daemon.port, dataDir: this.cfg.dataDir } });
     const runPromise = this.engine.run();
-    const outboxPromise = this.outbox.run(this.controller.signal);
-    this._adaptiveLoop();
-    this._diskGuardLoop();
-    this._telemetryLoop();
-    this._maintenanceLoop();
-    this._recycleLoop();
+    const outboxPromise = this.outbox ? this.outbox.run(this.controller.signal) : null;
     this.runPromise = runPromise;
     this.outboxPromise = outboxPromise;
     this.log.info('daemon_started', { pid: process.pid, port: this.control.port, dataDir: this.cfg.dataDir });
@@ -405,7 +302,6 @@ class AgentDaemon {
     if (this.stopping) return;
     this.stopping = true;
     this.log.info('daemon_stopping', { reason });
-    this._writeHeartbeat(this.recycling ? 'recycling' : 'stopping');
     try { this.controller.abort(); } catch (e) {}
     try { if (this.engine) this.engine.stop(reason); } catch (e) {}
     for (const t of this.timers) clearInterval(t);
@@ -423,7 +319,6 @@ class AgentDaemon {
     try { if (this.bridge) this.bridge.close(); } catch (e) {}
     try { if (this.lock) this.lock.release(); } catch (e) {}
     try { fs.unlinkSync(this.cfg.pidFile); } catch (e) {}
-    this._writeHeartbeat(this.recycling ? 'recycling' : 'stopped');
     this.log.info('daemon_stopped', { reason });
   }
 }

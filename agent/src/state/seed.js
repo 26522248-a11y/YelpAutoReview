@@ -243,7 +243,7 @@ class Seeder {
         }
 
         const ident = this.identity.get(a.email);
-        const tz = (ident && ident.home_tz) || this.cfg.recon.tz;
+        const tz = (ident && ident.home_tz) || this.cfg.recon.defaultTz;
         const visit = sampleTimeVisited({
           now: Date.now(),
           seed: `${a.email}:${q.alias}:${i}:${now()}`,

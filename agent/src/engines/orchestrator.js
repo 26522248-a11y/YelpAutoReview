@@ -4,9 +4,7 @@
 
 const { CircuitBreaker } = require('../core/breaker');
 const { RateLimiter, Semaphore, sleep, jitter, now, ownerId } = require('../core/util');
-const { ReconEngine } = require('./recon');
-const { ActionEngine } = require('./action');
-const { PostCare } = require('../state/postcare');
+const { createRuntime } = require('./runtimeFactory');
 
 class Orchestrator {
   constructor(opts) {
@@ -20,6 +18,13 @@ class Orchestrator {
     this.signal = opts.signal || null;
     this.offline = !!opts.offline;
     this.owner = ownerId();
+    this.runtime = opts.runtime || createRuntime(this.cfg, {
+      bridge: this.bridge,
+      proxies: this.proxies,
+      forensics: this.forensics,
+      log: this.log,
+      adapterFactory: opts.adapterFactory,
+    });
     this.stop = false;
     this.stopReason = null;
     this.timedOut = false;
@@ -150,16 +155,11 @@ class Orchestrator {
         this.inflight++;
         try {
           const engine = kind === 'recon'
-            ? new ReconEngine({
-              cfg: this.cfg, bridge: this.bridge, adapter, proxies: this.proxies,
-              forensics: this.forensics, log: this.log, loginSemaphore: this.loginSem,
-              offline: this.offline, filter: opts.filter, signal: this.signal,
+            ? this.runtime.reconEngine(adapter, {
+              loginSemaphore: this.loginSem, filter: opts.filter, signal: this.signal,
             })
-            : new ActionEngine({
-              cfg: this.cfg, bridge: this.bridge, adapter, proxies: this.proxies,
-              forensics: this.forensics, log: this.log, offline: this.offline,
+            : this.runtime.actionEngine(adapter, {
               filter: opts.filter, signal: this.signal,
-              postcare: new PostCare({ bridge: this.bridge, cfg: this.cfg }),
             });
           res = await engine.tick(this.owner, { simulate: opts.simulate });
         } catch (e) {

@@ -39,7 +39,6 @@
     "agent:daemon": "node agent/bin/daemon.js",
     "agent:health": "node agent/bin/cli.js health --json",
     "agent:soak": "node agent/bin/soak.js --json --hours 24",
-    "agent:watchdog": "node agent/bin/watchdog.js",
     "stage": "node stage/bin/cli.js",
     "stage:doctor": "node stage/bin/cli.js doctor",
     "stage:dry": "node stage/bin/cli.js dry-run",

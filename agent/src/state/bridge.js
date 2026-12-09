@@ -39,6 +39,7 @@ const PATCH_COLS = new Set([
   'error_code', 'error_msg', 'next_run_at', 'lease_owner', 'lease_until',
   'lease_until_mono', 'lease_boot_id',
   'attempts_recon', 'attempts_action', 'priority',
+  'defer_count', 'last_defer_reason',
 ]);
 
 function idOf(account, target) {
@@ -180,7 +181,23 @@ class Bridge {
     try { this.db.exec('ALTER TABLE items ADD COLUMN lease_boot_id TEXT'); } catch (e) { /* already migrated */ }
     this.migrateV5();
     const v = Number((this.db.prepare('PRAGMA user_version').get() || {}).user_version || 0);
-    if (v < 5) this.db.exec('PRAGMA user_version=5');
+    if (v < 6) this.db.exec('PRAGMA user_version=6');
+  }
+
+  // Idempotent column add: SQLite has no "ADD COLUMN IF NOT EXISTS", and a
+  // rollout must survive a bridge that is already at the new shape.
+  _hasColumn(table, col) {
+    try {
+      return this.db.prepare(`PRAGMA table_info(${table})`).all().some(r => r.name === col);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  _addColumn(table, col, ddl) {
+    if (this._hasColumn(table, col)) return false;
+    this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+    return true;
   }
 
   // v5: anti-detection ledgers. Everything the plan calls M1/M2 lives here:
@@ -291,6 +308,34 @@ class Bridge {
         warnings TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_guard_log_item ON guard_log(item_id);
+    `);
+
+    // v6: defer budget + account geo/profile columns + observer queue.
+    this._addColumn('items', 'defer_count', 'INTEGER NOT NULL DEFAULT 0');
+    this._addColumn('items', 'last_defer_reason', 'TEXT');
+    this._addColumn('accounts', 'city', 'TEXT');
+    this._addColumn('accounts', 'tz', 'TEXT');
+    this._addColumn('accounts', 'locale', "TEXT DEFAULT 'en-US'");
+    this._addColumn('accounts', 'sticky_proxy_id', 'TEXT');
+    this._addColumn('accounts', 'profile_dir', 'TEXT');
+    this._addColumn('accounts', 'age_days', 'INTEGER DEFAULT 0');
+    this._addColumn('accounts', 'hidden_rate', 'REAL DEFAULT 0.0');
+
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS observer_checks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        item_id TEXT NOT NULL,
+        business_alias TEXT NOT NULL,
+        review_encid TEXT NOT NULL,
+        cohort_day INTEGER NOT NULL,
+        due_at INTEGER NOT NULL,
+        checked_at INTEGER,
+        bucket TEXT,
+        raw_status TEXT,
+        config_tag TEXT,
+        UNIQUE(review_encid, cohort_day)
+      );
+      CREATE INDEX IF NOT EXISTS idx_observer_due ON observer_checks(checked_at, due_at);
     `);
   }
 
@@ -716,21 +761,48 @@ class Bridge {
     });
   }
 
-  // Preflight refusal. Unlike retryAction this is not a failed attempt: the
-  // item goes back to the ready pool with a new release time and its attempt
-  // counter stays untouched, so a guard that fires repeatedly cannot burn the
-  // item into quarantine.
-  deferAction(id, { code, message, nextRunAt }) {
+  // Guard refusal with a per-item budget. Time-dependent constraints get a new
+  // release date instead of a retry, but never indefinitely: the Nth defer
+  // quarantines the item as MAX_DEFERS_EXCEEDED. Static failures never reach
+  // this method (action.js quarantines them immediately).
+  deferAction(id, owner, { delayMs, reason, maxDefers } = {}) {
+    const cap = Math.max(1, Number(maxDefers == null ? 6 : maxDefers));
+    const delay = Math.max(0, Number(delayMs || 0));
     return this._tx(() => {
       const cur = this.get(id);
       if (!cur) throw new AppError(CODES.UNKNOWN_ERROR, `missing item ${id}`);
-      if (!this.canGo(cur.state, 'RECON_PASSED')) throw new AppError(CODES.UNKNOWN_ERROR, `cannot defer from ${cur.state}`);
-      const r = this._transition(id, [cur.state], 'RECON_PASSED', {
-        lease_owner: null, lease_until: null, next_run_at: nextRunAt || now(),
-        error_code: code || 'GUARD_BLOCKED', error_msg: truncate(message, 500),
+      if (cur.state !== 'ACTION_LOCKED') {
+        throw new AppError(CODES.LEASE_EXPIRED, `defer rejected for ${id} (state=${cur.state})`);
+      }
+      if (owner && cur.lease_owner && cur.lease_owner !== owner) {
+        throw new AppError(CODES.LEASE_EXPIRED, `defer rejected for ${id} (lease owner ${cur.lease_owner})`);
+      }
+      const count = Number(cur.defer_count || 0) + 1;
+      const note = truncate(String(reason || 'guard'), 400);
+      if (count >= cap) {
+        const r = this._transition(id, ['ACTION_LOCKED'], 'QUARANTINE', {
+          defer_count: count,
+          last_defer_reason: note,
+          lease_owner: null,
+          lease_until: null,
+          next_run_at: Number.MAX_SAFE_INTEGER,
+          error_code: 'MAX_DEFERS_EXCEEDED',
+          error_msg: `defer budget ${count}/${cap}: ${note}`,
+        });
+        this.event(id, 'action', 'QUARANTINE', 'MAX_DEFERS_EXCEEDED', { deferCount: count, maxDefers: cap, reason: note });
+        return { ...r, deferred: false, quarantined: true, deferCount: count, maxDefers: cap };
+      }
+      const r = this._transition(id, ['ACTION_LOCKED'], 'RECON_PASSED', {
+        defer_count: count,
+        last_defer_reason: note,
+        lease_owner: null,
+        lease_until: null,
+        next_run_at: now() + delay,
+        error_code: CODES.GUARD_BLOCKED,
+        error_msg: `deferred ${count}/${cap}: ${note}`,
       });
-      this.event(id, 'action', 'ACTION_DEFERRED', code || 'GUARD_BLOCKED', { message: truncate(message, 300), nextRunAt });
-      return r;
+      this.event(id, 'action', 'ACTION_DEFERRED', CODES.GUARD_BLOCKED, { deferCount: count, maxDefers: cap, delayMs: delay, reason: note });
+      return { ...r, deferred: true, quarantined: false, deferCount: count, maxDefers: cap };
     });
   }
 
@@ -1146,6 +1218,23 @@ class Bridge {
       shm: size(`${this.file}-shm`),
       bytes: size(this.file) + size(`${this.file}-wal`) + size(`${this.file}-shm`),
     };
+  }
+
+  // Pause is a row in kv, not a file: one writer, one source of truth, and a
+  // worker that reads it before every claim cannot miss a toggle.
+  setPaused(on, reason) {
+    this.kvSet('PAUSED', on ? '1' : '0');
+    if (on) this.kvSet('PAUSED_REASON', String(reason || 'operator pause').slice(0, 200));
+    return this.isPaused();
+  }
+
+  isPaused() {
+    return this.kvGet('PAUSED') === '1';
+  }
+
+  queueCounts() {
+    const s = this.stats();
+    return { ...s.byState, readyRecon: s.ready.recon, readyAction: s.ready.action, leased: s.leased };
   }
 }
 

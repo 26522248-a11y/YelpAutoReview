@@ -58,7 +58,7 @@ class MockAdapter {
         { name: 'ys', value: 'mock-ys', domain: '.yelp.com', path: '/', expires: 0, httpOnly: true, secure: true },
       ],
       ua: 'agent-mock/1.0',
-      tz: tz || (this.cfg && this.cfg.recon.tz) || 'America/Chicago',
+      tz: tz || (this.cfg && this.cfg.recon && this.cfg.recon.defaultTz) || null,
       ip: '203.0.113.7',
       savedAt: new Date().toISOString(),
     };

@@ -131,7 +131,7 @@ test('bridge: idempotent seed, exclusive claim, lease sweep, atomic completion',
   const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 1000, leaseActionMs: 1000 });
   try {
     const items = [{ account: 'a@b.c', target: 'biz-1', payload: { alias: 'biz-1', rating: 5, text: 'hello world this is text' } }];
-    assert.equal(bridge.schemaVersion(), 5);
+    assert.equal(bridge.schemaVersion(), 6);
     assert.deepEqual(bridge.seedItems(items), { added: 1, skipped: 0 });
     assert.deepEqual(bridge.seedItems(items), { added: 0, skipped: 1 });
 
@@ -621,17 +621,14 @@ test('circuit breaker state survives a process restart', () => {
   assert.equal(second.snapshot().samples, 3);
 });
 
-test('continuous slots run two slow actions in parallel', async () => {
+test('single worker processes queued actions sequentially', async () => {
   const dir = tmpDir('slots');
   const cfg = loadConfig({ dataDir: dir });
   cfg.offline = true;
-  cfg.action.concurrency = 2;
   cfg.action.proxyCooldownMs = 0;
   cfg.action.targetCooldownMs = 0;
   cfg.action.accountCooldownMs = 0;
   cfg.action.ratePerSec = 100;
-  cfg.daemon.maxReconSlots = 1;
-  cfg.daemon.maxActionSlots = 2;
   cfg.recon.concurrency = 1;
   cfg.timeouts.idlePollMs = 50;
   const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 60000, leaseActionMs: 60000 });
@@ -668,7 +665,7 @@ test('continuous slots run two slow actions in parallel', async () => {
     engine.stop();
     await run;
     assert.equal(bridge.stats().byState.ACTION_DONE, 2);
-    assert.equal(active.max, 2, 'two action slots must overlap');
+    assert.equal(active.max, 1, 'the worker must never overlap two actions');
   } finally {
     engine.stop();
     bridge.close();
@@ -769,7 +766,7 @@ test('schema migration version and claim index are present', () => {
   const dir = tmpDir('schema');
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
   try {
-    assert.equal(bridge.schemaVersion(), 5);
+    assert.equal(bridge.schemaVersion(), 6);
     const plan = bridge.queryPlan(
       "SELECT id FROM items WHERE state IN ('NEW','RECON_FAILED') AND next_run_at<=? AND (lease_until IS NULL OR lease_until<?) ORDER BY priority DESC, next_run_at ASC LIMIT 1",
       [Date.now(), Date.now()],
@@ -784,15 +781,17 @@ test('schema migration version and claim index are present', () => {
 test('atomic config reload rejects an invalid file and keeps old config', () => {
   const dir = tmpDir('reload');
   const file = path.join(dir, 'config.yaml');
-  fs.writeFileSync(file, 'runner:\n  intervalSec: 60\n');
+  fs.writeFileSync(file, 'agent:\n  offline: false\nrunner:\n  intervalSec: 60\n');
+  const before = loadConfig({ dataDir: dir, configPath: file });
   const d = new AgentDaemon({
-    cfg: loadConfig({ dataDir: dir, configPath: file }),
-    ops: { configPath: file, runner: { intervalSec: 60 }, telemetry: { intervalSec: 60 }, watchdog: {} },
+    cfg: before,
+    ops: { configPath: file, runner: { intervalSec: 60 }, telemetry: { intervalSec: 60 }, dataDir: dir },
   });
   d.lastConfigMtime = 0;
   fs.writeFileSync(file, 'runner: [broken yaml');
   assert.equal(d._reloadConfig(), false);
   assert.equal(d.ops.runner.intervalSec, 60);
+  assert.equal(d.cfg.offline, false);
 });
 
 test('disk guard pauses before ENOSPC', async () => {
@@ -1169,7 +1168,9 @@ test('seed records guard shadow verdicts and a sampled visit plan', () => {
     const row = bridge.db.prepare('SELECT payload_json FROM items LIMIT 1').get();
     const payload = JSON.parse(row.payload_json);
     assert.ok(payload.timeVisited > 0);
-    assert.ok(payload.tz && payload.tz.includes('/'));
+    // Phase 1 removed the implicit timezone fallback: an account without a city
+    // carries no tz until Phase 2 pins it (ACCOUNT_GEO_UNPINNED at seed time).
+    assert.equal(payload.tz, null);
     assert.ok(payload.visitIso);
   } finally { bridge.close(); }
 });
@@ -1274,29 +1275,142 @@ test('guard splits static and transient blockers so nothing defers forever', () 
   assert.equal(gap.run({ account: 'a@b.c', alias: 'biz-1' }).transientBlockers.length, 1);
 });
 
-test('post-care stays unwired unless explicitly enabled', async () => {
-  const { ActionEngine } = require('../src/engines/action');
+test('deferAction enforces a hard budget and quarantines at the limit', () => {
   const { Bridge } = require('../src/state/bridge');
-  const dir = tmpDir('postcare-wire');
-  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const dir = tmpDir('defer-budget');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 60000, leaseActionMs: 60000 });
   try {
-    let generated = 0;
-    const postcare = { generate: () => { generated++; return { sessions: 1 }; } };
-    const engine = Object.create(ActionEngine.prototype);
-    engine.bridge = bridge;
-    engine.cfg = { postcare: { enabled: false } };
-    engine.identity = { get: () => ({ tier: 2 }) };
-    engine.postcare = postcare;
-    engine._schedulePostCare({ account: 'a@b.c', id: 'i1' });
-    assert.equal(generated, 0, 'disabled post-care must not write dead calendars');
+    bridge.upsertTarget({ alias: 'biz-d', biz: 'BIZ', name: 'D' });
+    bridge.seedItems([{ account: 'd@example.com', target: 'biz-d', payload: { text: 'x'.repeat(40) } }]);
+    const item = bridge.claim('recon', 'w');
+    bridge.passRecon(item.id, {
+      session: { proxy_url: 'direct://', user_agent: 'ua', cookies: [{ name: 'zss', value: 'x' }], created_at: Date.now(), expires_at: Date.now() + 600000 },
+      facts: { alias: 'biz-d', biz: 'BIZ', rating: 5, text: 'x'.repeat(40) },
+    });
 
-    engine.cfg = { postcare: { enabled: true } };
-    engine._schedulePostCare({ account: 'a@b.c', id: 'i1' });
-    assert.equal(generated, 1);
-    // A pending row (written by the real generator) suppresses regeneration.
-    bridge.db.prepare("INSERT INTO activity_plan(email,day,hour,action,status) VALUES (?,?,?,?,?)")
-      .run('a@b.c', Date.now(), 18, 'read', 'pending');
-    engine._schedulePostCare({ account: 'a@b.c', id: 'i1' });
-    assert.equal(generated, 1, 'an existing pending calendar is never regenerated');
+    for (let i = 1; i <= 2; i++) {
+      const act = bridge.claim('action', 'w');
+      assert.equal(Number(act.defer_count), i - 1);
+      const r = bridge.deferAction(act.id, 'w', { delayMs: 60000, reason: 'pacing:weekly_cap:1/1', maxDefers: 3 });
+      assert.equal(r.deferred, true);
+      assert.equal(r.deferCount, i);
+      assert.equal(bridge.get(act.id).state, 'RECON_PASSED');
+      assert.equal(Number(bridge.get(act.id).attempts_action), i, 'defer never increments attempts beyond the claim');
+      bridge.db.prepare('UPDATE items SET next_run_at=0 WHERE id=?').run(act.id);
+    }
+
+    const third = bridge.claim('action', 'w');
+    const q = bridge.deferAction(third.id, 'w', { delayMs: 60000, reason: 'pacing:weekly_cap:1/1', maxDefers: 3 });
+    assert.equal(q.quarantined, true);
+    assert.equal(q.deferCount, 3);
+    const row = bridge.get(third.id);
+    assert.equal(row.state, 'QUARANTINE');
+    assert.equal(row.error_code, 'MAX_DEFERS_EXCEEDED');
+    assert.equal(row.last_defer_reason, 'pacing:weekly_cap:1/1');
+    assert.equal(bridge.claim('action', 'w'), null, 'quarantined item is not claimable');
   } finally { bridge.close(); }
+});
+
+test('config rejects unknown keys and wrong types at boot', () => {
+  const { load, ConfigValidationError } = require('../src/core/config');
+  const dir = tmpDir('strict-config');
+  const write = (name, text) => { const f = path.join(dir, name); fs.writeFileSync(f, text); return f; };
+
+  const unknown = write('unknown.yaml', 'agent:\n  recon:\n    defaultTz: null\n  action:\n    maxDefer: 3\n');
+  assert.throws(() => load({ configPath: unknown }), (e) => e instanceof ConfigValidationError && /unknown key: agent\.action\.maxDefer/.test(e.message));
+
+  const wrong = write('wrong.yaml', 'agent:\n  action:\n    maxDefers: "six"\n');
+  assert.throws(() => load({ configPath: wrong }), (e) => e instanceof ConfigValidationError && /action\.maxDefers must be number/.test(e.message));
+
+  const legacyKey = write('legacy.yaml', 'agent:\n  postcare:\n    enabled: true\n');
+  assert.throws(() => load({ configPath: legacyKey }), /unknown key: agent\.postcare/);
+
+  const watchdogSection = write('watchdog.yaml', 'agent:\n  offline: false\nwatchdog:\n  staleAfterSec: 180\n');
+  assert.throws(() => load({ configPath: watchdogSection }), /unknown config section: watchdog/);
+
+  const good = write('good.yaml', 'agent:\n  action:\n    guardDeferMs: 3600000\n    maxDefers: 2\n  observer:\n    cohortsDays: [1, 3]\n');
+  const cfg = load({ configPath: good });
+  assert.equal(cfg.action.guardDeferMs, 3600000);
+  assert.equal(cfg.action.maxDefers, 2);
+  assert.deepEqual(cfg.observer.cohortsDays, [1, 3]);
+  assert.ok(cfg.profiles.dir.endsWith('profiles'));
+});
+
+test('orchestrator and daemonEngine share one runtime factory', () => {
+  const fsx = require('fs');
+  const o = fsx.readFileSync(path.join(ROOT, 'agent', 'src', 'engines', 'orchestrator.js'), 'utf8');
+  const d = fsx.readFileSync(path.join(ROOT, 'agent', 'src', 'engines', 'daemonEngine.js'), 'utf8');
+  assert.ok(/require\('\.\/runtimeFactory'\)/.test(o), 'orchestrator must use runtimeFactory');
+  assert.ok(/require\('\.\/runtimeFactory'\)/.test(d), 'daemonEngine must use runtimeFactory');
+  assert.ok(!/new ActionEngine/.test(o), 'orchestrator must not build engines directly');
+  assert.ok(!/new ActionEngine/.test(d), 'daemonEngine must not build engines directly');
+
+  const { createRuntime } = require('../src/engines/runtimeFactory');
+  const dir = tmpDir('runtime');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  const rt = createRuntime(cfg, { log: { debug() {}, info() {}, warn() {}, error() {} } });
+  try {
+    assert.ok(rt.guard && rt.bridge && rt.identity, 'runtime wires guard, bridge and identity');
+    const action = rt.actionEngine({ close() {} });
+    const recon = rt.reconEngine({ close() {} });
+    assert.equal(action.guard, rt.guard, 'action engine must receive the shared guard instance');
+    assert.equal(recon.bridge, rt.bridge, 'recon engine must use the shared bridge');
+  } finally { rt.bridge.close(); }
+});
+
+test('kv PAUSED stops the worker before any claim', async () => {
+  const dir = tmpDir('kv-pause');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 60000, leaseActionMs: 60000 });
+  try {
+    bridge.upsertTarget({ alias: 'biz-p', biz: 'BIZ', name: 'P' });
+    bridge.seedItems([{ account: 'p@example.com', target: 'biz-p', payload: { text: 'x'.repeat(40) } }]);
+    const engine = new DaemonEngine({
+      cfg, bridge, adapterFactory: () => ({ close() {} }), proxies: null,
+      forensics: null, log: { debug() {}, info() {}, warn() {}, error() {} }, offline: true,
+    });
+    bridge.setPaused(true, 'test');
+    assert.equal(await engine.step(), null);
+    assert.equal(bridge.stats().byState.NEW, 1, 'paused worker must not claim');
+    assert.equal(bridge.stats().byState.RECON_LOCKED, 0);
+    bridge.setPaused(false);
+    assert.ok(bridge.stats().ready.recon >= 1);
+  } finally { bridge.close(); }
+});
+
+test('control plane exposes only GET /health', async () => {
+  const { startControl } = require('../src/ops/control');
+  const dir = tmpDir('control');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const engine = { paused: false };
+  const log = { info() {}, warn() {}, error() {}, debug() {} };
+  let control = null;
+  try {
+    control = await startControl({ cfg: { daemon: { port: 0 } }, engine, bridge, log, token: '', port: 0 });
+    const base = 'http://127.0.0.1:' + control.port;
+    const health = await fetch(base + '/health');
+    assert.equal(health.status, 200);
+    const body = await health.json();
+    assert.equal(body.ok, true);
+    assert.equal(typeof body.pid, 'number');
+    assert.equal(body.paused, false);
+    assert.ok(body.queueCounts && typeof body.queueCounts === 'object');
+
+    for (const p of ['/status', '/metrics', '/pause', '/resume', '/reload', '/stop']) {
+      const res = await fetch(base + p);
+      assert.equal(res.status, 404, p + ' must be gone');
+    }
+    const post = await fetch(base + '/health', { method: 'POST' });
+    assert.equal(post.status, 405);
+  } finally {
+    if (control) await control.close();
+    bridge.close();
+  }
+});
+
+test('watchdog code is gone from the repository', () => {
+  assert.equal(fs.existsSync(path.join(ROOT, 'agent', 'bin', 'watchdog.js')), false);
+  assert.equal(fs.existsSync(path.join(ROOT, 'agent', 'src', 'ops', 'watchdog.js')), false);
 });
