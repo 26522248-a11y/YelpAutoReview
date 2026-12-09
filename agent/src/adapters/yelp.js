@@ -554,26 +554,35 @@ class YelpAdapter {
     if (!focused) return { ok: false, error: 'editor_focus_failed' };
 
     const text = String(input.comment || '');
-    for (let i = 0; i < text.length; i += 70) {
-      const chunk = text.slice(i, i + 70);
+    const normalize = v => String(v || '').trim().replace(/\s+/g, ' ');
+    const want = normalize(text);
+    // Small chunks + seeded pauses: large inserts are the usual cause of a
+    // truncated contenteditable state.
+    for (let i = 0; i < text.length;) {
+      const size = rng.int(10, 20);
+      const chunk = text.slice(i, i + size);
+      i += chunk.length;
       // eslint-disable-next-line no-await-in-loop
       await B.send('Input.insertText', { text: chunk }).catch(() => {});
       // eslint-disable-next-line no-await-in-loop
-      await sleep(40 + rng.int(0, 120));
+      await sleep(60 + rng.int(0, 140));
     }
 
-    const typedLen = async () => {
-      const n = await B.ev(lane, `(() => {
+    const editorText = async () => {
+      const raw = await B.ev(lane, `(() => {
         const el = document.querySelector('[contenteditable="true"][role="textbox"]') || document.querySelector('textarea') || document.querySelector('[contenteditable="true"]');
-        if (!el) return 0;
+        if (!el) return '';
         const v = el.value !== undefined && el.value !== null ? el.value : (el.innerText || el.textContent || '');
-        return String(v).length;
-      })()`).catch(() => 0);
-      return Number(n) || 0;
+        return String(v);
+      })()`).catch(() => '');
+      return normalize(raw);
     };
-    let have = await typedLen();
-    if (have < Math.floor(text.length * 0.8)) {
-      const remaining = text.slice(have);
+    let have = await editorText();
+    const ratio = t => (want.length ? t.length / want.length : 0);
+    if (ratio(have) < 0.95) {
+      // Append only what is missing, then re-measure. execCommand triggers the
+      // input events React uses; setting .value directly would not.
+      const remaining = want.slice(Math.min(have.length, want.length));
       await B.ev(lane, `(() => {
         const el = document.querySelector('[contenteditable="true"][role="textbox"]') || document.querySelector('textarea') || document.querySelector('[contenteditable="true"]');
         if (!el) return false;
@@ -581,9 +590,9 @@ class YelpAdapter {
         return document.execCommand('insertText', false, ${JSON.stringify(remaining)});
       })()`).catch(() => false);
       await sleep(300);
-      have = await typedLen();
+      have = await editorText();
     }
-    if (have < Math.floor(text.length * 0.8)) return { ok: false, error: 'text_not_accepted:' + have };
+    if (ratio(have) < 0.95) return { ok: false, error: 'text_not_accepted:' + have.length + '/' + want.length };
 
     const submitted = await B.ev(lane, `(() => {
       const btn = document.querySelector('button[data-testid="post-button"]');
