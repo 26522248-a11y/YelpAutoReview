@@ -2087,7 +2087,13 @@ test('biz CTA is picked by href and draft/edit states are classified', () => {
   assert.equal(draft.kind, 'draft');
   assert.match(draft.href, /\/writeareview\/biz\//);
   assert.equal(ctaKindOf('Continue your review', ''), 'draft');
+  assert.equal(ctaKindOf('Finish your draft', ''), 'draft');
+  assert.equal(ctaKindOf('Continue your draft', ''), 'draft');
+  assert.equal(ctaKindOf('Resume your draft', ''), 'draft');
   assert.equal(ctaKindOf('Write a review', ''), 'write');
+  assert.equal(ctaKindOf('Start your review', ''), 'write');
+  // Unknown wording stays empty and is blocked, never defaulted to draft.
+  assert.equal(ctaKindOf('Add a photo', ''), '');
 
   // An existing review is edit-only: classify as edit and never as writable.
   const edit = pickReviewCta([{ text: 'Edit review', ariaLabel: '', href: '/writeareview/biz/X' }]);
@@ -2126,6 +2132,35 @@ test('editor length is bounded at 95%-105% and drafts are cleared first', () => 
   assert.ok(/key: 'Backspace'/.test(src), 'Backspace must be sent as a real key');
   assert.ok(/editorInitialLen/.test(src), 'initial editor length must be recorded');
   assert.ok(/editor_not_cleared/.test(src), 'an editor that cannot be cleared must abort');
+});
+
+test('journey probe JS runs without a double-IIFE and returns ctaCandidate', () => {
+  const { journeyProbeJs } = require('../src/adapters/yelp');
+  const vm = require('node:vm');
+  const el = (tagName, text, href) => ({
+    tagName, innerText: text, textContent: text,
+    getAttribute: k => (k === 'href' ? href : (k === 'aria-label' ? '' : null)),
+  });
+  const anchors = [
+    el('A', 'Write a review', '/writeareview'),
+    el('A', 'Finish your draft', '/writeareview/biz/70CmRSDl5Tj6iVOdEIgn1A'),
+  ];
+  const sandbox = {
+    window: {},
+    document: {
+      title: 'Ling Ling - Yelp',
+      body: { innerText: '11:00 AM - 9:00 PM' },
+      querySelectorAll: () => anchors,
+      querySelector: sel => (/review/.test(sel) ? anchors[1] : null),
+    },
+  };
+  const raw = vm.runInNewContext(journeyProbeJs(), sandbox);
+  const out = JSON.parse(raw);
+  assert.equal(out.origin, 'biz-details-war-button');
+  assert.equal(out.form.cta, true);
+  assert.equal(out.form.ctaKind, 'draft');
+  assert.equal(out.form.ctaCandidate.text, 'Finish your draft');
+  assert.match(out.form.ctaCandidate.href, /\/writeareview\/biz\//);
 });
 
 test('page shells and challenges are not classified as SCHEMA_DRIFT', () => {

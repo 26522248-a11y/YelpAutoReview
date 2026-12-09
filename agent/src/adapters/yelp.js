@@ -102,9 +102,9 @@ function classifyPageLoad({ status, html, url } = {}) {
 function ctaKindOf(text, ariaLabel) {
   const blob = `${text || ''} ${ariaLabel || ''}`;
   if (/edit (your )?review|update your review|edit review/i.test(blob)) return 'edit';
-  if (/write a review|start a review|finish your review|continue your review/i.test(blob)) {
-    return /finish your review|continue your review/i.test(blob) ? 'draft' : 'write';
-  }
+  // A saved draft re-labels the CTA: "Finish/Continue/Resume your draft|review".
+  if (/(finish|continue|resume) your (draft|review)/i.test(blob)) return 'draft';
+  if (/(write|start) (a|your) review/i.test(blob)) return 'write';
   return '';
 }
 
@@ -164,6 +164,27 @@ const REVIEW_CTA_CLICK_JS = `(() => {
   el.click();
   return 'clicked';
 })()`;
+
+// DOM probe run on the business page. Kept as a function so a test can execute
+// the exact string against a stub DOM (the picker is already self-invoking).
+function journeyProbeJs() {
+  return `(() => {
+        const tz = (Intl.DateTimeFormat().resolvedOptions() || {}).timeZone || '';
+        const txt = document.body ? document.body.innerText : '';
+        const open = (txt.match(/(\\d{1,2}(?::\\d{2})?\\s*(?:AM|PM)?\\s*[-–]\\s*\\d{1,2}(?::\\d{2})?\\s*(?:AM|PM)?)/i) || [])[1] || '';
+        const btn = document.querySelector('[data-testid*="review" i], a[href*="writeareview"], button[aria-label*="review" i]');
+        const pick = ${REVIEW_CTA_PICK_FN};
+        let cand = null;
+        try { cand = JSON.parse(pick || 'null'); } catch (e) { cand = null; }
+        const clickable = !!(cand && cand.found && (cand.kind === 'write' || cand.kind === 'draft'));
+        const ta = document.querySelector('textarea');
+        const ce = document.querySelector('[contenteditable="true"]');
+        return JSON.stringify({
+          tz, open, origin: (btn || (cand && cand.found)) ? 'biz-details-war-button' : '', title: document.title || '',
+          form: { cta: clickable, ctaKind: (cand && cand.kind) || null, ctaCandidate: cand, textarea: !!ta, editable: !!ce },
+        });
+      })()`;
+}
 
 function timeVisitedFor(ts, tz, seedKey) {
   const dayMs = 86400e3;
@@ -571,22 +592,7 @@ class YelpAdapter {
       const bizState = await go(`https://${HOST}/biz/${encodeURIComponent(input.alias)}`, 'h1');
       await withTimeout(B.ev(lane, 'window.scrollBy(0, Math.round(window.innerHeight*0.45))'), 3000, CODES.TIMEOUT).catch(() => {});
       await dwell();
-      const probe = await withTimeout(B.ev(lane, `(() => {
-        const tz = (Intl.DateTimeFormat().resolvedOptions() || {}).timeZone || '';
-        const txt = document.body ? document.body.innerText : '';
-        const open = (txt.match(/(\\d{1,2}(?::\\d{2})?\\s*(?:AM|PM)?\\s*[-–]\\s*\\d{1,2}(?::\\d{2})?\\s*(?:AM|PM)?)/i) || [])[1] || '';
-        const btn = document.querySelector('[data-testid*="review" i], a[href*="writeareview"], button[aria-label*="review" i]');
-        const pick = (${REVIEW_CTA_PICK_FN})();
-        let cand = null;
-        try { cand = JSON.parse(pick || 'null'); } catch (e) { cand = null; }
-        const clickable = !!(cand && cand.found && (cand.kind === 'write' || cand.kind === 'draft'));
-        const ta = document.querySelector('textarea');
-        const ce = document.querySelector('[contenteditable="true"]');
-        return JSON.stringify({
-          tz, open, origin: (btn || (cand && cand.found)) ? 'biz-details-war-button' : '', title: document.title || '',
-          form: { cta: clickable, ctaKind: (cand && cand.kind) || null, ctaCandidate: cand, textarea: !!ta, editable: !!ce },
-        });
-      })()`), 6000, CODES.TIMEOUT).catch(() => null);
+      const probe = await withTimeout(B.ev(lane, journeyProbeJs()), 6000, CODES.TIMEOUT).catch(() => null);
       let info = {};
       try { info = probe ? JSON.parse(probe) : {}; } catch (e) { info = {}; }
       const html = await B.ev(lane, 'document.documentElement ? document.documentElement.outerHTML : ""').catch(() => '');
@@ -1383,4 +1389,4 @@ function createYelpAdapter(opts) {
   return new YelpAdapter(opts);
 }
 
-module.exports = { createYelpAdapter, YelpAdapter, parseProfile, cookieHeader, classifyPageLoad, ctaKindOf, pickReviewCta, editorLengthVerdict, HOST, sleep };
+module.exports = { createYelpAdapter, YelpAdapter, parseProfile, cookieHeader, classifyPageLoad, ctaKindOf, pickReviewCta, editorLengthVerdict, journeyProbeJs, HOST, sleep };
