@@ -732,32 +732,98 @@ class YelpAdapter {
 
   // Exact star selection: Yelp renders a radio group (name="rating-...",
   // value 1..5). Click the matching input or its label, then confirm checked.
+  // Star rating is a radio group in UL[aria-label="Rating"]. A JS .click() does
+  // not reliably reach React's handler (the Post button then opens the "you
+  // forgot to rate" modal and no mutation is sent), so click with a trusted CDP
+  // mouse event and verify both the input state and the rating label text.
   async _selectStar(B, lane, rating) {
     const want = Math.max(1, Math.min(5, Number(rating) || 5));
-    const raw = await B.ev(lane, `(() => {
+    const sid = lane && lane.sid;
+    const probeJs = `(() => {
       const inputs = [...document.querySelectorAll('input[type="radio"]')].filter(i => /^rating-/.test(i.name || ''));
       const el = inputs.find(i => Number(i.value) === ${want});
-      if (!el) return JSON.stringify({ matched: false, count: inputs.length });
-      const label = el.id ? document.querySelector('label[for="' + el.id + '"]') : null;
-      (label || el).click();
-      return JSON.stringify({ matched: true, count: inputs.length, value: el.value, checked: !!el.checked, id: el.id || null, usedLabel: !!label });
-    })()`).catch(() => null);
-    let out = null;
-    try { out = JSON.parse(raw || 'null'); } catch (e) { out = null; }
-    if (!out || !out.matched) return { matched: false, count: out ? out.count : 0, selected: false };
-    if (!out.checked) {
-      await B.ev(lane, `(() => {
-        const el = [...document.querySelectorAll('input[type="radio"]')].find(i => /^rating-/.test(i.name || '') && Number(i.value) === ${want});
-        if (el) el.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-      })()`).catch(() => {});
-      await sleep(200);
-      const chk = await B.ev(lane, `(() => {
-        const el = [...document.querySelectorAll('input[type="radio"]')].find(i => /^rating-/.test(i.name || '') && Number(i.value) === ${want});
-        return el ? !!el.checked : false;
-      })()`).catch(() => false);
-      out.checked = chk === true;
+      const ul = document.querySelector('ul[aria-label="Rating"], [aria-label="Rating"]');
+      const scope = ul && (ul.closest('div') || ul.parentElement);
+      const ratingText = ((scope ? (scope.innerText || '') : '') || '').replace(/\\s+/g, ' ').trim().slice(0, 160);
+      if (!el) return JSON.stringify({ matched: false, count: inputs.length, ratingText, candidates: [] });
+      const id = el.id || '';
+      const label = id ? document.querySelector('label[for="' + id + '"]') : null;
+      const li = el.closest('li');
+      const nodes = [label, el.closest('li'), el].filter(Boolean);
+      const candidates = [];
+      for (const n of nodes) {
+        const r = n.getBoundingClientRect();
+        if (r.width < 8 || r.height < 8) continue;
+        const cx = Math.round(r.x + r.width / 2);
+        const cy = Math.round(r.y + r.height / 2);
+        const hit = document.elementFromPoint(cx, cy);
+        candidates.push({
+          tag: n.tagName.toLowerCase(),
+          x: cx, y: cy, w: Math.round(r.width), h: Math.round(r.height),
+          hitSummary: hit ? ((hit.tagName || '') + (hit.className && typeof hit.className === 'string' ? '.' + String(hit.className).split(/\\s+/).slice(0, 2).join('.') : '')).slice(0, 100) : 'none',
+        });
+      }
+      return JSON.stringify({ matched: true, count: inputs.length, ratingText, candidates, value: el.value });
+    })()`;
+    const verifyJs = `(() => {
+      const inputs = [...document.querySelectorAll('input[type="radio"]')].filter(i => /^rating-/.test(i.name || ''));
+      const el = inputs.find(i => Number(i.value) === ${want});
+      const ul = document.querySelector('ul[aria-label="Rating"], [aria-label="Rating"]');
+      const scope = ul && (ul.closest('div') || ul.parentElement);
+      const ratingTextAfter = ((scope ? (scope.innerText || '') : '') || '').replace(/\\s+/g, ' ').trim().slice(0, 160);
+      return JSON.stringify({
+        checked: !!(el && el.checked),
+        ariaChecked: el ? String(el.getAttribute('aria-checked') || '') : '',
+        ratingTextAfter,
+      });
+    })()`;
+
+    const readJson = async (js) => {
+      const raw = await B.ev(lane, js).catch(() => null);
+      try { return JSON.parse(raw || 'null'); } catch (e) { return null; }
+    };
+
+    const before = await readJson(probeJs);
+    const attempt = {
+      matched: !!(before && before.matched),
+      targetTag: null, box: null, hitSummary: null,
+      checkedAfter: false, ariaChecked: '', ratingTextBefore: (before && before.ratingText) || '',
+      ratingTextAfter: (before && before.ratingText) || '', clickedVia: 'cdp-mouse',
+      retries: 0, accepted: false, count: before ? before.count : 0,
+    };
+    if (!before || !before.matched || !before.candidates || !before.candidates.length) {
+      return { matched: attempt.matched, count: attempt.count, value: want, selected: false, attempt };
     }
-    return { matched: true, count: out.count, value: Number(out.value), selected: !!out.checked, usedLabel: !!out.usedLabel };
+
+    const candidates = before.candidates;
+    for (let i = 0; i < 2; i++) {
+      // Retry once with the next element (label <-> input) or the same box.
+      const c = candidates[i % candidates.length];
+      attempt.targetTag = c.tag;
+      attempt.box = { x: c.x, y: c.y, w: c.w, h: c.h };
+      attempt.hitSummary = c.hitSummary;
+      attempt.retries = i;
+      try {
+        await B.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: c.x, y: c.y }, sid).catch(() => null);
+        await sleep(60);
+        await B.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: c.x, y: c.y, button: 'left', clickCount: 1 }, sid).catch(() => null);
+        await sleep(40);
+        await B.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: c.x, y: c.y, button: 'left', clickCount: 1 }, sid).catch(() => null);
+      } catch (e) { /* try the next candidate */ }
+      // eslint-disable-next-line no-await-in-loop
+      await sleep(250);
+      // eslint-disable-next-line no-await-in-loop
+      const after = await readJson(verifyJs);
+      attempt.checkedAfter = !!(after && after.checked);
+      attempt.ariaChecked = (after && after.ariaChecked) || '';
+      attempt.ratingTextAfter = (after && after.ratingTextAfter) || '';
+      const labelChanged = !!attempt.ratingTextAfter
+        && attempt.ratingTextAfter !== attempt.ratingTextBefore
+        && !/select your rating/i.test(attempt.ratingTextAfter);
+      attempt.accepted = (attempt.checkedAfter || attempt.ariaChecked === 'true') && labelChanged;
+      if (attempt.accepted) break;
+    }
+    return { matched: true, count: before.count, value: want, selected: attempt.accepted, attempt };
   }
 
   // G1 helper: click the CTA, wait for the editor, report the selectors the
@@ -955,7 +1021,14 @@ class YelpAdapter {
     if (!ready) return { ok: false, error: 'editor_missing' };
 
     const star = await this._selectStar(B, lane, rating);
-    if (!star.matched || !star.selected) return { ok: false, error: 'star_not_selected:' + (star.matched ? 'not_checked' : 'missing') };
+    if (!star.matched || !star.selected) {
+      // Never click Post without a confirmed rating: Yelp only opens a modal
+      // ("Select your rating") and sends no mutation at all.
+      return {
+        ok: false, error: 'star_not_accepted:' + (star.matched ? 'not_checked' : 'missing'),
+        submitAttempt: { starAttempt: star.attempt, ctaCandidate: cand },
+      };
+    }
     await sleep(200 + rng.int(0, 400));
 
     const focused = await B.ev(lane, `(() => {
@@ -1094,6 +1167,7 @@ class YelpAdapter {
       hitSummary: (box && box.hitSummary) || null,
       text: (box && box.text) || '',
       ctaCandidate: cand,
+      starAttempt: star.attempt || null,
       editorInitialLen,
       editorBeforeLen,
       editorAfterLen: null,
@@ -1109,6 +1183,13 @@ class YelpAdapter {
     if (box.disabled) { submitAttempt.disabled = true; submitAttempt.editorAfterLen = have.length; return { ok: false, error: 'submit_missing_or_disabled', submitAttempt }; }
 
     const urlBefore = await B.ev(lane, 'location.href').catch(() => null);
+    // A dialog already open means the form is not ready to submit.
+    const preModal = await this._modalState(B, lane).catch(() => null);
+    if (preModal) {
+      submitAttempt.modal = preModal;
+      submitAttempt.editorAfterLen = have.length;
+      return { ok: false, error: 'modal_before_submit', submitAttempt };
+    }
     let tap = null;
     try {
       await B.send('Network.enable', {}, sid);
@@ -1133,11 +1214,23 @@ class YelpAdapter {
 
     const deadline = now() + Math.max(5000, Number(timeoutMs || 30000));
     const startUrl = urlBefore || null;
+    const loopStart = now();
+    let failFastModal = null;
     let result = null;
     while (now() < deadline) {
       // eslint-disable-next-line no-await-in-loop
       result = await this._tapResult(B, sid, tap).catch(() => null);
       if (result) break;
+      // A new dialog plus no GQL POST means the click was rejected client-side;
+      // spending the full 30s adds nothing.
+      if (now() - loopStart > 3000) {
+        const hasGqlPost = !!(tap && tap.posts && tap.posts.some(p => /\/gql|graphql/i.test(p.url)));
+        if (!hasGqlPost) {
+          // eslint-disable-next-line no-await-in-loop
+          const m = await this._modalState(B, lane).catch(() => null);
+          if (m) { failFastModal = m; break; }
+        }
+      }
       if (tap && tap.navigatedTo && (!startUrl || tap.navigatedTo !== startUrl)) {
         result = { ok: true, status: 200, body: '', json: null, navigatedTo: tap.navigatedTo };
         break;
@@ -1162,6 +1255,10 @@ class YelpAdapter {
     if (tap && typeof tap.stop === 'function') tap.stop();
 
     if (result) return { ...result, submitAttempt };
+    if (failFastModal) {
+      submitAttempt.modal = failFastModal;
+      return { ok: false, error: 'modal_after_submit', submitAttempt };
+    }
     submitAttempt.modal = await this._modalState(B, lane).catch(() => null);
     return { ok: false, error: 'no_response', submitAttempt };
   }

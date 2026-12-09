@@ -1808,7 +1808,7 @@ test('review form selectors are explicit (radio rating, post-button, editor chec
   assert.ok(/radio/.test(src), 'rating must use the radio group');
   assert.ok(/rating-/.test(src), 'radio name prefix must be addressed');
   assert.ok(/_selectStar/.test(src));
-  assert.ok(/star_not_selected/.test(src), 'submit path must refuse an unselected star');
+  assert.ok(/star_not_accepted/.test(src), 'submit path must refuse an unaccepted star');
   assert.ok(/post-button/.test(src), 'submit must target the post-button');
   assert.ok(/text_short/.test(src) && /text_overlong/.test(src), 'typing must be verified against the editor state on both sides');
   assert.ok(/execCommand\('insertText'/.test(src), 'contenteditable fallback must be insertText');
@@ -2233,6 +2233,83 @@ test('_gql returns the batch error through the shared helper', () => {
   assert.equal(createReviewEntry(batch).error.code, 'BAD');
   assert.ok(findCreateReviewPayload(batch, ['CreateReview']), 'errors count for a create op');
   assert.equal(findCreateReviewPayload(batch, ['GetBusiness']), null, 'foreign op errors do not count');
+});
+
+test('star rating is clicked with CDP mouse and verified against React state', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const sent = [];
+  const B = {
+    ev: async (lane, expr) => {
+      const s = String(expr);
+      if (s.includes('candidates')) {
+        return JSON.stringify({
+          matched: true, count: 5, ratingText: 'Select your rating',
+          candidates: [
+            { tag: 'label', x: 100, y: 50, w: 20, h: 20, hitSummary: 'path.star' },
+            { tag: 'li', x: 100, y: 50, w: 24, h: 24, hitSummary: 'li.star' },
+          ],
+        });
+      }
+      if (s.includes('aria-checked')) return JSON.stringify({ checked: true, ariaChecked: 'true', ratingTextAfter: 'Great' });
+      return null;
+    },
+    send: async (m, p) => { if (m === 'Input.dispatchMouseEvent') sent.push(p); return { result: {} }; },
+  };
+  const out = await adapter._selectStar(B, { sid: 'S1' }, 5);
+  assert.equal(out.selected, true);
+  assert.equal(out.attempt.accepted, true);
+  assert.equal(out.attempt.targetTag, 'label');
+  assert.equal(out.attempt.ratingTextBefore, 'Select your rating');
+  assert.equal(out.attempt.ratingTextAfter, 'Great');
+  assert.equal(out.attempt.retries, 0);
+  assert.deepEqual(sent.map(e => e.type), ['mouseMoved', 'mousePressed', 'mouseReleased']);
+  assert.equal(sent[1].x, 100);
+});
+
+test('a rolled-back star rating fails loud instead of clicking Post', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const sent = [];
+  const B = {
+    ev: async (lane, expr) => {
+      const s = String(expr);
+      if (s.includes('candidates')) {
+        return JSON.stringify({
+          matched: true, count: 5, ratingText: 'Select your rating',
+          candidates: [{ tag: 'label', x: 10, y: 10, w: 20, h: 20, hitSummary: 'x' }],
+        });
+      }
+      if (s.includes('aria-checked')) return JSON.stringify({ checked: false, ariaChecked: 'false', ratingTextAfter: 'Select your rating' });
+      return null;
+    },
+    send: async (m, p) => { if (m === 'Input.dispatchMouseEvent') sent.push(p); return { result: {} }; },
+  };
+  const out = await adapter._selectStar(B, { sid: 'S1' }, 5);
+  assert.equal(out.selected, false);
+  assert.equal(out.attempt.accepted, false);
+  assert.equal(out.attempt.retries, 1, 'one retry with the next candidate');
+  assert.equal(sent.length, 6);
+
+  // _submitViaDom must stop before the Post click.
+  const clicks = [];
+  const B2 = {
+    ev: async (lane, expr) => {
+      const s = String(expr);
+      if (s.includes('ctaKindOf')) return JSON.stringify({ found: true, kind: 'draft', text: 'Finish your draft', href: '/writeareview/biz/X' });
+      if (s.includes('location.pathname + location.search')) return '/writeareview/biz/X';
+      if (s.includes('__agentCta')) return 'clicked';
+      if (s.includes('candidates')) return JSON.stringify({ matched: true, count: 5, ratingText: 'Select your rating', candidates: [{ tag: 'label', x: 10, y: 10, w: 20, h: 20, hitSummary: 'x' }] });
+      if (s.includes('aria-checked')) return JSON.stringify({ checked: false, ariaChecked: 'false', ratingTextAfter: 'Select your rating' });
+      if (s.includes('t:!!document.querySelector')) return JSON.stringify({ t: true, c: true });
+      if (s.includes('return String(v);')) return 'some draft text';
+      if (s.includes('el.focus()')) return true;
+      return null;
+    },
+    send: async (m, p) => { if (m === 'Input.dispatchMouseEvent') clicks.push(p); return { result: {} }; },
+  };
+  const res = await adapter._submitViaDom(B2, { sid: 'S2' }, { id: 'x', alias: 'biz-x', rating: 5, comment: 'A real review body long enough to pass the guard.' }, 1000);
+  assert.equal(res.ok, false);
+  assert.match(res.error, /^star_not_accepted/);
+  assert.ok(!clicks.some(c => c.type === 'mousePressed' && c.y > 100), 'no Post click after an unaccepted star');
 });
 
 test('page shells and challenges are not classified as SCHEMA_DRIFT', () => {
