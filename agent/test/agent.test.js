@@ -2008,6 +2008,10 @@ test('submit capture uses a CDP Network tap, not a page fetch patch', async () =
   emit('Network.requestWillBeSent', { requestId: 'R1', request: { method: 'POST', url: 'https://www.yelp.com/gql/batch', postData: '{"operationName":"CreateReview"}' } });
   emit('Network.responseReceived', { requestId: 'R1', response: { url: 'https://www.yelp.com/gql/batch', status: 200, mimeType: 'application/json' } });
   assert.equal(tap.posts.length, 1, 'POST to yelp must be recorded');
+  // Body must wait for the stream to finish.
+  assert.equal(await adapter._tapResult(B, 'S1', tap), null, 'no body read before loadingFinished');
+  assert.equal(bodyCalls, 0);
+  emit('Network.loadingFinished', { requestId: 'R1' });
   const res = await adapter._tapResult(B, 'S1', tap);
   assert.equal(res.ok, true);
   assert.match(res.body, /CreateReviewSuccess/);
@@ -2017,6 +2021,7 @@ test('submit capture uses a CDP Network tap, not a page fetch patch', async () =
   // Non-/gql endpoint and a business error are still captured.
   emit('Network.requestWillBeSent', { requestId: 'R2', request: { method: 'POST', url: 'https://www.yelp.com/graphql', postData: '{}' } });
   emit('Network.responseReceived', { requestId: 'R2', response: { url: 'https://www.yelp.com/graphql', status: 400, mimeType: 'application/json' } });
+  emit('Network.loadingFinished', { requestId: 'R2' });
   const B2 = { ...B, send: async () => ({ result: { body: '{"errors":[{"message":"CANNOT_CREATE_REVIEW_UPDATE"}]}' } }) };
   const res2 = await adapter._tapResult(B2, 'S1', tap);
   assert.equal(res2.ok, true);
@@ -2054,6 +2059,21 @@ test('SCHEMA_DRIFT meta carries journey and submit_attempt', async () => {
     assert.equal(disk.submitAttempt.selector, 'post-button');
     assert.equal(disk.submitAttempt.posts.length, 1);
   } finally { f.close(); }
+});
+
+test('a visible dialog is captured for the submit attempt', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const modal = {
+    htmlClass: 'modal-visible__09f24__ZTVkY', dialogClass: 'modal__09f24__abc',
+    text: 'Verify you are a human', buttons: ['Close'], iframes: ['https://geo.captcha-delivery.com/captcha/'], count: 1,
+  };
+  const B = { ev: async () => JSON.stringify(modal) };
+  const out = await adapter._modalState(B, {});
+  assert.equal(out.htmlClass, 'modal-visible__09f24__ZTVkY');
+  assert.equal(out.iframes.length, 1);
+  assert.ok(/human/i.test(out.text));
+  const none = await adapter._modalState({ ev: async () => null }, {});
+  assert.equal(none, null);
 });
 
 test('page shells and challenges are not classified as SCHEMA_DRIFT', () => {

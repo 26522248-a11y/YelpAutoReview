@@ -658,7 +658,7 @@ class YelpAdapter {
   // CDP Network tap: every POST to yelp.com in the submit window plus the JSON
   // responses, including bodies. Nothing touches the page's own JS objects.
   _networkTap(B, sid) {
-    const tap = { posts: [], responses: [], bodies: new Map(), navigatedTo: null, stop: null };
+    const tap = { posts: [], responses: [], finished: new Set(), bodies: new Map(), navigatedTo: null, stop: null };
     if (typeof B.on !== 'function') return tap;
     const subs = [];
     subs.push(B.on('Network.requestWillBeSent', (p) => {
@@ -680,6 +680,11 @@ class YelpAdapter {
         tap.responses.push({ requestId: p.requestId, url, status: Number(r.status) || 0, mimeType: String(r.mimeType || ''), at: now() });
       } catch (e) { /* ignore */ }
     }));
+    // A body can only be read after the stream is complete; reading on
+    // responseReceived can fail (or return a partial body) for chunked XHR.
+    subs.push(B.on('Network.loadingFinished', (p) => {
+      try { if (p && p.requestId) tap.finished.add(p.requestId); } catch (e) { /* ignore */ }
+    }));
     subs.push(B.on('Page.frameNavigated', (p) => {
       try {
         const f = (p && p.frame) || {};
@@ -690,13 +695,16 @@ class YelpAdapter {
     return tap;
   }
 
-  // Read the body of each new JSON response and return the first one that looks
-  // like a create-review result. Endpoint-agnostic: matches business markers,
-  // not just /gql/batch.
+  // Read the body of each finished JSON response and return the first one that
+  // looks like a create-review result. Endpoint-agnostic: matches business
+  // markers, not just /gql/batch.
   async _tapResult(B, sid, tap) {
     if (!tap || !tap.responses || !tap.responses.length) return null;
     for (const r of tap.responses.slice()) {
       if (tap.bodies.has(r.requestId)) continue;
+      // Wait for Network.loadingFinished: getResponseBody on an unfinished
+      // stream is exactly how a CreateReview response gets missed.
+      if (!tap.finished.has(r.requestId)) continue;
       if (!/json/i.test(r.mimeType) && !/gql|graphql|review|batch/i.test(r.url)) continue;
       let body = null;
       try {
@@ -711,6 +719,31 @@ class YelpAdapter {
       if (marker) return { ok: true, status: r.status, body, json, url: r.url };
     }
     return null;
+  }
+
+  // Visible dialog/modal state. Yelp shows hCaptcha / verify / error over the
+  // form as a real dialog; capturing its text is the difference between "no
+  // response" and knowing which wall blocked the submit.
+  async _modalState(B, lane) {
+    const raw = await B.ev(lane, `(() => {
+      const vis = el => {
+        const r = el.getBoundingClientRect();
+        const s = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity || 1) > 0.1;
+      };
+      const dialogs = [...document.querySelectorAll('[role="dialog"],[aria-modal="true"]')].filter(vis);
+      if (!dialogs.length) return null;
+      const d = dialogs[0];
+      return JSON.stringify({
+        htmlClass: String(document.documentElement.className || '').slice(0, 200),
+        dialogClass: String(d.className || '').slice(0, 200),
+        text: String(d.innerText || d.textContent || '').replace(/\\s+/g, ' ').trim().slice(0, 500),
+        buttons: [...d.querySelectorAll('button,[role="button"],a')].map(b => (b.innerText || b.textContent || '').trim().slice(0, 60)).filter(Boolean).slice(0, 10),
+        iframes: [...d.querySelectorAll('iframe')].map(f => String(f.src || '')).filter(Boolean).slice(0, 5),
+        count: dialogs.length,
+      });
+    })()`).catch(() => null);
+    try { return JSON.parse(raw || 'null'); } catch (e) { return null; }
   }
 
   // Drive the real form: click the CTA, pick stars, type into the editor, click
@@ -800,10 +833,18 @@ class YelpAdapter {
       if (!el) return JSON.stringify({ found: false });
       el.scrollIntoView({ block: 'center' });
       const r = el.getBoundingClientRect();
+      const cx = Math.round(r.x + r.width / 2);
+      const cy = Math.round(r.y + r.height / 2);
+      const hit = document.elementFromPoint(cx, cy);
+      const hij = hit ? (hit.closest('button,[role="button"],a') || hit) : null;
+      const inViewport = r.top >= 0 && r.left >= 0 && r.bottom <= (window.innerHeight || 0) && r.right <= (window.innerWidth || 0);
       return JSON.stringify({
         found: true, disabled: !!el.disabled, selector: btn ? 'post-button' : 'text-match',
-        x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2),
-        w: Math.round(r.width), h: Math.round(r.height), text: (el.textContent || '').trim().slice(0, 40),
+        x: cx, y: cy, w: Math.round(r.width), h: Math.round(r.height),
+        inViewport,
+        hitMatchesButton: !!(hij && (hij === el || el.contains(hij) || hij.contains(el))),
+        hitSummary: hit ? ((hit.tagName || '') + (hit.getAttribute && hit.getAttribute('data-testid') ? '[' + hit.getAttribute('data-testid') + ']' : '') + (hit.className && typeof hit.className === 'string' ? '.' + String(hit.className).split(/\\s+/).slice(0, 3).join('.') : '')).slice(0, 120) : 'none',
+        text: (el.textContent || '').trim().slice(0, 40),
       });
     })()`).catch(() => null);
     let box = null;
@@ -813,9 +854,13 @@ class YelpAdapter {
       disabled: !!(box && box.disabled),
       found: !!(box && box.found),
       box: box ? { x: box.x, y: box.y, w: box.w, h: box.h } : null,
+      inViewport: !!(box && box.inViewport),
+      hitMatchesButton: !!(box && box.hitMatchesButton),
+      hitSummary: (box && box.hitSummary) || null,
       text: (box && box.text) || '',
       posts: [],
       domErrors: [],
+      modal: null,
       navigatedTo: null,
       at: new Date().toISOString(),
     };
@@ -871,6 +916,7 @@ class YelpAdapter {
     if (tap && typeof tap.stop === 'function') tap.stop();
 
     if (result) return { ...result, submitAttempt };
+    submitAttempt.modal = await this._modalState(B, lane).catch(() => null);
     return { ok: false, error: 'no_response', submitAttempt };
   }
 
