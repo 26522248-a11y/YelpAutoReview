@@ -9,6 +9,13 @@ const { AppError, CODES } = require('../core/errors');
 const { now, sha1, truncate } = require('../core/util');
 const { readLegacy } = require('./legacy');
 const { idOf, idemOf } = require('./bridge');
+const { IdentityStore } = require('./identity');
+const { BaselineStore } = require('./baseline');
+const { CoReviewGraph } = require('../analytics/graph');
+const { ContentAuditor } = require('../content/style');
+const { PreflightGuard } = require('../content/guard');
+const { sampleTimeVisited } = require('../content/timing');
+const { findMetro } = require('../core/geo');
 
 const MIN_TEXT = 20;
 const COOLDOWN_HOURS = 24;
@@ -81,6 +88,14 @@ class Seeder {
     this.cfg = opts.cfg;
     this.bridge = opts.bridge;
     this.log = opts.log || { info() {}, warn() {}, debug() {} };
+    this.identity = opts.identity || new IdentityStore({ bridge: opts.bridge, cfg: opts.cfg, log: this.log });
+    this.baseline = opts.baseline || new BaselineStore({ bridge: opts.bridge, cfg: opts.cfg, log: this.log });
+    this.graph = opts.graph || new CoReviewGraph({ bridge: opts.bridge, cfg: opts.cfg, log: this.log });
+    this.content = opts.content || new ContentAuditor({ bridge: opts.bridge, cfg: opts.cfg });
+    this.guard = opts.guard || new PreflightGuard({
+      cfg: opts.cfg, bridge: opts.bridge, log: this.log,
+      identity: this.identity, baseline: this.baseline, graph: this.graph, content: this.content,
+    });
   }
 
   plan(opts = {}) {
@@ -95,8 +110,14 @@ class Seeder {
       const cur = accounts.get(a.email) || {};
       accounts.set(a.email, { ...cur, email: a.email, pass: a.pass, state: cur.state || 'new', class: cur.class || null });
     }
+    // `--accounts-only` turns the accounts file into an allowlist: legacy accounts
+    // are still read for history/dedupe, but only listed accounts may be used.
+    if (opts.accountsOnly && fileAccounts.length) {
+      const allow = new Set(fileAccounts.map(a => a.email));
+      for (const email of [...accounts.keys()]) if (!allow.has(email)) accounts.delete(email);
+    }
 
-    const queue = mergeQueue(legacy.queue, fileTargets);
+    const queue = opts.onlyTargets ? fileTargets : mergeQueue(legacy.queue, fileTargets);
     const live = queue.filter(q => !/paus|done|xong|tạm dừng/i.test(String(q.status || '')));
 
     const limit = opts.all ? Number.MAX_SAFE_INTEGER : Math.max(1, Math.min(Number(opts.limit || this.cfg.limits.default), this.cfg.limits.reconMax));
@@ -147,13 +168,41 @@ class Seeder {
       return String(a.email).localeCompare(String(b.email));
     });
 
+    // Dry-run must not mutate anything, including derived ledgers. The gates
+    // write identity/baseline rows as a side effect of being evaluated, so the
+    // whole planning pass runs inside a transaction that is rolled back before
+    // returning. Reads outside the transaction are unaffected.
+    if (opts.dryRun) {
+      try { this.bridge.db.exec('BEGIN IMMEDIATE'); } catch (e) { /* already in a tx */ }
+    }
+
     const items = [];
     const sample = [];
-    const skipped = { exists: 0, noText: 0, noAccount: 0, cooldown: 0 };
+    const skipped = { exists: 0, noText: 0, noAccount: 0, cooldown: 0, tier: 0, pacing: 0, overlap: 0 };
     const touchedTargets = new Set();
     const assignedAccounts = new Set();
     const assignedTexts = new Set();
     let textPool = 0;
+    let shadowWouldBlock = 0;
+    const guardReasons = new Map();
+
+    // Materialise identity rows for everything in the pool. The ledger is
+    // insert-only: a re-seed must never launder a bad identity.
+    for (const a of pool) {
+      if (this.identity.get(a.email)) continue;
+      this.identity.ensure(a.email, {
+        city: a.city || null,
+        ip: a.lastIp || null,
+        reviewsTotal: Number(a.reviewCount || 0),
+        ageDays: a.ageDays != null ? Number(a.ageDays) : null,
+        hiddenRate: a.hiddenRate != null ? Number(a.hiddenRate) : null,
+        socialEdges: Number(a.socialEdges || 0),
+      });
+    }
+    // One graph snapshot per planning pass: rebuilding it per candidate would
+    // make the seeder quadratic for no extra accuracy.
+    const graphIdx = this.graph.index();
+    const visits = [];
 
     for (const q of live) {
       const done = Math.max(Number(q.done) || 0, bridgeDone.get(q.alias) || 0);
@@ -167,6 +216,7 @@ class Seeder {
       if (!texts.length) { skipped.noText += left; continue; }
       if (q.alias) touchedTargets.add(q.alias);
 
+      const baseGate = this.baseline.admit(q.alias);
       const candidates = pool.filter(a => !assignedAccounts.has(a.email) && !usedAccounts.has(`${q.alias}\u0000${a.email}`) && !reviewed.has(`${q.alias}\u0000${a.email}`));
       if (!candidates.length) { skipped.noAccount += left; continue; }
 
@@ -175,6 +225,32 @@ class Seeder {
         if (items.length >= limit) break;
         const a = candidates[i];
         const t = texts[i];
+
+        // Preflight: the same gates the action engine will run, evaluated before
+        // a work item exists. Shadow mode records the verdict without skipping.
+        const idGate = this.identity.admit(a.email, { priority: q.priority, riskFlag: q.riskFlag, minTier: q.minTier });
+        const graphGate = this.graph.admit(a.email, q.alias, { idx: graphIdx });
+        const reasons = [...idGate.blockers, ...baseGate.blockers.map(x => `pacing:${x}`), ...graphGate.blockers.map(x => `graph:${x}`)];
+        if (reasons.length) {
+          for (const r of reasons) guardReasons.set(String(r).split(':')[0], (guardReasons.get(String(r).split(':')[0]) || 0) + 1);
+          if (idGate.wouldBlock && idGate.tier < idGate.required) skipped.tier++;
+          else if (baseGate.wouldBlock) skipped.pacing++;
+          else if (graphGate.wouldBlock) skipped.overlap++;
+          shadowWouldBlock++;
+          if (idGate.enforced && !idGate.ok) continue;
+          if (baseGate.enforced && !baseGate.ok) continue;
+          if (graphGate.enforced && !graphGate.ok) continue;
+        }
+
+        const ident = this.identity.get(a.email);
+        const tz = (ident && ident.home_tz) || this.cfg.recon.tz;
+        const visit = sampleTimeVisited({
+          now: Date.now(),
+          seed: `${a.email}:${q.alias}:${i}:${now()}`,
+          hours: q.hours || null,
+        });
+        visits.push(visit);
+
         const payload = {
           alias: q.alias,
           name: q.name || '',
@@ -182,7 +258,12 @@ class Seeder {
           text: String(t.text),
           queueId: q.id,
           accountClass: a.class || null,
-          ts: Math.floor(Date.now() / 1000) - (2 + (i % 8)) * 86400,
+          ts: visit.ts,
+          timeVisited: visit.ts,
+          visitIso: visit.iso,
+          tz,
+          city: (ident && ident.home_city) || null,
+          accountTier: ident ? Number(ident.tier || 0) : 0,
         };
         const id = idOf(a.email, q.alias);
         const idem = idemOf(a.email, q.alias, null, q.id, payload.text);
@@ -213,9 +294,29 @@ class Seeder {
       skipped,
       sample,
       targets: [...touchedTargets].slice(0, 20),
+      guard: {
+        mode: {
+          identity: this.identity.enforce ? 'enforce' : 'shadow',
+          pacing: this.baseline.enforce ? 'enforce' : 'shadow',
+          graph: this.graph.enforce ? 'enforce' : 'shadow',
+          content: this.content.enforce ? 'enforce' : 'shadow',
+        },
+        shadowWouldBlock,
+        byReason: Object.fromEntries([...guardReasons.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8)),
+        identity: this.identity.summary(),
+      },
+      visitPlan: visits.length ? {
+        sampled: visits.length,
+        weekendPct: Math.round((visits.filter(v => v.weekend).length / visits.length) * 1000) / 10,
+        avgDaysAgo: Math.round(visits.reduce((s, v) => s + v.daysAgo, 0) / visits.length * 10) / 10,
+        hours: [...new Set(visits.map(v => v.hour))].sort((a, b) => a - b),
+      } : null,
     };
 
-    if (opts.dryRun) return result;
+    if (opts.dryRun) {
+      try { this.bridge.db.exec('ROLLBACK'); } catch (e) { /* tx already closed */ }
+      return result;
+    }
 
     // Persist only what was planned.
     for (const q of live) {

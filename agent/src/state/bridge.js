@@ -27,7 +27,7 @@ const TRANSITIONS = {
   RECON_LOCKED: ['RECON_PASSED', 'RECON_FAILED', 'QUARANTINE', 'NEW'],
   RECON_FAILED: ['RECON_LOCKED', 'QUARANTINE'],
   RECON_PASSED: ['ACTION_LOCKED', 'NEW', 'QUARANTINE'],
-  ACTION_LOCKED: ['ACTION_DONE', 'ACTION_RETRY', 'QUARANTINE', 'NEW'],
+  ACTION_LOCKED: ['ACTION_DONE', 'ACTION_RETRY', 'QUARANTINE', 'NEW', 'RECON_PASSED'],
   ACTION_RETRY: ['ACTION_LOCKED', 'NEW', 'QUARANTINE'],
   ACTION_DONE: ['RECON_PASSED'],
   QUARANTINE: ['NEW'],
@@ -178,8 +178,120 @@ class Bridge {
     try { this.db.exec('ALTER TABLE accounts ADD COLUMN last_action_at INTEGER'); } catch (e) { /* already migrated */ }
     try { this.db.exec('ALTER TABLE items ADD COLUMN lease_until_mono INTEGER'); } catch (e) { /* already migrated */ }
     try { this.db.exec('ALTER TABLE items ADD COLUMN lease_boot_id TEXT'); } catch (e) { /* already migrated */ }
+    this.migrateV5();
     const v = Number((this.db.prepare('PRAGMA user_version').get() || {}).user_version || 0);
-    if (v < 4) this.db.exec('PRAGMA user_version=4');
+    if (v < 5) this.db.exec('PRAGMA user_version=5');
+  }
+
+  // v5: anti-detection ledgers. Everything the plan calls M1/M2 lives here:
+  // identity, session history, business pacing baseline, post-care calendar,
+  // content audits, tier-scoped effort and gate state. Additive only, so an
+  // existing bridge upgrades in place without touching item rows.
+  migrateV5() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS account_identity (
+        email TEXT PRIMARY KEY,
+        tier INTEGER NOT NULL DEFAULT 0,
+        age_days INTEGER,
+        home_city TEXT,
+        home_tz TEXT,
+        home_locale TEXT,
+        home_lat REAL,
+        home_lon REAL,
+        home_ip TEXT,
+        home_asn TEXT,
+        device_id TEXT,
+        verified_email INTEGER NOT NULL DEFAULT 0,
+        verified_phone INTEGER NOT NULL DEFAULT 0,
+        hidden_rate REAL,
+        reviews_total INTEGER NOT NULL DEFAULT 0,
+        rating_entropy REAL,
+        social_edges INTEGER NOT NULL DEFAULT 0,
+        strikes INTEGER NOT NULL DEFAULT 0,
+        asn_history TEXT,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS session_ledger (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        email TEXT,
+        item_id TEXT,
+        ip TEXT,
+        asn TEXT,
+        tz TEXT,
+        locale TEXT,
+        transport TEXT,
+        ja3 TEXT,
+        city TEXT,
+        note TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_session_ledger_email ON session_ledger(email, ts);
+      CREATE TABLE IF NOT EXISTS business_baseline (
+        alias TEXT PRIMARY KEY,
+        mu_90d REAL NOT NULL DEFAULT 0,
+        reviews_90d INTEGER NOT NULL DEFAULT 0,
+        reviews_total INTEGER NOT NULL DEFAULT 0,
+        last_review_at INTEGER,
+        risk_flag INTEGER NOT NULL DEFAULT 0,
+        funnel_proxy REAL,
+        cold INTEGER NOT NULL DEFAULT 1,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS activity_plan (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        email TEXT NOT NULL,
+        day INTEGER NOT NULL,
+        hour INTEGER NOT NULL,
+        action TEXT NOT NULL,
+        target TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        note TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_activity_plan_email ON activity_plan(email, day);
+      CREATE INDEX IF NOT EXISTS idx_activity_plan_day ON activity_plan(day, status);
+      CREATE TABLE IF NOT EXISTS content_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        item_id TEXT,
+        account TEXT,
+        target TEXT,
+        verdict TEXT,
+        score REAL,
+        cosine REAL,
+        reasons TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_content_audit_item ON content_audit(item_id);
+      CREATE TABLE IF NOT EXISTS effort_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        day TEXT NOT NULL,
+        package_id TEXT NOT NULL,
+        tier INTEGER NOT NULL,
+        pd REAL NOT NULL,
+        owner TEXT,
+        note TEXT
+      );
+      CREATE TABLE IF NOT EXISTS gates (
+        name TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        at INTEGER,
+        note TEXT
+      );
+      CREATE TABLE IF NOT EXISTS guard_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        item_id TEXT,
+        account TEXT,
+        target TEXT,
+        stage TEXT,
+        mode TEXT,
+        ok INTEGER NOT NULL,
+        blockers TEXT,
+        warnings TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_guard_log_item ON guard_log(item_id);
+    `);
   }
 
   _bootId() {
@@ -600,6 +712,24 @@ class Bridge {
         error_code: code || 'UNKNOWN_ERROR', error_msg: truncate(message, 500),
       });
       this.event(id, 'action', 'ACTION_RETRY', code, { message: truncate(message, 300), nextRunAt });
+      return r;
+    });
+  }
+
+  // Preflight refusal. Unlike retryAction this is not a failed attempt: the
+  // item goes back to the ready pool with a new release time and its attempt
+  // counter stays untouched, so a guard that fires repeatedly cannot burn the
+  // item into quarantine.
+  deferAction(id, { code, message, nextRunAt }) {
+    return this._tx(() => {
+      const cur = this.get(id);
+      if (!cur) throw new AppError(CODES.UNKNOWN_ERROR, `missing item ${id}`);
+      if (!this.canGo(cur.state, 'RECON_PASSED')) throw new AppError(CODES.UNKNOWN_ERROR, `cannot defer from ${cur.state}`);
+      const r = this._transition(id, [cur.state], 'RECON_PASSED', {
+        lease_owner: null, lease_until: null, next_run_at: nextRunAt || now(),
+        error_code: code || 'GUARD_BLOCKED', error_msg: truncate(message, 500),
+      });
+      this.event(id, 'action', 'ACTION_DEFERRED', code || 'GUARD_BLOCKED', { message: truncate(message, 300), nextRunAt });
       return r;
     });
   }

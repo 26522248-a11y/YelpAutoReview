@@ -6,6 +6,7 @@ const { CircuitBreaker } = require('../core/breaker');
 const { RateLimiter, Semaphore, sleep, jitter, now, ownerId } = require('../core/util');
 const { ReconEngine } = require('./recon');
 const { ActionEngine } = require('./action');
+const { PostCare } = require('../state/postcare');
 
 class Orchestrator {
   constructor(opts) {
@@ -158,6 +159,7 @@ class Orchestrator {
               cfg: this.cfg, bridge: this.bridge, adapter, proxies: this.proxies,
               forensics: this.forensics, log: this.log, offline: this.offline,
               filter: opts.filter, signal: this.signal,
+              postcare: new PostCare({ bridge: this.bridge, cfg: this.cfg }),
             });
           res = await engine.tick(this.owner, { simulate: opts.simulate });
         } catch (e) {

@@ -46,6 +46,23 @@
 6. Chưa có đo throughput thật 24/7; telemetry có sẵn nhưng cần chạy vài giờ.
 7. Hook agent mặc định trống (`runner.hookCommand: ""`). Điền lệnh OpenCode khi muốn tự động gọi agent.
 
+## Lịch đăng review (contract 20261021DD010ZJZ001)
+
+- Job spec: `agent/data/scheduled/jobs.json` (alias Ling Ling's, rating 5, 3 text theo ngày).
+- Runner: `agent/bin/scheduled-post.js --job <YYYY-MM-DD> [--json] [--dry-run]`.
+  Script đọc pool `agent/data/scheduled/accounts.txt`, seed 1 item với `--accounts-only`, rồi
+  để daemon recon+act (daemon tắt thì tự gọi `recon`+`act`). Ghi `scheduled/<job>.result.json`,
+  append `scheduled/run.log`, exit != 0 thì bắn `alert.js`.
+- Pool sinh từ Sheet: `node tools/sheet-accounts.js` (tab `Tài khoản`, mặc định chỉ lấy account
+  có ≥1 review, VIP trước, loại cweldon + soshedidhair). Hiện 15 account.
+  `--min-reviews=0` nếu muốn lấy cả account mới.
+- `seed --accounts-only` (mới) biến file accounts thành allowlist: legacy vẫn đọc để dedupe
+  lịch sử, nhưng chỉ account trong file được chọn. Không có flag này thì hành vi cũ (merge).
+- Automations: `aut_2570600ee001V83uxOUIukSnQF` (12/09), `aut_2570600f7001ECohTueDkuRLfF` (12/11),
+  `aut_2570600fd001AEc32VKe59hAGh` (12/13) — 19:00 America/New_York (07:00 giờ VN hôm sau).
+- Yelp: 1 review/account/business; seeder chặn cặp (account,target) đã có trong legacy review.
+- Column `Reviews Number` (4/6/8) là mốc luỹ kế của contract, không phải số review mỗi ngày.
+
 ## Việc kế tiếp
 
 1. `node agent/bin/cli.js doctor --probe --json` → xác nhận proxy sống.

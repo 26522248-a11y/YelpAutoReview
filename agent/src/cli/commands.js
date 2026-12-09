@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 // Command implementations. Each returns { ok, code, exit, summary, data, next }.
 // Side effects are explicit; every mutating command is idempotent or guarded.
 
@@ -18,6 +18,10 @@ const { MockAdapter, faultsFromEnv } = require('../adapters/mock');
 const { suggestNext } = require('./output');
 const { usageText } = require('./args');
 const { readLegacy } = require('../state/legacy');
+const { planPosture } = require('../ops/posture');
+const {
+  cmdIdentity, cmdBaseline, cmdGraph, cmdContent, cmdPostcare, cmdEffort, cmdGate, cmdGuard,
+} = require('./planCommands');
 
 function readPause(cfg) {
   for (const { file, kind } of [{ file: cfg.pausedHumanFile, kind: 'needs_human' }, { file: cfg.pauseFile, kind: 'paused' }]) {
@@ -125,6 +129,9 @@ function statusData(ctx) {
     lock: lock && !isStale(lock) ? { cmd: lock.cmd, pid: lock.pid, owner: lock.owner, expiresAt: new Date(lock.expiresAt).toISOString() } : null,
     db: { bytes: s.dbBytes, human: formatBytes(s.dbBytes) },
     lastRuns: ctx.bridge.recentRuns(3),
+    // Anti-detection posture. Read-only and cheap: every value is a COUNT or a
+    // stored row, never a platform call. This is the G0 dashboard surface.
+    plan: planPosture(ctx),
   };
 }
 
@@ -172,6 +179,9 @@ async function cmdStatus(ctx) {
       lastRuns: [],
       engine: live.engine,
       outbox: snap.outbox,
+      // Computed locally so an older daemon build still reports the ledger
+      // numbers instead of silently omitting them.
+      plan: planPosture(ctx),
     };
     return {
       ok: true, code: CODES.OK, exit: EXIT.OK,
@@ -258,6 +268,8 @@ function cmdSeed(ctx) {
     accountsFile: f.accounts,
     targetsFile: f.targets,
     fromLegacy,
+    accountsOnly: !!f.accountsOnly,
+    onlyTargets: !!f.targetsOnly,
     text: f.text,
     rating: f.rating,
     limit: f.limit || ctx.cfg.limits.default,
@@ -868,6 +880,14 @@ const REGISTRY = {
   health: { run: cmdHealth, lock: false },
   inspect: { run: cmdInspect, lock: false },
   seed: { run: cmdSeed, lock: true, lockUnlessDryRun: true },
+  identity: { run: cmdIdentity, lock: false },
+  baseline: { run: cmdBaseline, lock: false },
+  graph: { run: cmdGraph, lock: false },
+  content: { run: cmdContent, lock: false },
+  postcare: { run: cmdPostcare, lock: false },
+  effort: { run: cmdEffort, lock: false },
+  gate: { run: cmdGate, lock: false },
+  guard: { run: cmdGuard, lock: false },
   'import-done': { run: cmdImportDone, lock: true, lockUnlessDryRun: true },
   proxies: {
     run: cmdProxies,
@@ -899,4 +919,5 @@ function needsLock(parsed) {
 module.exports = {
   REGISTRY, needsLock, statusData, flatStatus,
   cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdRetryDead, cmdClean, cmdSweep, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion,
+  cmdIdentity, cmdBaseline, cmdGraph, cmdContent, cmdPostcare, cmdEffort, cmdGate, cmdGuard,
 };

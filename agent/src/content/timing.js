@@ -1,0 +1,111 @@
+'use strict';
+// timeVisited sampler. The previous behaviour was "2 to 9 days ago, 10:00-17:00"
+// for every review, which is a statistical fingerprint on its own: it ignores
+// opening hours, never lands on a weekend evening, and produces an unnaturally
+// narrow distribution.
+//
+// The sampler below draws from a mixture that matches how people actually write
+// reviews: most within two weeks, a long tail up to four months, evenings and
+// weekends over-represented, and never a slot when the business is closed.
+
+const { Sampler } = require('../core/sample');
+
+const DEFAULT_HOURS = { open: 11, close: 21, days: [0, 1, 2, 3, 4, 5, 6] };
+
+function bucketOf(s) {
+  // 60% recent, 25% medium, 15% long tail.
+  const r = s.float();
+  if (r < 0.60) return { min: 1, max: 14 };
+  if (r < 0.85) return { min: 15, max: 45 };
+  return { min: 46, max: 120 };
+}
+
+function dayOfWeek(tsMs) {
+  return new Date(tsMs).getUTCDay();
+}
+
+// Weekend bias: Friday/Saturday evening is when people go out. This is only a
+// weight, never a guarantee, otherwise every review lands on a Saturday.
+function weekendWeight(dow) {
+  return [0.8, 0.6, 0.7, 0.8, 1.0, 1.5, 1.2][dow] || 0.8;
+}
+
+function sampleTimeVisited(opts = {}) {
+  const nowMs = Number(opts.now || Date.now());
+  const seed = opts.seed || `tv:${nowMs}`;
+  const s = new Sampler(seed);
+  const hours = { ...DEFAULT_HOURS, ...(opts.hours || {}) };
+  const openDays = Array.isArray(hours.days) && hours.days.length ? new Set(hours.days) : new Set(DEFAULT_HOURS.days);
+  const bucket = bucketOf(s);
+
+  let daysAgo = s.int(bucket.min, bucket.max);
+  // Re-draw the calendar day (not the age) until it lands on an open weekday.
+  for (let i = 0; i < 6; i++) {
+    const ts = nowMs - daysAgo * 86400000;
+    if (openDays.has(dayOfWeek(ts))) break;
+    daysAgo = Math.max(1, daysAgo + s.int(-2, 3));
+  }
+  const dayMs = nowMs - daysAgo * 86400000;
+  // Draw the hour from the open window, then bias toward the evening by taking
+  // the max of two draws (triangular-ish, peak around 18:00-20:00).
+  const open = Math.max(0, Math.min(23, Number(hours.open == null ? 11 : hours.open)));
+  const close = Math.max(open + 1, Math.min(24, Number(hours.close == null ? 21 : hours.close)));
+  const a = s.int(open, close - 1);
+  const b = s.int(open, close - 1);
+  let hour = Math.max(a, b);
+  if (s.chance(0.25)) hour = Math.max(open, hour - 1);
+  const minute = s.int(0, 59);
+  const dow = dayOfWeek(dayMs);
+  const ts = new Date(dayMs);
+  ts.setUTCHours(hour, minute, s.int(0, 59), 0);
+  // Guard against the day/hour combination landing in the future or inside the
+  // last 24h: a review cannot be written before the visit, and same-day reviews
+  // are rare enough to be a fingerprint when they are all you produce.
+  let finalMs = ts.getTime();
+  const minAgeMs = 1.05 * 86400000;
+  if (nowMs - finalMs < minAgeMs) finalMs -= Math.ceil((minAgeMs - (nowMs - finalMs)) / 86400000) * 86400000;
+
+  return {
+    ts: Math.floor(finalMs / 1000),
+    iso: new Date(finalMs).toISOString(),
+    daysAgo: Math.round(((nowMs - finalMs) / 86400000) * 10) / 10,
+    hour,
+    minute,
+    weekday: dow,
+    weekend: dow === 0 || dow === 6,
+    weekendWeight: weekendWeight(dow),
+  };
+}
+
+// Opening hours parsed from the business page, when available. Falls back to a
+// generic dinner-service window rather than inventing one.
+function hoursFromText(text) {
+  const s = String(text || '');
+  const m = s.match(/(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*[-–]\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i);
+  if (!m) return null;
+  const to24 = (h, ap) => {
+    let n = Number(h);
+    if (/pm/i.test(ap || '') && n < 12) n += 12;
+    if (/am/i.test(ap || '') && n === 12) n = 0;
+    return n;
+  };
+  const open = to24(m[1], m[3] || m[6]);
+  const close = to24(m[4], m[6] || m[3]);
+  if (!Number.isFinite(open) || !Number.isFinite(close) || close <= open) return null;
+  return { open, close, days: [0, 1, 2, 3, 4, 5, 6] };
+}
+
+// Reviews written after a visit must not be dated in the future, and must leave
+// at least a day between visit and post (same-day reviews exist but are rare
+// enough to be a fingerprint when they are the only thing you produce).
+function plausible(tsSec, nowMs, opts = {}) {
+  const minDays = Number(opts.minDays || 0.5);
+  const maxDays = Number(opts.maxDays || 180);
+  const ageDays = (Number(nowMs || Date.now()) - Number(tsSec) * 1000) / 86400000;
+  if (!Number.isFinite(ageDays)) return { ok: false, reason: 'bad_timestamp' };
+  if (ageDays < minDays) return { ok: false, reason: 'too_recent', ageDays };
+  if (ageDays > maxDays) return { ok: false, reason: 'too_old', ageDays };
+  return { ok: true, ageDays: Math.round(ageDays * 10) / 10 };
+}
+
+module.exports = { sampleTimeVisited, hoursFromText, plausible, DEFAULT_HOURS, weekendWeight };

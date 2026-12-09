@@ -65,7 +65,7 @@ async function openBrowser(o = {}) {
     '--window-size=1000,780', '--lang=en-US', '--user-data-dir=' + udd,
     '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
     '--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,Prerender2,SpeculationRulesPrefetch',
-    '--blink-settings=imagesEnabled=false', '--disable-remote-fonts',
+    ...(o.assets === true ? [] : ['--blink-settings=imagesEnabled=false', '--disable-remote-fonts']),
     '--disk-cache-dir=' + CDD, '--disk-cache-size=' + (64 * 1024 * 1024), '--media-cache-size=1',
     '--proxy-server=http://127.0.0.1:' + LP, '--remote-debugging-port=' + CP, 'about:blank',
   ];
@@ -180,13 +180,19 @@ async function setupTab(B, lane, o) {
   try { await B.sendS(lane, 'Emulation.setTimezoneOverride', { timezoneId: o.tz || 'America/Chicago' }); } catch (e) {}
   try { await B.sendS(lane, 'Emulation.setLocaleOverride', { locale: o.locale || 'en-US' }); } catch (e) {}
   try { await B.sendS(lane, 'Page.bringToFront', {}); } catch (e) {}
-  try {
-    await B.sendS(lane, 'Fetch.enable', { patterns: [
-      { urlPattern: '*', resourceType: 'Image', requestStage: 'Request' },
-      { urlPattern: '*', resourceType: 'Media', requestStage: 'Request' },
-      { urlPattern: '*', resourceType: 'Font', requestStage: 'Request' },
-    ] });
-  } catch (e) {}
+  // `assets: true` is the profile a real visitor produces: images, fonts and
+  // media load normally, only ad/analytics hosts are blocked. Login farm keeps
+  // the bandwidth-saving profile (assets false) because the captcha flow never
+  // renders them anyway.
+  if (o.assets !== true) {
+    try {
+      await B.sendS(lane, 'Fetch.enable', { patterns: [
+        { urlPattern: '*', resourceType: 'Image', requestStage: 'Request' },
+        { urlPattern: '*', resourceType: 'Media', requestStage: 'Request' },
+        { urlPattern: '*', resourceType: 'Font', requestStage: 'Request' },
+      ] });
+    } catch (e) {}
+  }
   try { await B.sendS(lane, 'Network.setBlockedURLs', { urls: require('../../autoreview/runner/bw-blocklist') }); } catch (e) {}
 }
 

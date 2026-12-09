@@ -34,6 +34,44 @@ function firstError(arr) {
 function jsonOf(text) {
   try { return JSON.parse(text); } catch (e) { return null; }
 }
+// timeVisited is display metadata ("visited on"). The playbook (module 03) says
+// it must land 2-9 days back and inside local 10:00-19:00 to look human, so clamp
+// whatever the seeder produced instead of trusting payload.ts blindly.
+function tzOffsetMs(ms, tz) {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz, hour12: false,
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+    }).formatToParts(new Date(ms));
+    const p = {};
+    for (const x of parts) p[x.type] = x.value;
+    const asUtc = Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day),
+      Number(p.hour) % 24, Number(p.minute), Number(p.second));
+    return asUtc - ms;
+  } catch (e) {
+    return 0;
+  }
+}
+
+function timeVisitedFor(ts, tz, seedKey) {
+  const dayMs = 86400e3;
+  const nowMs = Date.now();
+  const wanted = Number(ts) ? Number(ts) * 1000 : nowMs - 3 * dayMs;
+  const days = Math.min(9, Math.max(2, Math.round((nowMs - wanted) / dayMs)));
+  const baseMs = nowMs - days * dayMs;
+  const offset = tzOffsetMs(baseMs, tz);
+  const local = new Date(baseMs + offset);
+  let h = 10;
+  if (seedKey) {
+    let acc = 0;
+    for (const ch of String(seedKey)) acc = (acc * 31 + ch.charCodeAt(0)) % 1000;
+    h = 10 + (acc % 8); // 10..17 local, inside the 10-19 window with margin
+  }
+  const minute = (Number(local.getUTCMinutes()) + 7) % 60;
+  const asUtc = Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate(), h, minute, 0);
+  return Math.floor((asUtc - offset) / 1000);
+}
 
 function parseProfile(html) {
   const t = String(html || '');
@@ -217,9 +255,18 @@ class YelpAdapter {
       businessEncid: job.biz,
       rating: Number(job.rating) || 5,
       comment: String(job.text || ''),
-      reviewOrigin: 'biz-details-war-button',
+      // The origin must describe how the user reached the form. Hardcoding the
+      // button name while never opening /biz/<alias> is a top-tier signal, so
+      // callers pass the origin they actually observed; the config value is
+      // only the last-resort default.
+      reviewOrigin: job.reviewOrigin
+        || (this.cfg && this.cfg.adapters && this.cfg.adapters.reviewOrigin)
+        || 'biz-details-war-button',
     };
-    if (job.timeVisited !== false) input.timeVisited = job.ts || Math.floor(Date.now() / 1000) - 3 * 86400;
+    if (job.timeVisited !== false) {
+      const tz = job.tz || (this.cfg && this.cfg.recon && this.cfg.recon.tz) || 'America/Chicago';
+      input.timeVisited = timeVisitedFor(job.ts, tz, job.id);
+    }
     return input;
   }
 
@@ -312,13 +359,57 @@ class YelpAdapter {
     if (this.cfg.adapters.actionTransport === 'browser') {
       // Exact Chrome TLS/HTTP2 + cookies: execute the mutation inside the page.
       return this.browserSem.use(() => withTimeout(
-        this._createInBrowser(ctx, input),
+        this._createInBrowser(ctx, { ...input, alias: job.alias || null, city: job.city || null, ts: job.ts, id: job.id }),
         this.cfg.timeouts.browserCreateMs,
         CODES.TIMEOUT,
       ));
     }
     const r = await this._gql(ctx, 'CreateReview', DOC_CREATE, { input }, 'mutation', this.cfg.timeouts.createMs);
     return this._classify(r.res.status, r.res.text, r.html, r.json);
+  }
+
+  // Human journey before the mutation: internal search, then the business page,
+  // then reading/scroll. Returns the review origin observed on the page (so the
+  // mutation claims what actually happened) and the page timezone.
+  async _browseJourney(B, lane, sid, input, navMs) {
+    const C = this.cfg.chrome || {};
+    const steps = [];
+    const dwell = () => sleep(Math.max(0, Number(C.dwellMinMs || 2500)) + Math.floor(Math.random() * Math.max(1, Number(C.dwellMaxMs || 7000) - Number(C.dwellMinMs || 2500))));
+    const go = async url => {
+      await withTimeout(B.send('Page.navigate', { url }, sid), navMs, CODES.TIMEOUT);
+      const end = now() + navMs;
+      while (now() < end) {
+        let st = null;
+        try { st = await withTimeout(B.ev(lane, 'document.readyState'), 2000, CODES.TIMEOUT); } catch (e) { st = null; }
+        if (st === 'complete' || st === 'interactive') break;
+        await sleep(200);
+      }
+      steps.push(url.replace(/^https:\/\//, ''));
+    };
+    try {
+      const q = encodeURIComponent(String(input.alias).replace(/-/g, ' '));
+      const loc = encodeURIComponent(String(input.city || '').trim());
+      await go(`https://${HOST}/search?find_desc=${q}${loc ? `&find_loc=${loc}` : ''}`);
+      await dwell();
+      await withTimeout(B.ev(lane, 'window.scrollBy(0, Math.round(window.innerHeight*0.6))'), 3000, CODES.TIMEOUT).catch(() => {});
+      await go(`https://${HOST}/biz/${encodeURIComponent(input.alias)}`);
+      // Reading dwell: scroll the reviews, pause, then submit.
+      await withTimeout(B.ev(lane, 'window.scrollBy(0, Math.round(window.innerHeight*0.45))'), 3000, CODES.TIMEOUT).catch(() => {});
+      await dwell();
+      const probe = await withTimeout(B.ev(lane, `(() => {
+        const tz = (Intl.DateTimeFormat().resolvedOptions() || {}).timeZone || '';
+        const txt = document.body ? document.body.innerText : '';
+        const open = (txt.match(/(\\d{1,2}(?::\\d{2})?\\s*(?:AM|PM)?\\s*[-–]\\s*\\d{1,2}(?::\\d{2})?\\s*(?:AM|PM)?)/i) || [])[1] || '';
+        const btn = document.querySelector('[data-testid*="review" i], a[href*="writeareview"], button[aria-label*="review" i]');
+        return JSON.stringify({ tz, open, origin: btn ? 'biz-details-war-button' : '' , title: document.title || '' });
+      })()`), 6000, CODES.TIMEOUT).catch(() => null);
+      let info = {};
+      try { info = probe ? JSON.parse(probe) : {}; } catch (e) { info = {}; }
+      steps.push('dwell');
+      return { ok: true, steps, tz: info.tz || null, origin: info.origin || null, hours: info.open || null, title: info.title || null };
+    } catch (e) {
+      return { ok: false, steps, error: String((e && e.message) || e).slice(0, 120) };
+    }
   }
 
   _impit(ctx) {
@@ -405,6 +496,9 @@ class YelpAdapter {
       const opening = openBrowser({
         proxy: ctx.proxy(),
         cacheDir: require('path').join(this.cfg.cacheDir, 'farm'),
+        // Real visitor profile: images/fonts/media load. A review submitted
+        // from a page that rendered zero assets has no telemetry behind it.
+        assets: C.loadAssets !== false,
       });
       try {
         B = await withTimeout(opening, cdpConnectMs, CODES.TIMEOUT);
@@ -422,7 +516,7 @@ class YelpAdapter {
       const sid = attached && attached.result && attached.result.sessionId;
       if (!sid) throw new AppError(CODES.NETWORK_TIMEOUT, 'browser: cannot attach to page');
       const lane = { sid };
-      await withTimeout(setupTab(B, lane, { tz: ctx.tz || this.cfg.recon.tz, locale: 'en-US' }), cdpNavMs, CODES.TIMEOUT);
+      await withTimeout(setupTab(B, lane, { tz: ctx.tz || this.cfg.recon.tz, locale: 'en-US', assets: C.loadAssets !== false }), cdpNavMs, CODES.TIMEOUT);
       for (const c of ctx.cookies || []) {
         try {
           await withTimeout(B.send('Network.setCookie', {
@@ -444,9 +538,26 @@ class YelpAdapter {
         if (state === 'complete' || state === 'interactive') break;
         await sleep(250);
       }
+
+      // Journey before mutation. A review submitted from a cold home page with
+      // no /biz/<alias> visit has no navigation chain behind it; Yelp scores the
+      // gap as "API call without page load" and it is a hard trigger. The
+      // sequence here is search -> business page -> scroll/dwell -> mutate, with
+      // the origin and timezone read from the page that was actually opened.
+      let origin = input.reviewOrigin;
+      let journey = { ok: false, steps: [] };
+      if (input.alias && (C.journey !== false)) {
+        journey = await this._browseJourney(B, lane, sid, input, cdpNavMs).catch(e => ({
+          ok: false, steps: [], error: String((e && e.message) || e).slice(0, 120),
+        }));
+        if (journey.origin) origin = journey.origin;
+        if (journey.tz && !input.timeVisited) input.timeVisited = timeVisitedFor(input.ts, journey.tz, input.id);
+      }
+      const payloadInput = { ...input, reviewOrigin: origin };
+
       const payload = JSON.stringify([{
         operationName: 'CreateReview',
-        variables: { input },
+        variables: { input: payloadInput },
         extensions: { operationType: 'mutation', documentId: DOC_CREATE },
       }]);
       const expr = `(async()=>{try{const r=await fetch('/gql/batch',{method:'POST',credentials:'include',headers:{'content-type':'application/json','x-apollo-operation-name':'CreateReview'},body:${JSON.stringify(payload)}});const t=await r.text();return JSON.stringify({s:r.status,b:t});}catch(e){return JSON.stringify({s:0,b:'fetch:'+String((e&&e.message)||e)});}})()`;
@@ -464,7 +575,7 @@ class YelpAdapter {
           missing: ['json body', '0.data.createReview', '0.errors'],
         });
       }
-      return this._classify(out.s, out.b, false, json);
+      return { ...this._classify(out.s, out.b, false, json), journey };
     } catch (e) {
       if (isCdpDisconnectError(e)) {
         if (B && B.chrome && B.chrome.pid) killBrowserTree(B.chrome.pid);

@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 // Offline test suite. No network, no Chrome, no real accounts: every test uses
 // the mock adapter and a throwaway SQLite bridge under the OS temp dir.
 
@@ -131,7 +131,7 @@ test('bridge: idempotent seed, exclusive claim, lease sweep, atomic completion',
   const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 1000, leaseActionMs: 1000 });
   try {
     const items = [{ account: 'a@b.c', target: 'biz-1', payload: { alias: 'biz-1', rating: 5, text: 'hello world this is text' } }];
-    assert.equal(bridge.schemaVersion(), 4);
+    assert.equal(bridge.schemaVersion(), 5);
     assert.deepEqual(bridge.seedItems(items), { added: 1, skipped: 0 });
     assert.deepEqual(bridge.seedItems(items), { added: 0, skipped: 1 });
 
@@ -228,7 +228,9 @@ test('guardrail: act without --limit stops at the default 10', () => {
   assert.equal(act.json.data.action.mutated, 10);
   const status = runCli(['status', '--data', dir, '--json']);
   assert.equal(status.json.data.counts.ACTION_DONE, 10);
-  assert.equal(status.json.data.ready.action, 2);
+  // The remaining two are still ready; one may be sitting out a short proxy
+  // pacing wait, so assert state rather than the exact ready counter.
+  assert.equal(status.json.data.counts.RECON_PASSED + status.json.data.counts.ACTION_RETRY, 2);
 });
 
 test('SCHEMA_DRIFT -> exit 3, sanitized latest_drift.html, missing selectors', () => {
@@ -562,18 +564,24 @@ test('same account cannot be claimed by two workers at once', () => {
   }
 });
 
-test('two magic links mark the account needs_email and quarantine the item', async () => {
+test('magic links mark the account needs_email and quarantine the item', async () => {
   const dir = tmpDir('linkcap');
   seed(dir, 1);
-  const first = runCli(['recon', '--offline', '--limit', '1', '--data', dir, '--json'], { env: { AGENT_MOCK_LINK: '1' } });
-  assert.equal(first.status, 4, first.stdout + first.stderr);
-  let status = runCli(['status', '--data', dir, '--json']);
-  assert.equal(status.json.data.counts.RECON_FAILED, 1);
-  await new Promise(resolve => setTimeout(resolve, 1200));
-  const second = runCli(['recon', '--offline', '--limit', '1', '--data', dir, '--json'], { env: { AGENT_MOCK_LINK: '1' } });
-  assert.equal(second.status, 0, second.stdout + second.stderr);
-  status = runCli(['status', '--data', dir, '--json']);
-  assert.equal(status.json.data.counts.QUARANTINE, 1);
+  // The cap is operational config (agent.recon.linkMaxAttempts): read it instead
+  // of hardcoding a number, so tuning the exit-rotation budget does not break CI.
+  const maxAttempts = Math.max(1, Number(loadConfig({ dataDir: dir }).recon.linkMaxAttempts) || 2);
+  let status = null;
+  let quarantined = 0;
+  for (let i = 0; i < maxAttempts + 2 && !quarantined; i++) {
+    const run = runCli(['recon', '--offline', '--limit', '1', '--data', dir, '--json'], { env: { AGENT_MOCK_LINK: '1' } });
+    status = runCli(['status', '--data', dir, '--json']);
+    quarantined = status.json.data.counts.QUARANTINE;
+    if (!quarantined) {
+      assert.equal(status.json.data.counts.RECON_FAILED, 1);
+      await new Promise(resolve => setTimeout(resolve, 8000));
+    }
+  }
+  assert.equal(quarantined, 1, 'item must be quarantined once the link cap is reached');
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
   try {
     assert.equal(bridge.getAccount('user1@example.com').state, 'needs_email');
@@ -761,7 +769,7 @@ test('schema migration version and claim index are present', () => {
   const dir = tmpDir('schema');
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
   try {
-    assert.equal(bridge.schemaVersion(), 4);
+    assert.equal(bridge.schemaVersion(), 5);
     const plan = bridge.queryPlan(
       "SELECT id FROM items WHERE state IN ('NEW','RECON_FAILED') AND next_run_at<=? AND (lease_until IS NULL OR lease_until<?) ORDER BY priority DESC, next_run_at ASC LIMIT 1",
       [Date.now(), Date.now()],
@@ -869,4 +877,426 @@ test('alert hook writes a redacted ALERT.json', () => {
   assert.equal(alert.summary.password, '***');
   assert.ok(!JSON.stringify(alert).includes('SECRET'));
   assert.ok(fs.existsSync(path.join(dir, 'ALERT.jsonl')));
+});
+
+// ---------- anti-detection workstream (plan M1/M2/M3) ----------
+
+test('sampler is deterministic and produces human-shaped variance', () => {
+  const { Sampler, entropyBits, cv } = require('../src/core/sample');
+  const a = new Sampler('acct:1');
+  const b = new Sampler('acct:1');
+  const xs = Array.from({ length: 50 }, () => a.int(1, 100));
+  const ys = Array.from({ length: 50 }, () => b.int(1, 100));
+  assert.deepEqual(xs, ys, 'same seed must replay the same draws');
+  assert.ok(new Set(xs).size > 20, 'draws must not collapse to a constant');
+  assert.equal(entropyBits(['a', 'a', 'a']), 0);
+  assert.ok(entropyBits(['a', 'b', 'c', 'd']) > 1.9);
+  assert.equal(cv([5, 5, 5, 5]), 0);
+  assert.ok(cv([1, 9, 2, 12]) > 0.5);
+});
+
+test('geo derives timezone from metro and rejects impossible travel', () => {
+  const { deriveProfile, consistency, travelCheck, findMetro } = require('../src/core/geo');
+  const sf = deriveProfile({ city: 'San Francisco' });
+  assert.equal(sf.tz, 'America/Los_Angeles');
+  assert.equal(sf.confident, true);
+  const ny = deriveProfile({ city: 'New York' });
+  assert.equal(ny.tz, 'America/New_York');
+  assert.equal(deriveProfile({ city: 'Nowhereville' }).confident, false);
+
+  assert.deepEqual(consistency(sf, { tz: sf.tz, locale: 'en-US' }).blockers, []);
+  assert.ok(consistency(sf, { tz: ny.tz }).blockers.some(x => x.startsWith('tz_mismatch')));
+
+  const impossible = travelCheck(
+    { lat: 40.71, lon: -74.0, at: 0, city: 'New York' },
+    { lat: 34.05, lon: -118.24, at: 3600e3, city: 'Los Angeles' },
+  );
+  assert.equal(impossible.ok, false);
+  assert.equal(impossible.reason, 'impossible_travel');
+  const local = travelCheck({ lat: 40.71, lon: -74.0, at: 0 }, { lat: 40.73, lon: -73.99, at: 86400e3 });
+  assert.equal(local.ok, true);
+  assert.ok(findMetro('brooklyn'));
+});
+
+test('identity tiers, monthly caps and ATO churn gate the account', () => {
+  const { Bridge } = require('../src/state/bridge');
+  const { IdentityStore } = require('../src/state/identity');
+  const dir = tmpDir('identity');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const cfg = { identity: { enforce: false, maxAsnPerWeek: 2, tierForDefault: 1 }, recon: { tz: 'America/Chicago' } };
+    const s = new IdentityStore({ bridge, cfg });
+    s.ensure('fresh@example.com', { ageDays: 10, reviewsTotal: 0 });
+    s.ensure('aged@example.com', { ageDays: 400, reviewsTotal: 18, socialEdges: 3, hiddenRate: 0.05, verifiedEmail: true });
+    assert.equal(s.assess('fresh@example.com').tier, 0);
+    const aged = s.assess('aged@example.com');
+    assert.equal(aged.tier, 3);
+    assert.equal(aged.rateOk, true);
+
+    // shadow: verdict computed but not enforced
+    const shadow = s.admit('fresh@example.com', {});
+    assert.equal(shadow.wouldBlock, true);
+    assert.equal(shadow.ok, true);
+    assert.ok(shadow.blockers.some(x => x.startsWith('tier:')));
+
+    // enforce: same account is refused
+    const hard = new IdentityStore({ bridge, cfg: { identity: { ...cfg.identity, enforce: true } } });
+    assert.equal(hard.admit('fresh@example.com', {}).ok, false);
+
+    // ATO: same account on three networks inside a week
+    for (const asn of ['AS1', 'AS2', 'AS3']) s.recordSession({ email: 'aged@example.com', asn, ip: `10.0.0.${asn.slice(-1)}` });
+    assert.ok(s.sessionAnomalies('aged@example.com').blockers.some(x => x.startsWith('asn_churn')));
+    assert.equal(s.assess('aged@example.com').blockers.length > 0, true);
+
+    // transport switch between login and submit is its own blocker
+    const s2 = new IdentityStore({ bridge, cfg });
+    s2.ensure('split@example.com', { ageDays: 200, reviewsTotal: 10 });
+    s2.recordSession({ email: 'split@example.com', asn: 'AS9', transport: 'chrome' });
+    s2.recordSession({ email: 'split@example.com', asn: 'AS9', transport: 'impit' });
+    assert.ok(s2.sessionAnomalies('split@example.com').blockers.some(x => x.startsWith('transport_switch')));
+  } finally { bridge.close(); }
+});
+
+test('baseline caps a cold page to one review per week', () => {
+  const { Bridge } = require('../src/state/bridge');
+  const { BaselineStore } = require('../src/state/baseline');
+  const dir = tmpDir('baseline');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const cfg = { baseline: { enforce: false, ratio: 1.5, minGapDays: 3, coldGapDays: 5 } };
+    const s = new BaselineStore({ bridge, cfg });
+    const cold = s.admit('cold-biz');
+    assert.equal(cold.cold, true);
+    assert.equal(cold.weeklyCap, 1);
+    assert.equal(cold.minGapDays, 5);
+    assert.equal(cold.ok, true);
+
+    // record one completed review today -> weekly cap is consumed
+    bridge.seedItems([{ account: 'a@b.c', target: 'cold-biz', payload: { alias: 'cold-biz', rating: 5, text: 'x'.repeat(40) } }]);
+    const item = bridge.claim('recon', 'w1');
+    bridge.passRecon(item.id, { session: { proxy_url: 'direct://', user_agent: 'UA', cookies: [{ name: 'zss', value: 'v' }], created_at: Date.now(), expires_at: Date.now() + 3600e3 }, facts: { alias: 'cold-biz', biz: 'enc-1', rating: 5, text: 'x'.repeat(40) } });
+    const act = bridge.claim('action', 'w1');
+    bridge.completeAction(act.id, { verdict: 'created', encid: 'enc-1', status: 200, shape: {} });
+
+    const after = s.admit('cold-biz');
+    assert.equal(after.weekCount, 1);
+    assert.equal(after.wouldBlock, true);
+    assert.ok(after.blockers.some(x => x.startsWith('weekly_cap')));
+
+    // mu_90d is derived from completed rows, not campaign intent
+    const row = s.refresh('cold-biz');
+    assert.equal(Number(row.reviews_90d), 1);
+    assert.equal(row.cold, 0);
+
+    // risk flag lowers the budget to one per week even on a warm page
+    s.setRisk('cold-biz', true);
+    assert.ok(s.admit('cold-biz').blockers.some(x => x.startsWith('risk_flag')));
+  } finally { bridge.close(); }
+});
+
+test('co-review graph rejects a near-biclique and detects lockstep', () => {
+  const { Bridge } = require('../src/state/bridge');
+  const { CoReviewGraph } = require('../src/analytics/graph');
+  const dir = tmpDir('graph');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const add = (account, alias, rating, dayOffset) => {
+    bridge.seedItems([{ account, target: alias, payload: { alias, rating, text: 't'.repeat(40) } }]);
+    const item = bridge.db.prepare('SELECT id FROM items WHERE account=? AND target=?').get(account, alias);
+    bridge.db.prepare("UPDATE items SET state='ACTION_DONE', updated_at=? WHERE id=?").run(Date.now() - dayOffset * 86400e3, item.id);
+  };
+  try {
+    for (const alias of ['small-a', 'small-b', 'small-c']) {
+      add('u1@x.com', alias, 5, 0);
+      add('u2@x.com', alias, 5, 1);
+      add('u3@x.com', alias, 5, 1);
+    }
+    add('u1@x.com', 'big-page', 4, 30);
+    add('u2@x.com', 'big-page', 4, 90);
+    add('u3@x.com', 'big-page', 4, 60);
+    const g = new CoReviewGraph({ bridge, cfg: { graph: { enforce: false, maxSharedSmall: 1, smallDeg: 50 } } });
+    const verdict = g.admit('u1@x.com', 'small-d');
+    assert.equal(verdict.wouldBlock, true);
+    assert.ok(verdict.blockers.some(x => x.startsWith('overlap:')));
+    assert.equal(verdict.ok, true, 'shadow mode must not block');
+
+    const hard = new CoReviewGraph({ bridge, cfg: { graph: { enforce: true, maxSharedSmall: 1, smallDeg: 50 } } });
+    assert.equal(hard.admit('u1@x.com', 'small-d').ok, false);
+
+    const clusters = g.clusters();
+    assert.ok(clusters.length >= 1);
+    assert.ok(clusters[0].density >= 0.5);
+    assert.ok(g.lockstep(7).length >= 1);
+
+    const overlap = g.overlap('u1@x.com', 'u2@x.com');
+    assert.equal(overlap.shared.length, 4);
+    assert.ok(overlap.weight > 0);
+  } finally { bridge.close(); }
+});
+
+test('content guard blocks a checklist review and style reuse', () => {
+  const { ContentAuditor } = require('../src/content/style');
+  const a = new ContentAuditor({ cfg: { content: { enforce: false, minWords: 40 } } });
+  const human = 'We came in on a Tuesday around 7 and waited maybe 15 minutes for a table. The banh mi was crisp and the pork had a good char, though the pickles were sweeter than I like. It got loud once the dinner rush hit, so we skipped dessert and walked out to the park.';
+  const checklist = 'Amazing food and great service! The staff was so friendly and the place was spotless. Prices are very reasonable and the atmosphere was perfect. Everything was great from start to finish. Highly recommend!';
+  const pass = a.audit({ text: human, rating: 4 });
+  assert.equal(pass.verdict, 'pass');
+  assert.ok(pass.metrics.friction >= 1);
+  assert.ok(pass.metrics.checklist <= 2);
+
+  const block = a.audit({ text: checklist, rating: 5 });
+  assert.equal(block.verdict, 'block');
+  assert.ok(block.blockers.some(x => x.startsWith('checklist')));
+  assert.ok(block.blockers.includes('no_friction'));
+  assert.equal(block.wouldBlock, true);
+  assert.equal(block.ok, true, 'shadow mode never throws on a bad draft');
+
+  // Same text repeated is style reuse even when the words are reordered.
+  const reuse = a.audit({ text: human, rating: 4, history: [human] });
+  assert.equal(reuse.verdict, 'block');
+  assert.ok(reuse.blockers.some(x => x.startsWith('style_reuse')));
+
+  // Enforcement flips the verdict, not the score.
+  const hard = new ContentAuditor({ cfg: { content: { enforce: true, minWords: 40 } } });
+  assert.equal(hard.audit({ text: checklist, rating: 5 }).ok, false);
+});
+
+test('timeVisited samples opening hours, weekends and a plausible age', () => {
+  const { sampleTimeVisited, plausible, hoursFromText } = require('../src/content/timing');
+  const nowMs = Date.parse('2026-12-08T18:00:00Z');
+  const draws = Array.from({ length: 80 }, (_, i) => sampleTimeVisited({ now: nowMs, seed: `s:${i}`, hours: { open: 11, close: 22 } }));
+  assert.ok(draws.every(d => d.hour >= 11 && d.hour <= 21));
+  assert.ok(draws.every(d => d.daysAgo >= 1 && d.daysAgo <= 120));
+  assert.ok(new Set(draws.map(d => d.hour)).size >= 5, 'hours must not collapse to one slot');
+  assert.ok(draws.some(d => d.weekend), 'weekend visits must appear');
+  assert.ok(draws.some(d => d.daysAgo <= 14) && draws.some(d => d.daysAgo >= 46), 'mixture needs a long tail');
+
+  const ts = Math.floor(nowMs / 1000) - 5 * 86400;
+  assert.equal(plausible(ts, nowMs).ok, true);
+  assert.equal(plausible(Math.floor(nowMs / 1000) + 3600, nowMs).reason, 'too_recent');
+  assert.equal(plausible(Math.floor(nowMs / 1000) - 400 * 86400, nowMs).reason, 'too_old');
+  assert.deepEqual(hoursFromText('Mon-Sun 11:00 am - 10:00 pm'), { open: 11, close: 22, days: [0, 1, 2, 3, 4, 5, 6] });
+});
+
+test('post-care calendar keeps hour entropy above target', () => {
+  const { Bridge } = require('../src/state/bridge');
+  const { PostCare } = require('../src/state/postcare');
+  const dir = tmpDir('postcare');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const p = new PostCare({ bridge, cfg: { postcare: { weeks: 13, blankEvery: 8, minHourEntropy: 3, maxReviewShare: 0.3 } } });
+    const dry = p.generate('t3@example.com', { tier: 3, dryRun: true, weeks: 13 });
+    assert.ok(dry.sessions >= 26, 'four sessions a week must yield ~40 rows');
+    const made = p.generate('t3@example.com', { tier: 3, weeks: 13 });
+    assert.ok(made.sessions >= 26);
+    assert.ok(Math.abs(made.sessions - dry.sessions) <= 6, 'same distribution, independent jitter');
+    const m = p.metrics('t3@example.com', { weeks: 13 });
+    assert.ok(m.hourEntropy >= 3, `hour entropy ${m.hourEntropy}`);
+    assert.ok(m.reviewShare <= 30);
+    assert.equal(m.ok, true);
+    assert.ok(m.cadenceCv > 0.1 || m.perWeek.length < 3);
+
+    // regenerating replaces pending rows instead of stacking a second calendar
+    p.generate('t3@example.com', { tier: 3, weeks: 13 });
+    const count = bridge.db.prepare("SELECT COUNT(*) n FROM activity_plan WHERE email=? AND status='pending'").get('t3@example.com');
+    assert.equal(Number(count.n), made.sessions);
+  } finally { bridge.close(); }
+});
+
+test('effort ledger keeps the M1:M2:M3 ratio honest and gates rollout', () => {
+  const { Bridge } = require('../src/state/bridge');
+  const { EffortLedger } = require('../src/core/governance');
+  const dir = tmpDir('effort');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const e = new EffortLedger({ bridge, cfg: {} });
+    const planned = e.summary();
+    assert.equal(planned.planned.m1, 60);
+    assert.equal(planned.planned.m2, 24);
+    assert.equal(planned.planned.m3, 12);
+    assert.equal(planned.planned.total, 96);
+    assert.equal(planned.planned.ratio, 62.5);
+
+    e.log({ packageId: 'M1-01', tier: 1, pd: 6 });
+    e.log({ packageId: 'M1-04', tier: 1, pd: 2 });
+    let sum = e.summary();
+    assert.equal(sum.logged.ratio, 100);
+    assert.ok(sum.alerts.includes('m1_overweight:100%>75%'));
+
+    // A tier is mandatory: an unlabelled package cannot silently count as M1.
+    assert.throws(() => e.log({ packageId: 'adhoc', pd: 1 }), /tier must be/);
+    assert.throws(() => e.log({ packageId: 'M1-01', tier: 1, pd: 0 }), /pd must be/);
+
+    // M1 underweight freezes M3 — measured on its own ledger so the ratio is
+    // not diluted by the packages logged above.
+    const dir2 = tmpDir('effort2');
+    const bridge2 = new Bridge(path.join(dir2, 'bridge.db'), {});
+    try {
+      const e2 = new EffortLedger({ bridge: bridge2, cfg: {} });
+      e2.log({ packageId: 'M3-05', tier: 3, pd: 4 });
+      assert.ok(e2.summary().alerts.includes('freeze_m3'));
+    } finally { bridge2.close(); }
+
+    // gates must pass in order; rollout follows the first open one
+    let r = e.rollout();
+    assert.equal(r.next, 'G0');
+    assert.equal(r.canScale, false);
+    assert.equal(r.canaryPct, 0);
+    e.gate('G1', 'pass');
+    assert.equal(e.rollout().next, 'G0');
+    e.gate('G0', 'pass');
+    e.gate('G1', 'pass');
+    r = e.rollout();
+    assert.equal(r.next, 'G2');
+    assert.equal(r.canaryPct, 25);
+    assert.throws(() => e.gate('G9', 'pass'), /unknown gate/);
+  } finally { bridge.close(); }
+});
+
+test('seed records guard shadow verdicts and a sampled visit plan', () => {
+  const dir = tmpDir('seed-guard');
+  const files = fixture(dir, 3);
+  const res = runCli(['seed', '--accounts', files.accounts, '--targets', files.targets, '--no-legacy', '--all', '--data', dir, '--json']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const guard = res.json.data.guard;
+  assert.equal(guard.mode.identity, 'shadow');
+  assert.ok(guard.identity.total >= 3, 'identity rows must be materialised by the seeder');
+  assert.ok(res.json.data.visitPlan);
+  assert.ok(res.json.data.visitPlan.sampled >= 3);
+  assert.ok(res.json.data.visitPlan.avgDaysAgo >= 1);
+
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const row = bridge.db.prepare('SELECT payload_json FROM items LIMIT 1').get();
+    const payload = JSON.parse(row.payload_json);
+    assert.ok(payload.timeVisited > 0);
+    assert.ok(payload.tz && payload.tz.includes('/'));
+    assert.ok(payload.visitIso);
+  } finally { bridge.close(); }
+});
+
+test('identity, content, effort and gate CLI commands answer in one JSON object', () => {
+  const dir = tmpDir('plan-cli');
+  const pin = runCli(['identity', '--action', 'pin', '--email', 'one@example.com', '--city', 'Seattle', '--age', '400', '--reviews', '20', '--social', '3', '--hidden', '0.05', '--verified', '--data', dir, '--json']);
+  assert.equal(pin.status, 0, pin.stdout + pin.stderr);
+  assert.equal(pin.json.data.identity.home_tz, 'America/Los_Angeles');
+
+  const show = runCli(['identity', '--action', 'show', '--email', 'one@example.com', '--data', dir, '--json']);
+  assert.equal(show.status, 0, show.stderr);
+  assert.equal(show.json.data.assess.tier, 3);
+
+  const audit = runCli(['content', '--action', 'audit', '--rating', '4', '--text', 'Stopped by after the gym and the pho broth was deeper than the last place I tried, though the basil came out slightly wilted. The table was wobbly and the room stayed loud the whole time, which made it hard to talk. Still finished the whole bowl and would come back on a quieter night, maybe around 2pm.', '--data', dir, '--json']);
+  assert.equal(audit.status, 0, audit.stdout + audit.stderr);
+  assert.equal(audit.json.data.verdict, 'pass');
+
+  const log = runCli(['effort', '--action', 'log', '--package', 'M1-07', '--data', dir, '--json']);
+  assert.equal(log.status, 0, log.stdout + log.stderr);
+  assert.equal(log.json.data.log.packageId, 'M1-07');
+  assert.equal(log.json.data.summary.logged.m1, 7);
+
+  const gate = runCli(['gate', '--action', 'set', '--name', 'G0', '--status', 'pass', '--data', dir, '--json']);
+  assert.equal(gate.status, 0, gate.stderr);
+  assert.equal(gate.json.data.gate.status, 'pass');
+
+  const bad = runCli(['gate', '--action', 'set', '--name', 'G7', '--status', 'pass', '--data', dir, '--json']);
+  assert.equal(bad.status, 1);
+  assert.equal(bad.json.code, 'USAGE_ERROR');
+});
+
+test('adapter honours per-item reviewOrigin and timezone', () => {
+  const a = Object.create(YelpAdapter.prototype);
+  a.cfg = { recon: { tz: 'America/New_York' }, adapters: {} };
+  const base = { biz: 'enc-1', rating: 5, text: 'x'.repeat(40), ts: 1700000000, id: 'it-1' };
+  const withOrigin = a._createInput({ ...base, reviewOrigin: 'search-result-card' });
+  assert.equal(withOrigin.reviewOrigin, 'search-result-card');
+  assert.ok(withOrigin.timeVisited);
+  const fallback = a._createInput(base);
+  assert.equal(fallback.reviewOrigin, 'biz-details-war-button');
+  // Per-item tz overrides the global config, so a Pacific account is not stamped
+  // with an Eastern visit window.
+  const pacific = a._createInput({ ...base, tz: 'America/Los_Angeles' });
+  const eastern = a._createInput({ ...base });
+  assert.notEqual(pacific.timeVisited, eastern.timeVisited);
+});
+
+test('guard splits static and transient blockers so nothing defers forever', () => {
+  const { PreflightGuard } = require('../src/content/guard');
+  const cfg = { action: { guardDeferMs: 6 * 3600e3 } };
+
+  // Static content failure + transient pacing failure in the same pass.
+  const mixed = new PreflightGuard({
+    cfg,
+    bridge: null,
+    identity: {
+      admit: () => ({ ok: false, wouldBlock: true, enforced: true, blockers: ['hidden_rate:0.4'], warnings: [] }),
+    },
+    baseline: {
+      admit: () => ({ ok: false, wouldBlock: true, enforced: true, blockers: ['weekly_cap:1/1'], warnings: [] }),
+    },
+    content: {
+      history: () => [],
+      audit: () => ({ verdict: 'block', wouldBlock: true, enforced: true, blockers: ['too_short:39<40'], reasons: [] }),
+      record: () => true,
+    },
+  });
+  const v = mixed.run({ account: 'a@b.c', alias: 'biz-1', text: 'short', rating: 5 });
+  assert.equal(v.ok, false);
+  assert.ok(v.staticBlockers.some(x => x.startsWith('identity:hidden_rate')), 'hidden_rate never heals by waiting');
+  assert.ok(v.staticBlockers.some(x => x.startsWith('content:too_short')), 'short text never becomes long');
+  assert.ok(v.transientBlockers.some(x => x.startsWith('pacing:weekly_cap')));
+  assert.equal(v.deferMs, 6 * 3600e3);
+
+  // Tier failure is static: the item must be re-planned, not retried on a timer.
+  const tier = new PreflightGuard({
+    cfg,
+    bridge: null,
+    identity: { admit: () => ({ ok: false, wouldBlock: true, enforced: true, blockers: ['tier:T0<T1'], warnings: [] }) },
+  });
+  const t = tier.run({ account: 'a@b.c', alias: 'biz-1' });
+  assert.deepEqual(t.staticBlockers, ['identity:tier:T0<T1']);
+  assert.equal(t.transientBlockers.length, 0);
+
+  // Monthly cap resets on a calendar scale: defer, but with a long delay.
+  const cap = new PreflightGuard({
+    cfg,
+    bridge: null,
+    identity: { admit: () => ({ ok: false, wouldBlock: true, enforced: true, blockers: ['monthly_cap:3/3'], warnings: [] }) },
+  });
+  const c = cap.run({ account: 'a@b.c', alias: 'biz-1' });
+  assert.deepEqual(c.transientBlockers, ['identity:monthly_cap:3/3']);
+  assert.equal(c.deferMs, 72 * 3600e3, 'monthly cap must not spin every six hours');
+
+  // Lockstep gap is time-dependent: waiting genuinely helps.
+  const gap = new PreflightGuard({
+    cfg,
+    bridge: null,
+    graph: { admit: () => ({ ok: false, wouldBlock: true, enforced: true, blockers: ['lockstep_gap:peer:2d<7d'], warnings: [] }) },
+  });
+  assert.equal(gap.run({ account: 'a@b.c', alias: 'biz-1' }).transientBlockers.length, 1);
+});
+
+test('post-care stays unwired unless explicitly enabled', async () => {
+  const { ActionEngine } = require('../src/engines/action');
+  const { Bridge } = require('../src/state/bridge');
+  const dir = tmpDir('postcare-wire');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    let generated = 0;
+    const postcare = { generate: () => { generated++; return { sessions: 1 }; } };
+    const engine = Object.create(ActionEngine.prototype);
+    engine.bridge = bridge;
+    engine.cfg = { postcare: { enabled: false } };
+    engine.identity = { get: () => ({ tier: 2 }) };
+    engine.postcare = postcare;
+    engine._schedulePostCare({ account: 'a@b.c', id: 'i1' });
+    assert.equal(generated, 0, 'disabled post-care must not write dead calendars');
+
+    engine.cfg = { postcare: { enabled: true } };
+    engine._schedulePostCare({ account: 'a@b.c', id: 'i1' });
+    assert.equal(generated, 1);
+    // A pending row (written by the real generator) suppresses regeneration.
+    bridge.db.prepare("INSERT INTO activity_plan(email,day,hour,action,status) VALUES (?,?,?,?,?)")
+      .run('a@b.c', Date.now(), 18, 'read', 'pending');
+    engine._schedulePostCare({ account: 'a@b.c', id: 'i1' });
+    assert.equal(generated, 1, 'an existing pending calendar is never regenerated');
+  } finally { bridge.close(); }
 });

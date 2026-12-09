@@ -1,0 +1,160 @@
+'use strict';
+// Offline geography: the single place that decides which timezone, locale and
+// coordinate a session is allowed to claim. The pipeline used to hardcode
+// America/New_York, which contradicts the proxy exit and the business city on
+// most targets and is a top-tier (M1) signal.
+//
+// Design rule: if we cannot prove the metro of an IP, we return
+// `confident: false` instead of guessing. High-value targets refuse to run on
+// an unconfident profile; low-value targets may proceed with the configured
+// fallback but the decision is recorded.
+
+const METROS = [
+  { city: 'New York', state: 'NY', tz: 'America/New_York', locale: 'en-US', lat: 40.7128, lon: -74.006, aliases: ['nyc', 'manhattan', 'brooklyn', 'queens', 'bronx', 'staten island', 'new york city'] },
+  { city: 'Boston', state: 'MA', tz: 'America/New_York', locale: 'en-US', lat: 42.3601, lon: -71.0589, aliases: ['cambridge', 'somerville'] },
+  { city: 'Philadelphia', state: 'PA', tz: 'America/New_York', locale: 'en-US', lat: 39.9526, lon: -75.1652, aliases: [] },
+  { city: 'Washington', state: 'DC', tz: 'America/New_York', locale: 'en-US', lat: 38.9072, lon: -77.0369, aliases: ['washington dc', 'arlington', 'alexandria'] },
+  { city: 'Atlanta', state: 'GA', tz: 'America/New_York', locale: 'en-US', lat: 33.749, lon: -84.388, aliases: [] },
+  { city: 'Miami', state: 'FL', tz: 'America/New_York', locale: 'en-US', lat: 25.7617, lon: -80.1918, aliases: ['miami beach'] },
+  { city: 'Orlando', state: 'FL', tz: 'America/New_York', locale: 'en-US', lat: 28.5383, lon: -81.3792, aliases: [] },
+  { city: 'Charlotte', state: 'NC', tz: 'America/New_York', locale: 'en-US', lat: 35.2271, lon: -80.8431, aliases: [] },
+  { city: 'Chicago', state: 'IL', tz: 'America/Chicago', locale: 'en-US', lat: 41.8781, lon: -87.6298, aliases: [] },
+  { city: 'Dallas', state: 'TX', tz: 'America/Chicago', locale: 'en-US', lat: 32.7767, lon: -96.797, aliases: ['fort worth', 'plano', 'irving'] },
+  { city: 'Houston', state: 'TX', tz: 'America/Chicago', locale: 'en-US', lat: 29.7604, lon: -95.3698, aliases: [] },
+  { city: 'Austin', state: 'TX', tz: 'America/Chicago', locale: 'en-US', lat: 30.2672, lon: -97.7431, aliases: [] },
+  { city: 'San Antonio', state: 'TX', tz: 'America/Chicago', locale: 'en-US', lat: 29.4241, lon: -98.4936, aliases: [] },
+  { city: 'Minneapolis', state: 'MN', tz: 'America/Chicago', locale: 'en-US', lat: 44.9778, lon: -93.265, aliases: ['st paul', 'saint paul'] },
+  { city: 'Nashville', state: 'TN', tz: 'America/Chicago', locale: 'en-US', lat: 36.1627, lon: -86.7816, aliases: [] },
+  { city: 'New Orleans', state: 'LA', tz: 'America/Chicago', locale: 'en-US', lat: 29.9511, lon: -90.0715, aliases: [] },
+  { city: 'Denver', state: 'CO', tz: 'America/Denver', locale: 'en-US', lat: 39.7392, lon: -104.9903, aliases: ['boulder'] },
+  { city: 'Salt Lake City', state: 'UT', tz: 'America/Denver', locale: 'en-US', lat: 40.7608, lon: -111.891, aliases: ['slc'] },
+  { city: 'Albuquerque', state: 'NM', tz: 'America/Denver', locale: 'en-US', lat: 35.0844, lon: -106.6504, aliases: [] },
+  { city: 'Phoenix', state: 'AZ', tz: 'America/Phoenix', locale: 'en-US', lat: 33.4484, lon: -112.074, aliases: ['scottsdale', 'tempe', 'mesa', 'tucson'] },
+  { city: 'Las Vegas', state: 'NV', tz: 'America/Los_Angeles', locale: 'en-US', lat: 36.1699, lon: -115.1398, aliases: ['vegas', 'henderson'] },
+  { city: 'Los Angeles', state: 'CA', tz: 'America/Los_Angeles', locale: 'en-US', lat: 34.0522, lon: -118.2437, aliases: ['la', 'hollywood', 'santa monica', 'long beach', 'pasadena'] },
+  { city: 'San Diego', state: 'CA', tz: 'America/Los_Angeles', locale: 'en-US', lat: 32.7157, lon: -117.1611, aliases: [] },
+  { city: 'San Francisco', state: 'CA', tz: 'America/Los_Angeles', locale: 'en-US', lat: 37.7749, lon: -122.4194, aliases: ['sf', 'oakland', 'berkeley', 'san jose', 'palo alto', 'bay area'] },
+  { city: 'Sacramento', state: 'CA', tz: 'America/Los_Angeles', locale: 'en-US', lat: 38.5816, lon: -121.4944, aliases: [] },
+  { city: 'Seattle', state: 'WA', tz: 'America/Los_Angeles', locale: 'en-US', lat: 47.6062, lon: -122.3321, aliases: ['bellevue', 'tacoma', 'redmond'] },
+  { city: 'Portland', state: 'OR', tz: 'America/Los_Angeles', locale: 'en-US', lat: 45.5152, lon: -122.6784, aliases: [] },
+  { city: 'Anchorage', state: 'AK', tz: 'America/Anchorage', locale: 'en-US', lat: 61.2181, lon: -149.9003, aliases: [] },
+  { city: 'Honolulu', state: 'HI', tz: 'Pacific/Honolulu', locale: 'en-US', lat: 21.3069, lon: -157.8583, aliases: [] },
+];
+
+// Metro used only when a target's city is unknown. Deliberately neutral: the
+// caller decides whether proceeding with it is acceptable.
+const FALLBACK = METROS[0];
+
+function norm(s) {
+  return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+}
+
+function findMetro(city) {
+  const key = norm(city);
+  if (!key) return null;
+  for (const m of METROS) {
+    if (norm(m.city) === key) return m;
+    if (m.aliases.some(a => norm(a) === key)) return m;
+  }
+  for (const m of METROS) {
+    if (key.includes(norm(m.city)) || m.aliases.some(a => key.includes(norm(a)))) return m;
+  }
+  return null;
+}
+
+function metros() {
+  return METROS.map(m => ({ city: m.city, state: m.state, tz: m.tz, locale: m.locale, lat: m.lat, lon: m.lon }));
+}
+
+function haversineKm(a, b) {
+  if (!a || !b) return null;
+  const R = 6371;
+  const dLat = (b.lat - a.lat) * Math.PI / 180;
+  const dLon = (b.lon - a.lon) * Math.PI / 180;
+  const la1 = a.lat * Math.PI / 180;
+  const la2 = b.lat * Math.PI / 180;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(la1) * Math.cos(la2) * Math.sin(dLon / 2) ** 2;
+  return Math.round(2 * R * Math.asin(Math.min(1, Math.sqrt(h))) * 10) / 10;
+}
+
+// A session profile is the atomic claim we make to the platform: one IP, one
+// timezone, one locale, one metro. `confident` is false when any part was
+// supplied by a fallback rather than derived from evidence.
+function deriveProfile(input = {}) {
+  const metro = findMetro(input.city) || findMetro(input.homeCity);
+  const fallbackTz = input.fallbackTz || null;
+  const fallbackLocale = input.fallbackLocale || 'en-US';
+  if (metro) {
+    return {
+      city: metro.city,
+      state: metro.state,
+      tz: metro.tz,
+      locale: fallbackLocale && metro.locale === fallbackLocale ? fallbackLocale : metro.locale,
+      lat: metro.lat,
+      lon: metro.lon,
+      confident: true,
+      source: 'metro',
+    };
+  }
+  const tz = fallbackTz || FALLBACK.tz;
+  const known = METROS.find(m => m.tz === tz) || FALLBACK;
+  return {
+    city: input.city || known.city,
+    state: known.state,
+    tz,
+    locale: fallbackLocale,
+    lat: known.lat,
+    lon: known.lon,
+    confident: false,
+    source: 'fallback',
+  };
+}
+
+// Consistency gate used before a mutation. Returns every contradiction, not
+// just the first, so a single fix pass can clear the whole profile.
+function consistency(profile, session = {}) {
+  const blockers = [];
+  const warnings = [];
+  if (!profile) {
+    blockers.push('profile_missing');
+    return { ok: false, blockers, warnings };
+  }
+  if (!profile.confident) warnings.push('geo_unconfident');
+  if (session.tz && session.tz !== profile.tz) blockers.push(`tz_mismatch:${session.tz}!=${profile.tz}`);
+  if (session.locale && String(session.locale).slice(0, 2) !== String(profile.locale).slice(0, 2)) {
+    blockers.push(`locale_mismatch:${session.locale}!=${profile.locale}`);
+  }
+  if (session.city && profile.city && norm(session.city) !== norm(profile.city)) {
+    const other = findMetro(session.city);
+    if (!other || other.tz !== profile.tz) blockers.push(`city_mismatch:${session.city}!=${profile.city}`);
+    else warnings.push('same_tz_different_city');
+  }
+  return { ok: blockers.length === 0, blockers, warnings };
+}
+
+// Travel model: a real person may visit another metro, but not teleport, not
+// bounce weekly, and not skip the stay. Distances and dwell are deliberately
+// conservative because a false "impossible travel" flag is cheap to avoid.
+function travelCheck(prev, next, opts = {}) {
+  const maxKm = Number(opts.maxKm || 500);
+  const minDwellDays = Number(opts.minDwellDays || 3);
+  const minGapDays = Number(opts.minGapDays || 14);
+  if (!prev || !next) return { ok: true, reason: 'no_history', km: null };
+  const km = haversineKm(prev, next);
+  const days = (Number(next.at || 0) - Number(prev.at || 0)) / 86400000;
+  if (km == null || !Number.isFinite(days)) return { ok: true, reason: 'unknown', km };
+  if (km <= 100) return { ok: true, reason: 'local', km };
+  if (days < 0) return { ok: false, reason: 'time_reversal', km, days };
+  const impliedKmh = days > 0 ? km / (days * 24) : Infinity;
+  if (impliedKmh > 900) return { ok: false, reason: 'impossible_travel', km, days };
+  if (km > maxKm) return { ok: false, reason: 'too_far', km, days, maxKm };
+  if (days < minDwellDays) return { ok: false, reason: 'stay_too_short', km, days, minDwellDays };
+  if (days < minGapDays && prev.city && next.city && norm(prev.city) !== norm(next.city)) {
+    return { ok: false, reason: 'trip_too_soon', km, days, minGapDays };
+  }
+  return { ok: true, reason: 'trip', km, days };
+}
+
+module.exports = {
+  METROS, FALLBACK, metros, findMetro, haversineKm, deriveProfile, consistency, travelCheck, norm,
+};

@@ -50,6 +50,11 @@ const DEFAULTS = {
     cdpCreateMs: 30000,
     profileDeleteRetries: 3,
     profileDeleteDelayMs: 250,
+    journey: true,           // search -> biz page -> form before the mutation
+    loadAssets: true,        // browser action sessions must render images/fonts
+    dwellMinMs: 2500,
+    dwellMaxMs: 7000,
+    preSubmitMs: 400,
   },
   breaker: { window: 20, minSamples: 8, errorRate: 0.25, baseMs: 2000, maxMs: 120000, halfOpenProbes: 1 },
   worker: { recycleAfter: 40 },
@@ -60,12 +65,62 @@ const DEFAULTS = {
     dir: null,            // null -> env YAR_DATA > autoreview/data > sibling YelpAutoReview/data
     syncReview: false,    // agent mode never writes to the legacy Sheet DB by default
   },
+  // ---- anti-detection tiers (default shadow: measure before blocking) ----
+  identity: {
+    enforce: false,       // shadow by default: measure before blocking
+    maxAsnPerWeek: 2,
+    hiddenRateMax: 0.2,
+    strikesMax: 2,
+    tierForDefault: 1,
+    tierForVip: 2,
+    tierForRisky: 3,
+  },
+  baseline: {
+    enforce: false,
+    ratio: 1.5,           // weekly cap = round(mu_90d * ratio)
+    minGapDays: 3,
+    coldGapDays: 5,       // a page with no review in 90 days gets 1/week
+    coldMax: 1,
+    staleMs: 21600000,
+  },
+  graph: {
+    enforce: false,
+    maxShared: 2,         // shared businesses with the same peer account
+    maxSharedSmall: 1,    // small page (< smallDeg reviews) -> 1
+    smallDeg: 50,
+    minGapDays: 7,
+    minRatingDelta: 1,
+    densityMax: 0.5,
+  },
+  content: {
+    enforce: false,
+    maxCosine: 0.78,
+    minWords: 40,
+    maxWords: 320,
+    minBurstiness: 0.22,
+    minDiversity: 0.42,
+    maxChecklist: 2,
+    requireFriction: true,
+    minScore: 70,
+  },
+  postcare: {
+    enabled: false,       // no runner yet: do not write calendars nothing executes
+    weeks: 13,
+    blankEvery: 8,
+    maxReviewShare: 0.3,
+    minHourEntropy: 3,
+  },
+  governance: {
+    tierTargetM1: 0.625,
+    tolerancePct: 5,
+  },
   adapters: {
     yelpHost: 'www.yelp.com',
     protocol: 'auto',
     fingerprint: 'chrome',           // chrome | node (TLS/HTTP2 shape)
     actionTransport: 'impit',        // impit | http | browser
     maxBodyBytes: 4 * 1024 * 1024,
+    reviewOrigin: 'biz-details-war-button',
   },
   socksnode: {
     baseUrl: 'https://socksnode.com/api/v1',

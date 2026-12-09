@@ -7,6 +7,12 @@ const { SessionContext } = require('../state/session');
 const { classifyError, DriftError, AppError, CODES } = require('../core/errors');
 const { validateCreate } = require('../core/schema');
 const { withTimeout, backoffMs, now, truncate, sleep } = require('../core/util');
+const { IdentityStore } = require('../state/identity');
+const { BaselineStore } = require('../state/baseline');
+const { CoReviewGraph } = require('../analytics/graph');
+const { ContentAuditor } = require('../content/style');
+const { PreflightGuard } = require('../content/guard');
+const timing = require('../content/timing');
 
 const VALID_VERDICTS = new Set(['created', 'already', 'needs_email', 'create_error', 'blocked']);
 
@@ -31,6 +37,16 @@ class ActionEngine {
     this.offline = !!opts.offline;
     this.filter = opts.filter || {};
     this.signal = opts.signal || null;
+    this.identity = opts.identity || new IdentityStore({ bridge: opts.bridge, cfg: opts.cfg, log: this.log });
+    this.baseline = opts.baseline || new BaselineStore({ bridge: opts.bridge, cfg: opts.cfg, log: this.log });
+    this.graph = opts.graph || new CoReviewGraph({ bridge: opts.bridge, cfg: opts.cfg, log: this.log });
+    this.content = opts.content || new ContentAuditor({ bridge: opts.bridge, cfg: opts.cfg });
+    this.postcare = opts.postcare || null;
+    this.guard = opts.guard || new PreflightGuard({
+      cfg: opts.cfg, bridge: opts.bridge, log: this.log,
+      identity: this.identity, baseline: this.baseline, graph: this.graph,
+      content: this.content, timing,
+    });
   }
 
   _reportProxy(ctx, ok, code) {
@@ -89,7 +105,25 @@ class ActionEngine {
         reviewCount: (acc.review_count || 0) + (created ? 1 : 0),
         lastReviewAt: created ? now() : acc.last_review_at,
       });
+      if (created) {
+        const ident = this.identity.get(item.account);
+        if (ident) this.identity.update(item.account, { reviewsTotal: Number(ident.reviews_total || 0) + 1 });
+      }
     } catch (e) { /* never fail an action for stats */ }
+  }
+
+  // Post-care is opt-in. Generating a 13-week calendar for a worker that does
+  // not exist yet writes dead rows: they look like a feature in the database and
+  // nothing ever executes them. Default off until the runner is real.
+  _schedulePostCare(item) {
+    try {
+      if (!this.postcare) return;
+      if (!this.cfg.postcare || this.cfg.postcare.enabled !== true) return;
+      const pending = this.bridge.db.prepare("SELECT COUNT(*) n FROM activity_plan WHERE email=? AND status='pending'").get(item.account);
+      if (Number((pending && pending.n) || 0) > 0) return;
+      const ident = this.identity.get(item.account);
+      this.postcare.generate(item.account, { tier: ident ? Number(ident.tier || 0) : 0, startAt: now() });
+    } catch (e) { /* best effort */ }
   }
 
   async tick(owner, opts = {}) {
@@ -141,9 +175,52 @@ class ActionEngine {
         rating: payload.rating || (item.recon && item.recon.rating) || 5,
         text: payload.text || (item.recon && item.recon.text) || '',
         ts: payload.ts || undefined,
+        tz: payload.tz || null,
+        city: payload.city || null,
+        alias: item.target,
+        id: item.id,
+        reviewOrigin: payload.reviewOrigin || null,
+        timeVisited: payload.timeVisited || payload.ts || undefined,
       };
       if (!job.biz) throw new AppError(CODES.VALIDATION_FAILED, 'item has no business encid');
       if (String(job.text).trim().length < 10) throw new AppError(CODES.NO_TEXT, 'item has no review text');
+
+      // 2.5) Preflight gates. Same rules as the seeder, evaluated against the
+      // frozen session. A refusal defers the item without burning an attempt.
+      const guard = this.guard.run({
+        stage: 'action',
+        itemId: item.id,
+        account: item.account,
+        alias: item.target,
+        text: job.text,
+        rating: job.rating,
+        visitedAt: payload.timeVisited || payload.ts,
+        now: now(),
+        target: { priority: Number(item.priority || 0) >= 10 ? 'vip' : '' },
+        session: { tz: ctx.tz, ip: ctx.ip, city: payload.city || null },
+      });
+      if (!guard.ok) {
+        // Static refusal: the input cannot become valid by waiting. Quarantine
+        // instead of deferring, so the queue cannot grow an immortal item.
+        if (guard.staticBlockers.length) {
+          this.bridge.quarantine(item.id, {
+            code: CODES.GUARD_BLOCKED,
+            message: `static:${guard.staticBlockers.join(',')}`,
+            stage: 'action',
+          });
+          this.log.warn('action_guard_static', { id: item.id, account: item.account, reasons: guard.staticBlockers.slice(0, 4).join(',') });
+          return { id: item.id, state: 'QUARANTINE', code: CODES.GUARD_BLOCKED, guard, ms: now() - t0, mutated: false };
+        }
+        // Time-dependent refusal: release with a new date, no attempt burned.
+        this.bridge.deferAction(item.id, {
+          code: CODES.GUARD_BLOCKED,
+          message: guard.blockers.join(','),
+          nextRunAt: now() + guard.deferMs,
+        });
+        this.log.info('action_guard_deferred', { id: item.id, account: item.account, reasons: guard.blockers.slice(0, 4).join(','), deferMs: guard.deferMs });
+        return { id: item.id, state: 'RECON_PASSED', code: CODES.GUARD_BLOCKED, guard, ms: now() - t0, mutated: false };
+      }
+      if (guard.wouldBlock) this.log.info('action_guard_shadow', { id: item.id, reasons: guard.blockers.slice(0, 4).join(',') });
 
       const pace = await this._pace(item, ctx);
       if (pace.skip) {
@@ -173,8 +250,10 @@ class ActionEngine {
           });
         }
         const result = { verdict: res.verdict, encid: res.encid, reviewId: res.encid, status: res.status, code: res.code || null, shape: res.shape };
+        if (res.journey) result.shape = { ...(result.shape || {}), journey: res.journey };
         this.bridge.completeAction(item.id, result);
         this._bumpAccount(item, res.verdict === 'created');
+        this._schedulePostCare(item);
         this.bridge.touchAccountAction(item.account);
         this._reportProxy(ctx, true, String(res.status));
         this.log.info('action_done', { id: item.id, account: item.account, alias: item.target, verdict: res.verdict, encid: res.encid });

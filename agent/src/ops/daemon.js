@@ -74,6 +74,7 @@ class AgentDaemon {
       proxies: this.proxies ? this.proxies.summary() : null,
       telemetry: this.lastTelemetry,
       outbox: this.bridge ? this.bridge.outboxBacklog() : 0,
+      plan: this.bridge ? require('./posture').planPosture({ bridge: this.bridge, cfg: this.cfg }) : null,
       config: { dataDir: this.cfg.dataDir, proxiesFile: this.cfg.proxiesFile, transport: this.cfg.adapters.actionTransport },
     };
   }

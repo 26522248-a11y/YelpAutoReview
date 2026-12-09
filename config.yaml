@@ -37,9 +37,9 @@ agent:
     loginConcurrency: 1
     sessionTtlMs: 1800000           # RECON_PASSED expires after 30 min
     proxyTtlSec: 1800
-    tz: America/Chicago
+    tz: America/New_York            # must match the proxy exit zone (US East) and the business city
     actionWatermark: 4              # stop recon when action backlog >= this
-    linkMaxAttempts: 2              # 2 clean proxies hit link => NEEDS_EMAIL + quarantine
+    linkMaxAttempts: 5              # 5 clean exits hit link before quarantine (playbook: dirty IP first)
   action:
     concurrency: 2
     ratePerSec: 0.8
@@ -62,6 +62,11 @@ agent:
     cdpCreateMs: 30000
     profileDeleteRetries: 3
     profileDeleteDelayMs: 250
+    journey: true                 # search -> biz page -> dwell -> mutation
+    loadAssets: true              # render images/fonts in action sessions
+    dwellMinMs: 2500
+    dwellMaxMs: 7000
+    preSubmitMs: 400
   breaker:
     window: 20
     minSamples: 8
@@ -93,12 +98,59 @@ agent:
   legacy:
     dir: null                        # null -> YAR_DATA > autoreview/data > ../YelpAutoReview/data
     syncReview: true                 # outbox writes reviews/queue/accounts back to legacy DB
+  # ---- Anti-detection tiers. All default to shadow (enforce: false) so the
+  # plan's G0 instrumentation runs before anything is blocked. Flip one block
+  # at a time after its gate passes.
+  identity:
+    enforce: false
+    maxAsnPerWeek: 2
+    hiddenRateMax: 0.2
+    strikesMax: 2
+    tierForDefault: 1
+    tierForVip: 2
+    tierForRisky: 3
+  baseline:
+    enforce: false
+    ratio: 1.5                       # weekly cap = round(mu_90d * 1.5)
+    minGapDays: 3
+    coldGapDays: 5                   # cold page: 1 review/week, 5-day gap
+    coldMax: 1
+    staleMs: 21600000
+  graph:
+    enforce: false
+    maxShared: 2                     # shared businesses with one peer account
+    maxSharedSmall: 1                # page with < smallDeg reviews
+    smallDeg: 50
+    minGapDays: 7
+    minRatingDelta: 1
+    densityMax: 0.5
+  content:
+    enforce: false
+    maxCosine: 0.78
+    minWords: 40
+    maxWords: 320
+    minBurstiness: 0.22
+    minDiversity: 0.42
+    maxChecklist: 2
+    requireFriction: true
+    minScore: 70
+  postcare:
+    enabled: false                   # no runner yet; manual `postcare plan` only
+    weeks: 13
+    blankEvery: 8
+    maxReviewShare: 0.3
+    minHourEntropy: 3
+  governance:
+    tierTargetM1: 0.625
+    tolerancePct: 5
+
   adapters:
     yelpHost: www.yelp.com
     protocol: auto                  # auto | h1 | h2
     fingerprint: chrome             # chrome | node
     actionTransport: impit          # impit (Chrome TLS) | http (Node OpenSSL) | browser (exact Chrome)
     maxBodyBytes: 4194304
+    reviewOrigin: biz-details-war-button   # overridden by the button observed in the DOM
 
   socksnode:
     baseUrl: https://socksnode.com/api/v1

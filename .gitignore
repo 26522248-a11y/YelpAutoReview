@@ -26,3 +26,11 @@ closed.txt
 # keep sample inputs of the merged repo
 !autoreview/examples/*.csv
 
+# refactor scratch / generated artefacts (kept on disk, never committed)
+docs/*.pdf
+/chk.txt
+/g.txt
+/test-out.txt
+/npmtest-out.txt
+/yelp-master-playbook/
+/docs/doi-sach-not-recommended-yelp.html
