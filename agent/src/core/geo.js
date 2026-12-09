@@ -18,6 +18,7 @@ const METROS = [
   { city: 'Miami', state: 'FL', tz: 'America/New_York', locale: 'en-US', lat: 25.7617, lon: -80.1918, aliases: ['miami beach'] },
   { city: 'Orlando', state: 'FL', tz: 'America/New_York', locale: 'en-US', lat: 28.5383, lon: -81.3792, aliases: [] },
   { city: 'Charlotte', state: 'NC', tz: 'America/New_York', locale: 'en-US', lat: 35.2271, lon: -80.8431, aliases: [] },
+  { city: 'Norfolk', state: 'VA', tz: 'America/New_York', locale: 'en-US', lat: 36.8508, lon: -76.2859, aliases: ['virginia beach', 'chesapeake', 'portsmouth', 'hampton', 'newport news', 'suffolk'] },
   { city: 'Chicago', state: 'IL', tz: 'America/Chicago', locale: 'en-US', lat: 41.8781, lon: -87.6298, aliases: [] },
   { city: 'Dallas', state: 'TX', tz: 'America/Chicago', locale: 'en-US', lat: 32.7767, lon: -96.797, aliases: ['fort worth', 'plano', 'irving'] },
   { city: 'Houston', state: 'TX', tz: 'America/Chicago', locale: 'en-US', lat: 29.7604, lon: -95.3698, aliases: [] },

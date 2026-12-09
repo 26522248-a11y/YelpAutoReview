@@ -138,7 +138,7 @@ agent:
   profiles:
     dir: null                       # derived: <dataDir>/profiles
   observer:
-    proxyPoolPath: null             # MUST be a separate pool from the posting accounts
+    proxyPoolPath: observers.txt    # MUST be a separate pool from the posting accounts
     cohortsDays: [1, 3, 7, 30]
   legacyOutbox:
     enabled: false

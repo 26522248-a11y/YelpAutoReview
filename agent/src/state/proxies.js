@@ -105,9 +105,21 @@ class ProxyPool {
   // through that proxy. Returns null when the pinned proxy is gone.
   byId(id) {
     if (!id) return null;
-    const raw = String(id);
-    const exact = this.items.find(px => px.key === raw || `${px.host}:${px.port}` === raw);
-    if (exact) return exact;
+    const raw = String(id).trim();
+    // 1) exact key (host:port|kind|sha1(user)[0:8]) — the only unambiguous form
+    //    on gateways where many sessions share one host:port.
+    const byKey = this.items.find(px => px.key === raw);
+    if (byKey) return byKey;
+    // 2) full line host:port:user:pass
+    const full = this.items.find(px => `${px.host}:${px.port}:${px.u}:${px.p}` === raw);
+    if (full) return full;
+    // 3) host:port:user (session identity without the secret)
+    const m = raw.match(/^([^:]+):(\d+):(.+)$/);
+    if (m) {
+      const hit = this.items.find(px => px.host === m[1] && Number(px.port) === Number(m[2]) && px.u === m[3]);
+      if (hit) return hit;
+    }
+    // 4) legacy host:port (ambiguous on shared gateways; first match wins)
     const [host, port] = raw.split(':');
     if (!host) return null;
     return this.items.find(px => px.host === host && (!port || Number(px.port) === Number(port))) || null;
