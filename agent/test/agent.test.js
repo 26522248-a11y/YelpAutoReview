@@ -67,8 +67,29 @@ function fixture(dir, n = 3) {
   return { accounts: path.join(dir, 'accounts.txt'), targets: path.join(dir, 'targets.txt') };
 }
 
+function pinDir(dir, n = 3) {
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 60000, leaseActionMs: 60000 });
+  try {
+    for (let i = 1; i <= n; i++) {
+      bridge.upsertAccount({
+        email: `user${i}@example.com`, pass: `pass${i}`, state: 'valid',
+        city: 'San Francisco', tz: 'America/Los_Angeles', locale: 'en-US',
+        stickyProxyId: '127.0.0.1:9000', profileDir: path.join(dir, 'profiles', `u${i}`),
+        ageDays: 400 - i, hiddenRate: 0.01 * i,
+      });
+      bridge.upsertTarget({
+        alias: `biz-${i}`, biz: `BIZ${i}`, name: `Biz ${i}`,
+        city: 'San Francisco', tz: 'America/Los_Angeles',
+        hoursJson: JSON.stringify({ open: 11, close: 21, days: [0, 1, 2, 3, 4, 5, 6] }),
+        reviewCount: 200,
+      });
+    }
+  } finally { bridge.close(); }
+}
+
 function seed(dir, n = 3) {
   const files = fixture(dir, n);
+  pinDir(dir, n);
   const res = runCli(['seed', '--accounts', files.accounts, '--targets', files.targets, '--no-legacy', '--all', '--data', dir, '--json']);
   assert.equal(res.status, 0, `seed failed: ${res.stdout} ${res.stderr}`);
   return res.json;
@@ -465,29 +486,23 @@ test('adapter rejects a 200 success payload without review_id', () => {
   assert.equal(out.encid, 'RID-1');
 });
 
-test('platform precheck finds an existing review and skips createReview', () => {
+test('action never prechecks with the author session', () => {
   const dir = tmpDir('precheck');
   const seeded = seed(dir, 1);
   const itemId = seeded.data.sample[0].id;
   const recon = runCli(['recon', '--offline', '--all', '--data', dir, '--json']);
   assert.equal(recon.status, 0, recon.stdout + recon.stderr);
-  const prep = new Bridge(path.join(dir, 'bridge.db'), {});
-  try {
-    prep.db.prepare("UPDATE items SET error_code='NETWORK_TIMEOUT', attempts_action=2 WHERE id=?").run(itemId);
-  } finally {
-    prep.close();
-  }
+  // The mock reports an existing review for this alias; a real precheck would
+  // mark the item 'already' without mutating. The action must ignore it.
   const res = runCli(['act', '--offline', '--rate', '20', '--data', dir, '--json'], {
     env: { AGENT_MOCK_EXISTING: 'biz-1:EXIST-REVIEW-1' },
   });
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.equal(res.json.data.action.done, 1);
-  assert.equal(res.json.data.action.already, 1);
-  assert.equal(res.json.data.action.mutated, 0);
-  const status = runCli(['status', '--data', dir, '--json']);
-  assert.equal(status.json.data.counts.ACTION_DONE, 1);
+  assert.equal(res.json.data.action.already, 0);
+  assert.equal(res.json.data.action.mutated, 1);
   const item = runCli(['inspect', '--id', itemId, '--data', dir, '--json']);
-  assert.equal(item.json.data.result.encid, 'EXIST-REVIEW-1');
+  assert.ok(item.json.data.result.encid, 'the created review carries its own encid');
 });
 
 test('chrome launch stagger delays overlapping launches', async () => {
@@ -594,7 +609,7 @@ test('config forces leases above login/create timeouts', () => {
   const cfg = loadConfig({ dataDir: tmpDir('cfg-lease') });
   assert.ok(cfg.bridge.leaseReconMs >= cfg.timeouts.loginMs + 60000);
   assert.ok(cfg.bridge.leaseActionMs >= Math.max(cfg.timeouts.createMs, cfg.timeouts.browserCreateMs) + 60000);
-  assert.equal(cfg.adapters.actionTransport, 'impit');
+  assert.equal(cfg.adapters.actionTransport, 'browser');
 });
 
 test('logger rotation lock prevents a multi-process rename race', () => {
@@ -1151,30 +1166,76 @@ test('effort ledger keeps the M1:M2:M3 ratio honest and gates rollout', () => {
   } finally { bridge.close(); }
 });
 
-test('seed records guard shadow verdicts and a sampled visit plan', () => {
-  const dir = tmpDir('seed-guard');
-  const files = fixture(dir, 3);
+test('seed refuses un-enriched targets and unpinned accounts', () => {
+  const dir = tmpDir('seed-strict');
+  const files = fixture(dir, 2);
   const res = runCli(['seed', '--accounts', files.accounts, '--targets', files.targets, '--no-legacy', '--all', '--data', dir, '--json']);
   assert.equal(res.status, 0, res.stdout + res.stderr);
-  const guard = res.json.data.guard;
-  assert.equal(guard.mode.identity, 'shadow');
-  assert.ok(guard.identity.total >= 3, 'identity rows must be materialised by the seeder');
-  assert.ok(res.json.data.visitPlan);
-  assert.ok(res.json.data.visitPlan.sampled >= 3);
-  assert.ok(res.json.data.visitPlan.avgDaysAgo >= 1);
-
-  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
-  try {
-    const row = bridge.db.prepare('SELECT payload_json FROM items LIMIT 1').get();
-    const payload = JSON.parse(row.payload_json);
-    assert.ok(payload.timeVisited > 0);
-    // Phase 1 removed the implicit timezone fallback: an account without a city
-    // carries no tz until Phase 2 pins it (ACCOUNT_GEO_UNPINNED at seed time).
-    assert.equal(payload.tz, null);
-    assert.ok(payload.visitIso);
-  } finally { bridge.close(); }
+  assert.equal(res.json.data.items, 0);
+  assert.ok(res.json.data.skipped.notEnriched >= 1, 'target without biz/city/hours must be skipped');
+  assert.ok(res.json.data.skipped.geoUnpinned >= 1, 'account without city/tz/sticky proxy must be skipped');
 });
 
+test('seed pairs only same-area accounts and samples inside target hours', () => {
+  const dir = tmpDir('seed-pair');
+  const files = fixture(dir, 3);
+  pinDir(dir, 3);
+  // One target in a different metro: it must not receive a San Francisco account.
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.upsertTarget({
+      alias: 'biz-ny', biz: 'BIZNY', name: 'NY Biz', city: 'New York', tz: 'America/New_York',
+      hoursJson: JSON.stringify({ open: 17, close: 22, days: [0, 1, 2, 3, 4, 5, 6] }), reviewCount: 20,
+    });
+  } finally { bridge.close(); }
+  fs.appendFileSync(files.targets, 'biz-ny|1|5|This is a New York review text with enough words to pass the minimum length check easily.\n');
+
+  const res = runCli(['seed', '--accounts', files.accounts, '--targets', files.targets, '--no-legacy', '--all', '--data', dir, '--json']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(res.json.data.items, 3, 'only the three SF pairs are possible');
+
+  const b2 = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const rows = b2.db.prepare("SELECT target, account, payload_json FROM items WHERE state='NEW'").all();
+    assert.equal(rows.length, 3);
+    assert.ok(rows.every(r => r.target !== 'biz-ny'), 'cross-metro pairing must be refused');
+    for (const r of rows) {
+      const p = JSON.parse(r.payload_json);
+      assert.equal(p.tz, 'America/Los_Angeles');
+      assert.equal(p.city, 'San Francisco');
+      assert.ok(p.daysAgo === undefined || (p.daysAgo >= 1 && p.daysAgo <= 21));
+      const h = Number(p.visitIso.slice(11, 13));
+      assert.ok(h >= 11 && h <= 20, `visit hour ${h} outside 11-21`);
+    }
+  } finally { b2.close(); }
+});
+
+test('seed blocks an account that overlaps a reviewer of the target', () => {
+  const dir = tmpDir('seed-overlap');
+  const files = fixture(dir, 2);
+  pinDir(dir, 2);
+  // T2 needs a second review, so the seeder must attempt a pairing for it.
+  fs.writeFileSync(files.targets, 'biz-1|1|5|This is a unique review number 1 with enough words to pass the minimum length check easily.\nbiz-2|2|5|This is a unique review number 2 with enough words to pass the minimum length check easily.\n');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    // A and B completed T1 together; B also completed T2. A must not be paired
+    // with T2.
+    const done = (account, target) => {
+      bridge.seedItems([{ account, target, payload: { alias: target, rating: 5, text: 'x'.repeat(40) } }]);
+      const it = bridge.db.prepare('SELECT id FROM items WHERE account=? AND target=?').get(account, target);
+      bridge.db.prepare("UPDATE items SET state='ACTION_DONE', updated_at=? WHERE id=?").run(Date.now() - 72 * 3600e3, it.id);
+    };
+    done('user1@example.com', 'biz-1');
+    done('user2@example.com', 'biz-1');
+    done('user2@example.com', 'biz-2');
+
+    const res = runCli(['seed', '--accounts', files.accounts, '--targets', files.targets, '--no-legacy', '--all', '--data', dir, '--json']);
+    assert.equal(res.status, 0, res.stdout + res.stderr);
+    assert.ok(res.json.data.skipped.overlap >= 1, 'overlap guard must fire');
+    const pair = bridge.db.prepare("SELECT 1 FROM items WHERE account='user1@example.com' AND target='biz-2'").get();
+    assert.equal(pair, undefined, 'user1 must not be paired with biz-2');
+  } finally { bridge.close(); }
+});
 test('identity, content, effort and gate CLI commands answer in one JSON object', () => {
   const dir = tmpDir('plan-cli');
   const pin = runCli(['identity', '--action', 'pin', '--email', 'one@example.com', '--city', 'Seattle', '--age', '400', '--reviews', '20', '--social', '3', '--hidden', '0.05', '--verified', '--data', dir, '--json']);
@@ -1413,4 +1474,113 @@ test('control plane exposes only GET /health', async () => {
 test('watchdog code is gone from the repository', () => {
   assert.equal(fs.existsSync(path.join(ROOT, 'agent', 'bin', 'watchdog.js')), false);
   assert.equal(fs.existsSync(path.join(ROOT, 'agent', 'src', 'ops', 'watchdog.js')), false);
+});
+test('observer refuses the posting proxy pool and never carries cookies', async () => {
+  const { Observer } = require('../src/engines/observer');
+  const dir = tmpDir('observer');
+  const pool = path.join(dir, 'posting.txt');
+  fs.writeFileSync(pool, '127.0.0.1:9000\n');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const obsPool = path.join(dir, 'observer.txt');
+  fs.writeFileSync(obsPool, '127.0.0.1:9100\n');
+  try {
+    assert.throws(() => new Observer({
+      cfg: { proxiesFile: pool, observer: { proxyPoolPath: pool }, recon: {}, timeouts: {} },
+      bridge,
+    }), /must differ/);
+
+    let sawCookie = false;
+    const adapter = {
+      resolve: async () => ({ biz: 'B1', name: 'Biz One' }),
+      _pool: () => ({
+        request: async () => ({
+          text: '<script type="application/ld+json">{"addressLocality":"Seattle"}</script><span>123 reviews</span><div>Mon-Sun 11:00 am - 10:00 pm</div>',
+        }),
+      }),
+      verify: async (alias, encids, ctx) => {
+        sawCookie = Array.isArray(ctx.cookies) && ctx.cookies.length > 0;
+        return [{ encid: encids[0], state: 'recommended' }];
+      },
+      close() {},
+    };
+    const cfg = { proxiesFile: pool, observer: { proxyPoolPath: obsPool, cohortsDays: [1, 3] }, recon: { proxyTtlSec: 60 }, timeouts: { resolveMs: 1000 } };
+    const o = new Observer({ cfg, bridge, adapter, proxies: { pick: () => null } });
+    const row = await o.enrichTarget('biz-x');
+    assert.equal(row.biz, 'B1');
+    assert.equal(row.city, 'Seattle');
+    assert.equal(row.reviewCount, 123);
+    assert.deepEqual(row.hours, { open: 11, close: 22, days: [0, 1, 2, 3, 4, 5, 6] });
+    assert.equal(row.complete, true);
+
+    bridge.scheduleObserverChecks('it-1', 'biz-x', 'ENCID-1', [1, 3], 'test');
+    assert.equal(bridge.dueObserverChecks(10).length, 0, 'future cohorts are not due');
+    bridge.db.prepare('UPDATE observer_checks SET due_at=0 WHERE review_encid=?').run('ENCID-1');
+    const out = await o.runDueChecks(10);
+    assert.equal(out.checked, 2);
+    assert.equal(out.buckets.recommended, 2);
+    assert.equal(sawCookie, false, 'observer must never send author cookies');
+    const stats = bridge.observerStats();
+    assert.equal(stats.checked === undefined ? stats.total : stats.total, 2);
+    assert.equal(stats.due, 0);
+  } finally { bridge.close(); }
+});
+
+test('observer missing pool fails only the observe command', () => {
+  const { Observer } = require('../src/engines/observer');
+  const dir = tmpDir('observer-missing');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const o = new Observer({
+      cfg: { proxiesFile: path.join(dir, 'posting.txt'), observer: { proxyPoolPath: path.join(dir, 'nope.txt') }, recon: {}, timeouts: {} },
+      bridge,
+    });
+    assert.throws(() => o.init(), /not found/);
+    // other commands still work against the same bridge
+    assert.ok(bridge.queueCounts());
+  } finally { bridge.close(); }
+});
+
+test('identity pin writes account geo columns used by seed and recon', () => {
+  const dir = tmpDir('pin-geo');
+  const res = runCli(['identity', '--action', 'pin', '--email', 'pin@example.com', '--city', 'Seattle', '--proxy', '10.0.0.5:8080', '--age', '200', '--data', dir, '--json']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(res.json.data.account.city, 'Seattle');
+  assert.equal(res.json.data.account.tz, 'America/Los_Angeles');
+  assert.ok(String(res.json.data.account.stickyProxyId).includes('10.0.0.5'));
+  assert.ok(res.json.data.account.profileDir.endsWith('pin@example.com') === false);
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const row = bridge.getAccount('pin@example.com');
+    assert.equal(row.city, 'Seattle');
+    assert.equal(row.tz, 'America/Los_Angeles');
+    assert.equal(row.sticky_proxy_id, '10.0.0.5:8080');
+    assert.ok(row.profile_dir.includes('profiles'));
+  } finally { bridge.close(); }
+});
+
+test('offline action schedules four observer cohorts and no outbox when disabled', () => {
+  const dir = tmpDir('cohorts');
+  seed(dir, 1);
+  const res = runCli(['run', '--offline', '--limit', '1', '--rate', '20', '--data', dir, '--json']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(res.json.data.action.done, 1);
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const rows = bridge.db.prepare('SELECT cohort_day, due_at, checked_at FROM observer_checks').all();
+    assert.equal(rows.length, 4);
+    assert.deepEqual(rows.map(r => Number(r.cohort_day)).sort((a, b) => a - b), [1, 3, 7, 30]);
+    assert.ok(rows.every(r => r.checked_at === null && Number(r.due_at) > Date.now()));
+    const outbox = bridge.db.prepare('SELECT COUNT(*) n FROM outbox').get();
+    assert.equal(Number(outbox.n), 0, 'legacyOutbox.enabled=false must not write outbox rows');
+  } finally { bridge.close(); }
+});
+
+test('author engines contain no NotRecommended read and no Math.random journey', () => {
+  const recon = fs.readFileSync(path.join(ROOT, 'agent', 'src', 'engines', 'recon.js'), 'utf8');
+  const action = fs.readFileSync(path.join(ROOT, 'agent', 'src', 'engines', 'action.js'), 'utf8');
+  assert.ok(!/NotRecommendedReviewsPageData/.test(recon), 'recon must not read review buckets');
+  assert.ok(!/NotRecommendedReviewsPageData/.test(action), 'action must not read review buckets');
+  const yelp = fs.readFileSync(path.join(ROOT, 'agent', 'src', 'adapters', 'yelp.js'), 'utf8');
+  assert.ok(!/Math\.random\(/.test(yelp), 'browser journey/timing must use createSeededRng');
+  assert.ok(/createSeededRng/.test(yelp), 'seeded RNG must be used');
 });

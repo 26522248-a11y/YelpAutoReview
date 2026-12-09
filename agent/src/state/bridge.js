@@ -320,6 +320,9 @@ class Bridge {
     this._addColumn('accounts', 'profile_dir', 'TEXT');
     this._addColumn('accounts', 'age_days', 'INTEGER DEFAULT 0');
     this._addColumn('accounts', 'hidden_rate', 'REAL DEFAULT 0.0');
+    this._addColumn('targets', 'hours_json', 'TEXT');
+    this._addColumn('targets', 'review_count', 'INTEGER DEFAULT 0');
+    this._addColumn('targets', 'enriched_at', 'INTEGER');
 
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS observer_checks (
@@ -408,14 +411,23 @@ class Bridge {
       last_ip: acc.lastIp !== undefined ? acc.lastIp : (cur.last_ip || null),
       review_count: num(acc.reviewCount !== undefined ? acc.reviewCount : cur.review_count),
       last_review_at: acc.lastReviewAt !== undefined ? acc.lastReviewAt : (cur.last_review_at || null),
+      city: acc.city !== undefined ? acc.city : (cur.city || null),
+      tz: acc.tz !== undefined ? acc.tz : (cur.tz || null),
+      locale: acc.locale !== undefined ? acc.locale : (cur.locale || 'en-US'),
+      sticky_proxy_id: acc.stickyProxyId !== undefined ? acc.stickyProxyId : (cur.sticky_proxy_id || null),
+      profile_dir: acc.profileDir !== undefined ? acc.profileDir : (cur.profile_dir || null),
+      age_days: acc.ageDays !== undefined ? num(acc.ageDays) : num(cur.age_days),
+      hidden_rate: acc.hiddenRate !== undefined ? Number(acc.hiddenRate) : num(cur.hidden_rate),
       updated_at: t,
     };
-    this.db.prepare(`INSERT INTO accounts(email,pass,state,class,session_json,cookie_at,last_login_at,last_ip,review_count,last_review_at,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?)
+    this.db.prepare(`INSERT INTO accounts(email,pass,state,class,session_json,cookie_at,last_login_at,last_ip,review_count,last_review_at,city,tz,locale,sticky_proxy_id,profile_dir,age_days,hidden_rate,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(email) DO UPDATE SET pass=excluded.pass,state=excluded.state,class=excluded.class,session_json=excluded.session_json,
         cookie_at=excluded.cookie_at,last_login_at=excluded.last_login_at,last_ip=excluded.last_ip,review_count=excluded.review_count,
-        last_review_at=excluded.last_review_at,updated_at=excluded.updated_at`)
-      .run(row.email, nul(row.pass), nul(row.state), nul(row.class), nul(row.session_json), nul(row.cookie_at), nul(row.last_login_at), nul(row.last_ip), row.review_count, nul(row.last_review_at), row.updated_at);
+        last_review_at=excluded.last_review_at,city=excluded.city,tz=excluded.tz,locale=excluded.locale,
+        sticky_proxy_id=excluded.sticky_proxy_id,profile_dir=excluded.profile_dir,age_days=excluded.age_days,
+        hidden_rate=excluded.hidden_rate,updated_at=excluded.updated_at`)
+      .run(row.email, nul(row.pass), nul(row.state), nul(row.class), nul(row.session_json), nul(row.cookie_at), nul(row.last_login_at), nul(row.last_ip), row.review_count, nul(row.last_review_at), nul(row.city), nul(row.tz), nul(row.locale), nul(row.sticky_proxy_id), nul(row.profile_dir), row.age_days, row.hidden_rate, row.updated_at);
     return this.getAccount(row.email);
   }
 
@@ -440,10 +452,22 @@ class Bridge {
   }
 
   upsertTarget(target) {
-    this.db.prepare(`INSERT INTO targets(alias,biz,name,city,tz,updated_at) VALUES (?,?,?,?,?,?)
-      ON CONFLICT(alias) DO UPDATE SET biz=excluded.biz,name=excluded.name,city=excluded.city,tz=excluded.tz,updated_at=excluded.updated_at`)
-      .run(String(target.alias), nul(target.biz), nul(target.name), nul(target.city), nul(target.tz), now());
-    return target;
+    const cur = this.getTarget(target.alias) || {};
+    this.db.prepare(`INSERT INTO targets(alias,biz,name,city,tz,hours_json,review_count,enriched_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(alias) DO UPDATE SET biz=excluded.biz,name=excluded.name,city=excluded.city,tz=excluded.tz,
+        hours_json=excluded.hours_json,review_count=excluded.review_count,enriched_at=excluded.enriched_at,updated_at=excluded.updated_at`)
+      .run(
+        String(target.alias),
+        nul(target.biz !== undefined ? target.biz : cur.biz),
+        nul(target.name !== undefined ? target.name : cur.name),
+        nul(target.city !== undefined ? target.city : cur.city),
+        nul(target.tz !== undefined ? target.tz : cur.tz),
+        nul(target.hoursJson !== undefined ? target.hoursJson : cur.hours_json),
+        num(target.reviewCount !== undefined ? target.reviewCount : cur.review_count),
+        nul(target.enrichedAt !== undefined ? target.enrichedAt : cur.enriched_at),
+        now(),
+      );
+    return this.getTarget(target.alias);
   }
 
   getTarget(alias) {
@@ -725,7 +749,8 @@ class Bridge {
     });
   }
 
-  completeAction(id, result) {
+  completeAction(id, result, opts = {}) {
+    const wantOutbox = opts.outbox !== false;
     return this._tx(() => {
       const r = this._transition(id, ['ACTION_LOCKED'], 'ACTION_DONE', {
         result_json: JSON.stringify(result || {}),
@@ -736,6 +761,7 @@ class Bridge {
         encid: result && result.encid, verdict: result && result.verdict, simulated: !!(result && result.simulated),
       });
       try {
+        if (!wantOutbox) return r;
         const payload = jsonOr(r.payload_json, {});
         const recon = jsonOr(r.recon_json, {});
         const session = jsonOr(r.session_json, {});
@@ -1218,6 +1244,42 @@ class Bridge {
       shm: size(`${this.file}-shm`),
       bytes: size(this.file) + size(`${this.file}-wal`) + size(`${this.file}-shm`),
     };
+  }
+
+  // Observer queue: one row per cohort (1/3/7/30 days) per review. The author
+  // session never checks its own bucket; only the anonymous observer does.
+  scheduleObserverChecks(itemId, alias, encid, cohortsDays, configTag) {
+    const t = now();
+    const days = (Array.isArray(cohortsDays) ? cohortsDays : [1, 3, 7, 30]).map(Number).filter(d => d > 0);
+    const ins = this.db.prepare('INSERT OR IGNORE INTO observer_checks(item_id,business_alias,review_encid,cohort_day,due_at,config_tag) VALUES (?,?,?,?,?,?)');
+    return this._tx(() => {
+      let added = 0;
+      for (const d of days) {
+        const r = ins.run(String(itemId), String(alias), String(encid), d, t + d * 86400000, configTag || null);
+        added += Number(r.changes || 0);
+      }
+      return added;
+    });
+  }
+
+  dueObserverChecks(limit = 50, at = now()) {
+    return this.db.prepare('SELECT * FROM observer_checks WHERE checked_at IS NULL AND due_at<=? ORDER BY due_at ASC LIMIT ?')
+      .all(Number(at), Math.max(1, Number(limit) || 50));
+  }
+
+  completeObserverCheck(id, { bucket, rawStatus }) {
+    this.db.prepare('UPDATE observer_checks SET checked_at=?, bucket=?, raw_status=? WHERE id=?')
+      .run(now(), String(bucket || 'unknown'), rawStatus == null ? null : String(rawStatus).slice(0, 200), Number(id));
+    return this.db.prepare('SELECT * FROM observer_checks WHERE id=?').get(Number(id));
+  }
+
+  observerStats() {
+    const rows = this.db.prepare('SELECT bucket, COUNT(*) n FROM observer_checks WHERE checked_at IS NOT NULL GROUP BY bucket').all();
+    const byBucket = {};
+    for (const r of rows) byBucket[r.bucket] = Number(r.n);
+    const pending = this.db.prepare('SELECT COUNT(*) n FROM observer_checks WHERE checked_at IS NULL').get();
+    const due = this.db.prepare('SELECT COUNT(*) n FROM observer_checks WHERE checked_at IS NULL AND due_at<=?').get(now());
+    return { total: Object.values(byBucket).reduce((a, b) => a + b, 0), byBucket, pending: Number(pending.n || 0), due: Number(due.n || 0) };
   }
 
   // Pause is a row in kv, not a file: one writer, one source of truth, and a

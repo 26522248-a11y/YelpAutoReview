@@ -8,6 +8,7 @@ const { now, truncate, sleep, withTimeout, Semaphore } = require('../core/util')
 const { PoolRegistry } = require('../net/pool');
 const { proxyToUrl } = require('../state/session');
 const { launchStagger, closeBrowserAndProfile, isCdpDisconnectError, killBrowserTree, profileDirOfChild } = require('../ops/chrome');
+const { createSeededRng } = require('../core/sample');
 
 const HOST = 'www.yelp.com';
 const DOC_VERIFY = 'b63898b6758757ed72037460fdc3aa902b09c4b2099947245537c2dd0c7cf34e';
@@ -374,7 +375,10 @@ class YelpAdapter {
   async _browseJourney(B, lane, sid, input, navMs) {
     const C = this.cfg.chrome || {};
     const steps = [];
-    const dwell = () => sleep(Math.max(0, Number(C.dwellMinMs || 2500)) + Math.floor(Math.random() * Math.max(1, Number(C.dwellMaxMs || 7000) - Number(C.dwellMinMs || 2500))));
+    const rng = createSeededRng(`journey:${input.id || input.alias || 'unknown'}`);
+    const minDwell = Math.max(0, Number(C.dwellMinMs || 2500));
+    const maxDwell = Math.max(minDwell + 1, Number(C.dwellMaxMs || 7000));
+    const dwell = () => sleep(rng.int(minDwell, maxDwell));
     const go = async url => {
       await withTimeout(B.send('Page.navigate', { url }, sid), navMs, CODES.TIMEOUT);
       const end = now() + navMs;
@@ -401,15 +405,141 @@ class YelpAdapter {
         const txt = document.body ? document.body.innerText : '';
         const open = (txt.match(/(\\d{1,2}(?::\\d{2})?\\s*(?:AM|PM)?\\s*[-–]\\s*\\d{1,2}(?::\\d{2})?\\s*(?:AM|PM)?)/i) || [])[1] || '';
         const btn = document.querySelector('[data-testid*="review" i], a[href*="writeareview"], button[aria-label*="review" i]');
-        return JSON.stringify({ tz, open, origin: btn ? 'biz-details-war-button' : '' , title: document.title || '' });
+        const cta = [...document.querySelectorAll('a,button,[role="button"]')].find(e => /write a review/i.test((e.textContent || '').trim()));
+        const ta = document.querySelector('textarea');
+        const ce = document.querySelector('[contenteditable="true"]');
+        return JSON.stringify({
+          tz, open, origin: (btn || cta) ? 'biz-details-war-button' : '', title: document.title || '',
+          form: { cta: !!cta, textarea: !!ta, editable: !!ce },
+        });
       })()`), 6000, CODES.TIMEOUT).catch(() => null);
       let info = {};
       try { info = probe ? JSON.parse(probe) : {}; } catch (e) { info = {}; }
       steps.push('dwell');
-      return { ok: true, steps, tz: info.tz || null, origin: info.origin || null, hours: info.open || null, title: info.title || null };
+      return {
+        ok: true, steps, tz: info.tz || null, origin: info.origin || null,
+        hours: info.open || null, title: info.title || null, form: info.form || null,
+      };
     } catch (e) {
       return { ok: false, steps, error: String((e && e.message) || e).slice(0, 120) };
     }
+  }
+
+  // Drive the real form: click the CTA, pick stars, type into the editor, click
+  // submit, and read the captured CreateReview response. Returns null-ish on any
+  // missing element so the caller can fall back to the in-page fetch.
+  async _submitViaDom(B, lane, input, timeoutMs) {
+    const rng = createSeededRng(`dom:${input.id || input.alias || 'unknown'}`);
+    const rating = Math.max(1, Math.min(5, Number(input.rating) || 5));
+    // Install a fetch hook before submit so the page reports its own response.
+    await B.ev(lane, `(() => {
+      if (window.__reviewHooked) return true;
+      window.__reviewHooked = true;
+      const orig = window.fetch;
+      window.fetch = async function (...args) {
+        const res = await orig.apply(this, args);
+        try {
+          const url = String(args[0] && args[0].url ? args[0].url : args[0]);
+          if (url.indexOf('/gql/batch') >= 0) {
+            const body = await res.clone().text();
+            window.__reviewResult = { status: res.status, body };
+          }
+        } catch (e) {}
+        return res;
+      };
+      return true;
+    })()`).catch(() => {});
+
+    const cta = await B.ev(lane, `(() => {
+      const el = [...document.querySelectorAll('a,button,[role="button"]')].find(e => /write a review/i.test((e.textContent || '').trim()));
+      if (!el) return 'missing';
+      el.click();
+      return 'clicked';
+    })()`).catch(() => 'error');
+    if (cta !== 'clicked') return { ok: false, error: 'cta_' + cta };
+
+    let ready = false;
+    for (let i = 0; i < 12 && !ready; i++) {
+      await sleep(300 + rng.int(0, 300));
+      const probe = await B.ev(lane, `JSON.stringify({t:!!document.querySelector('textarea'), c:!!document.querySelector('[contenteditable="true"]')})`).catch(() => null);
+      try { const p = JSON.parse(probe || '{}'); ready = !!(p.t || p.c); } catch (e) { ready = false; }
+    }
+    if (!ready) return { ok: false, error: 'editor_missing' };
+
+    await B.ev(lane, `(() => {
+      const re = new RegExp(String(${rating}) + '\\\\s*star', 'i');
+      const el = [...document.querySelectorAll('[aria-label],[data-testid]')].find(e => re.test((e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('data-testid') || '')));
+      if (!el) return false;
+      el.scrollIntoView({ block: 'center' });
+      el.click();
+      return true;
+    })()`).catch(() => false);
+    await sleep(200 + rng.int(0, 400));
+
+    const focused = await B.ev(lane, `(() => {
+      const el = document.querySelector('textarea') || document.querySelector('[contenteditable="true"]');
+      if (!el) return false;
+      el.focus();
+      return true;
+    })()`).catch(() => false);
+    if (!focused) return { ok: false, error: 'editor_focus_failed' };
+
+    const text = String(input.comment || '');
+    for (let i = 0; i < text.length; i += 70) {
+      const chunk = text.slice(i, i + 70);
+      // eslint-disable-next-line no-await-in-loop
+      await B.send('Input.insertText', { text: chunk }).catch(() => {});
+      // eslint-disable-next-line no-await-in-loop
+      await sleep(40 + rng.int(0, 120));
+    }
+
+    const submitted = await B.ev(lane, `(() => {
+      const re = /(post review|submit review|submit)/i;
+      const el = [...document.querySelectorAll('button,[role="button"]')].find(e => re.test((e.textContent || '').trim()) && !e.disabled);
+      if (!el) return false;
+      el.click();
+      return true;
+    })()`).catch(() => false);
+    if (!submitted) return { ok: false, error: 'submit_missing' };
+
+    const end = now() + Math.max(5000, Number(timeoutMs || 30000));
+    while (now() < end) {
+      // eslint-disable-next-line no-await-in-loop
+      const raw = await B.ev(lane, 'window.__reviewResult ? JSON.stringify(window.__reviewResult) : null').catch(() => null);
+      if (raw) {
+        let out = null;
+        try { out = JSON.parse(raw); } catch (e) { out = null; }
+        if (out && out.status) {
+          let json = null;
+          try { json = JSON.parse(out.body); } catch (e) { json = null; }
+          if (json) return { ok: true, status: out.status, body: out.body, json };
+        }
+      }
+      // eslint-disable-next-line no-await-in-loop
+      await sleep(250);
+    }
+    return { ok: false, error: 'no_response' };
+  }
+
+  // G1 entry point: run the whole journey on a real Chrome profile and stop
+  // before the submit click. Used by `act --dry-run` with browser transport.
+  async previewJourney(ctx, job) {
+    const input = {
+      ...this._createInput(job),
+      alias: job.alias || null,
+      city: job.city || null,
+      ts: job.ts,
+      id: job.id,
+      profileDir: job.profileDir || null,
+      locale: job.locale || 'en-US',
+      tz: job.tz || null,
+      dryRun: true,
+    };
+    return this.browserSem.use(() => withTimeout(
+      this._createInBrowser(ctx, input),
+      Number(this.cfg.timeouts.browserCreateMs || 90000),
+      CODES.TIMEOUT,
+    ));
   }
 
   _impit(ctx) {
@@ -496,9 +626,10 @@ class YelpAdapter {
       const opening = openBrowser({
         proxy: ctx.proxy(),
         cacheDir: require('path').join(this.cfg.cacheDir, 'farm'),
-        // Real visitor profile: images/fonts/media load. A review submitted
-        // from a page that rendered zero assets has no telemetry behind it.
-        assets: C.loadAssets !== false,
+        // Persistent profile: the same user-data-dir across recon and action.
+        profileDir: input.profileDir || undefined,
+        // Real visitor profile: images/fonts/media load for every session.
+        assets: true,
       });
       try {
         B = await withTimeout(opening, cdpConnectMs, CODES.TIMEOUT);
@@ -516,7 +647,7 @@ class YelpAdapter {
       const sid = attached && attached.result && attached.result.sessionId;
       if (!sid) throw new AppError(CODES.NETWORK_TIMEOUT, 'browser: cannot attach to page');
       const lane = { sid };
-      await withTimeout(setupTab(B, lane, { tz: ctx.tz || this.cfg.recon.defaultTz, locale: 'en-US', assets: C.loadAssets !== false }), cdpNavMs, CODES.TIMEOUT);
+      await withTimeout(setupTab(B, lane, { tz: input.tz || ctx.tz || null, locale: input.locale || 'en-US', assets: true }), cdpNavMs, CODES.TIMEOUT);
       for (const c of ctx.cookies || []) {
         try {
           await withTimeout(B.send('Network.setCookie', {
@@ -553,7 +684,19 @@ class YelpAdapter {
         if (journey.origin) origin = journey.origin;
         if (journey.tz && !input.timeVisited) input.timeVisited = timeVisitedFor(input.ts, journey.tz, input.id);
       }
+      if (input.dryRun) {
+        return {
+          status: 0, verdict: 'preview', encid: null, shape: { preview: true }, journey,
+          preview: { origin, tz: journey.tz || null, form: journey.form || null },
+        };
+      }
+
+      // Prefer a real DOM submission (click, type, submit) and fall back to the
+      // in-page fetch only when the form cannot be driven. The response is
+      // captured by the page hook installed in _submitViaDom.
       const payloadInput = { ...input, reviewOrigin: origin };
+      const dom = await this._submitViaDom(B, lane, payloadInput, cdpCreateMs).catch(e => ({ error: String((e && e.message) || e).slice(0, 120) }));
+      if (dom && dom.ok) return { ...this._classify(dom.status, dom.body, false, dom.json), journey, mode: 'dom' };
 
       const payload = JSON.stringify([{
         operationName: 'CreateReview',
@@ -575,7 +718,7 @@ class YelpAdapter {
           missing: ['json body', '0.data.createReview', '0.errors'],
         });
       }
-      return { ...this._classify(out.s, out.b, false, json), journey };
+      return { ...this._classify(out.s, out.b, false, json), journey, mode: 'fetch', domError: dom && dom.error ? dom.error : null };
     } catch (e) {
       if (isCdpDisconnectError(e)) {
         if (B && B.chrome && B.chrome.pid) killBrowserTree(B.chrome.pid);
@@ -586,6 +729,7 @@ class YelpAdapter {
       if (B) {
         await closeBrowserAndProfile(B, {
           dir: udd,
+          keep: !!input.profileDir,
           retries: C.profileDeleteRetries,
           delayMs: C.profileDeleteDelayMs,
           log: this.log,
@@ -594,7 +738,7 @@ class YelpAdapter {
     }
   }
 
-  async login({ email, pass, proxy, tz }) {
+  async login({ email, pass, proxy, tz, locale, profileDir, keepBrowser }) {
     let loginFarm;
     try {
       ({ loginFarm } = require('../../../pipeline/lib/loginfarm'));
@@ -615,10 +759,14 @@ class YelpAdapter {
       cacheDir: require('path').join(this.cfg.cacheDir, 'farm'),
       ip: proxy && proxy.key,
       profile: true,
+      locale: locale || 'en-US',
+      profileDir: profileDir || undefined,
+      assets: true,
+      keepBrowser: !!keepBrowser,
       onRow: row => rows.push(row),
     });
     const row = rows[0] || { state: 'unknowable', body: 'login farm produced no row' };
-    return { row, stats: res && res.stats, ms: now() - started };
+    return { row, stats: res && res.stats, browser: res && res.browser ? res.browser : null, ms: now() - started };
   }
 
   async probe(proxyUrl) {

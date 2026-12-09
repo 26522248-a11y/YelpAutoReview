@@ -21,6 +21,9 @@ const { CoReviewGraph } = require('../analytics/graph');
 const { ContentAuditor } = require('../content/style');
 const { PreflightGuard } = require('../content/guard');
 const { EffortLedger, PACKAGES } = require('../core/governance');
+const { Observer } = require('../engines/observer');
+const path = require('path');
+const { sha1 } = require('../core/util');
 
 function ok(summary, data, next) {
   return { ok: true, code: CODES.OK, exit: EXIT.OK, summary, data, next: next || [] };
@@ -84,11 +87,27 @@ function cmdIdentity(ctx) {
     if (!Object.keys(patch).length) bad('identity --action pin needs at least one of --city --ip --asn --tier --age --reviews --hidden --social --verified');
     if (patch.city) {
       const { deriveProfile } = require('../core/geo');
-      const p = deriveProfile({ city: patch.city, fallbackTz: ctx.cfg.recon.defaultTz });
-      patch.city = p.city; patch.tz = p.tz; patch.lat = p.lat; patch.lon = p.lon;
+      const p = deriveProfile({ city: patch.city });
+      if (!p.confident) bad(`unknown metro: ${patch.city}`);
+      patch.city = p.city; patch.tz = f.tz || p.tz; patch.lat = p.lat; patch.lon = p.lon;
     }
     const row = s.update(f.email, patch);
-    return ok({ email: f.email, tier: `T${row.tier}`, city: row.home_city, tz: row.home_tz }, { identity: row }, ['node agent/bin/cli.js identity --action show --email ' + f.email + ' --json']);
+
+    // The action path reads accounts (city/tz/locale/sticky_proxy_id/profile_dir),
+    // not account_identity. Pin both so seed/recon/guard agree.
+    const accountPatch = { email: f.email };
+    if (patch.city) accountPatch.city = patch.city;
+    if (patch.tz) accountPatch.tz = patch.tz;
+    if (f.proxy) accountPatch.stickyProxyId = f.proxy;
+    if (f.age != null) accountPatch.ageDays = f.age;
+    if (f.hidden != null) accountPatch.hiddenRate = f.hidden;
+    accountPatch.profileDir = path.join(ctx.cfg.profiles.dir, sha1(f.email));
+    const acc = ctx.bridge.upsertAccount(accountPatch);
+    return ok(
+      { email: f.email, tier: `T${row.tier}`, city: acc.city, tz: acc.tz, proxy: acc.sticky_proxy_id ? String(acc.sticky_proxy_id).replace(/:[^:]+$/, ':***') : null },
+      { identity: row, account: { email: acc.email, city: acc.city, tz: acc.tz, stickyProxyId: acc.sticky_proxy_id, profileDir: acc.profile_dir } },
+      ['node agent/bin/cli.js identity --action show --email ' + f.email + ' --json'],
+    );
   }
 
   if (action === 'import') {
@@ -319,4 +338,30 @@ function cmdGuard(ctx) {
   return ok({ checks: sum.total, blocked: sum.blocked }, sum);
 }
 
-module.exports = { cmdIdentity, cmdBaseline, cmdGraph, cmdContent, cmdPostcare, cmdEffort, cmdGate, cmdGuard };
+function cmdObserve(ctx) {
+  const f = ctx.args.flags;
+  const obs = new Observer({ cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log });
+  try {
+    if (f.enrich) {
+      if (f.alias) {
+        const r = obs.enrichTarget(f.alias);
+        return r.then(row => ok({ alias: row.alias, complete: row.complete, city: row.city }, row,
+          ['node agent/bin/cli.js observe --verify --limit 50 --json']));
+      }
+      return obs.enrichPending(f.limit || 10).then(rows => {
+        const complete = rows.filter(r => r.complete).length;
+        return ok({ enriched: rows.length, complete }, { rows }, ['node agent/bin/cli.js seed --dry-run --json']);
+      });
+    }
+    if (f.verify) {
+      return obs.runDueChecks(f.limit || 50).then(r => ok(r, r, ['node agent/bin/cli.js observe --verify --limit 50 --json']));
+    }
+    const st = ctx.bridge.observerStats();
+    return ok(st, st, ['node agent/bin/cli.js observe --enrich --limit 10 --json', 'node agent/bin/cli.js observe --verify --limit 50 --json']);
+  } finally {
+    // Observer.close is safe even when init() was never reached.
+    setImmediate(() => { try { obs.close(); } catch (e) { /* ignore */ } });
+  }
+}
+
+module.exports = { cmdIdentity, cmdBaseline, cmdGraph, cmdContent, cmdPostcare, cmdEffort, cmdGate, cmdGuard, cmdObserve };

@@ -57,7 +57,10 @@ async function openBrowser(o = {}) {
   }
   if (!rl) throw new Error('relay listen fail');
   const CP = LP + 1;
-  const udd = path.join(os.tmpdir(), 'yfarm-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5));
+  const udd = o.profileDir
+    ? path.resolve(o.profileDir)
+    : path.join(os.tmpdir(), 'yfarm-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5));
+  try { fs.mkdirSync(udd, { recursive: true }); } catch (e) {}
   const CDD = o.cacheDir || path.join(os.tmpdir(), 'yelp-cache', 'farm');
   try { fs.mkdirSync(CDD, { recursive: true }); } catch (e) {}
   const flags = [
@@ -65,7 +68,7 @@ async function openBrowser(o = {}) {
     '--window-size=1000,780', '--lang=en-US', '--user-data-dir=' + udd,
     '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
     '--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,Prerender2,SpeculationRulesPrefetch',
-    ...(o.assets === true ? [] : ['--blink-settings=imagesEnabled=false', '--disable-remote-fonts']),
+    ...(o.assets === false ? ['--blink-settings=imagesEnabled=false', '--disable-remote-fonts'] : []),
     '--disk-cache-dir=' + CDD, '--disk-cache-size=' + (64 * 1024 * 1024), '--media-cache-size=1',
     '--proxy-server=http://127.0.0.1:' + LP, '--remote-debugging-port=' + CP, 'about:blank',
   ];
@@ -184,7 +187,7 @@ async function setupTab(B, lane, o) {
   // media load normally, only ad/analytics hosts are blocked. Login farm keeps
   // the bandwidth-saving profile (assets false) because the captcha flow never
   // renders them anyway.
-  if (o.assets !== true) {
+  if (o.assets === false) {
     try {
       await B.sendS(lane, 'Fetch.enable', { patterns: [
         { urlPattern: '*', resourceType: 'Image', requestStage: 'Request' },
@@ -193,7 +196,9 @@ async function setupTab(B, lane, o) {
       ] });
     } catch (e) {}
   }
-  try { await B.sendS(lane, 'Network.setBlockedURLs', { urls: require('../../autoreview/runner/bw-blocklist') }); } catch (e) {}
+  if (o.assets === false) {
+    try { await B.sendS(lane, 'Network.setBlockedURLs', { urls: require('../../autoreview/runner/bw-blocklist') }); } catch (e) {}
+  }
 }
 
 async function hydrate(B, lane, rounds = 3) {
@@ -282,7 +287,7 @@ async function loginFarm(o = {}) {
   const onRow = typeof o.onRow === 'function' ? o.onRow : null;
   const log = typeof o.log === 'function' ? o.log : () => {};
   const t0 = Date.now();
-  const B = await openBrowser({ proxy: o.proxy, cacheDir: o.cacheDir });
+  const B = await openBrowser({ proxy: o.proxy, cacheDir: o.cacheDir, profileDir: o.profileDir, assets: o.assets !== false });
   const rows = [];
   const waiters = [];
   let posted = 0, success = 0, link = 0, bad = 0, tokfail = 0, aborted = null;
@@ -300,7 +305,7 @@ async function loginFarm(o = {}) {
       const a = lane.tid && await B.send('Target.attachToTarget', { targetId: lane.tid, flatten: true });
       lane.sid = a && a.result && a.result.sessionId;
       if (!lane.sid) lane.dark = true;
-      else await setupTab(B, lane, { tz, locale });
+      else await setupTab(B, lane, { tz, locale, assets: o.assets !== false });
     }
     // Lane 0 hydrate trước để phát hiện DataDome sớm, các lane còn lại song song.
     const ok0 = await hydrate(B, lanes[0], 3);
@@ -381,14 +386,14 @@ async function loginFarm(o = {}) {
     await Promise.all(active.map(laneLoop));
     if (waiters.length) await Promise.allSettled(waiters);
   } finally {
-    B.close();
+    if (!o.keepBrowser) B.close();
   }
   const summary = {
     n: accounts.length, posted, success, link, bad, tokfail, aborted,
     ms: Date.now() - t0, rows: rows.length,
     perMin: posted ? +(posted / ((Date.now() - t0) / 60000)).toFixed(1) : 0,
   };
-  return { rows, stats: summary };
+  return { rows, stats: summary, browser: o.keepBrowser ? B : null };
 }
 
 // Tạo review ngay trong page đang login (cùng cookie/IP) — fallback đáng tin nhất.

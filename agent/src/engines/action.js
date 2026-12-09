@@ -56,28 +56,6 @@ class ActionEngine {
     } catch (e) { /* reporting is best effort */ }
   }
 
-  async _precheck(item, ctx) {
-    const known = [];
-    if (item.result && item.result.encid) known.push(item.result.encid);
-    if (known.length) {
-      const list = await withTimeout(this.adapter.verify(item.target, known, ctx), this.cfg.timeouts.precheckMs, CODES.NETWORK_TIMEOUT);
-      if (!Array.isArray(list)) throw new DriftError('verify response is not an array', { stage: 'action', missing: ['verify[]'] });
-      const live = list.find(x => x && x.state === 'recommended');
-      if (live) return { done: true, encid: live.encid || null, verdict: 'already' };
-    }
-    // Platform-side check: only on items that may have been sent before
-    // (retry/recovered lease/dry-run), not on every fresh create. This keeps
-    // the hot path at 1 request instead of 2 extra HTML GETs.
-    const risky = !!item.result
-      || Number(item.attempts_action || 0) > 1
-      || ['LEASE_EXPIRED', 'NETWORK_TIMEOUT', 'RATE_LIMITED', 'SESSION_EXPIRED', 'PROXY_DEAD'].includes(String(item.error_code || ''));
-    if (!risky) return { done: false };
-    const mine = await withTimeout(this.adapter.listMyReviews(ctx), this.cfg.timeouts.precheckMs, CODES.NETWORK_TIMEOUT);
-    const hit = (Array.isArray(mine) ? mine : []).find(x => x && x.alias === item.target && x.encid);
-    if (hit) return { done: true, encid: hit.encid, verdict: 'already' };
-    return { done: false };
-  }
-
   async _pace(item, ctx) {
     const a = this.cfg.action;
     const accountWait = this.bridge.accountCooldownWait(item.account, a.accountCooldownMs, 0);
@@ -111,6 +89,16 @@ class ActionEngine {
     } catch (e) { /* never fail an action for stats */ }
   }
 
+  // Four cohort checks per review, executed later by the anonymous observer.
+  _scheduleObserver(item, encid) {
+    try {
+      if (!encid) return;
+      const counts = this.cfg.observer && this.cfg.observer.cohortsDays ? this.cfg.observer.cohortsDays : [1, 3, 7, 30];
+      const tag = `${this.cfg.adapters.actionTransport || 'impit'}|${item.account}`;
+      this.bridge.scheduleObserverChecks(item.id, item.target, encid, counts, tag);
+    } catch (e) { /* scheduling must never fail an action */ }
+  }
+
   async tick(owner, opts = {}) {
     const t0 = now();
     const item = this.bridge.claim('action', owner, this.filter);
@@ -128,16 +116,30 @@ class ActionEngine {
         return { id: item.id, state: 'NEW', code: CODES.SESSION_EXPIRED, ms: now() - t0, mutated: false };
       }
 
-      // 1) Read-only idempotency check when we know a previous review id.
-      const pre = await this._precheck(item, ctx);
-      if (pre.done) {
-        this.bridge.completeAction(item.id, { verdict: 'already', encid: pre.encid, status: 200, precheck: true, simulated: simulate });
-        this.bridge.touchAccountAction(item.account);
-        this.log.info('action_already', { id: item.id, account: item.account });
-        return { id: item.id, state: 'ACTION_DONE', code: CODES.OK, verdict: 'already', ms: now() - t0, mutated: false };
+      // 2) Dry-run: mutate nothing, persist the plan but keep the item ready.
+      if (simulate && this.cfg.adapters.actionTransport === 'browser' && this.adapter.previewJourney) {
+        const payload = item.payload || {};
+        const acc = this.bridge.getAccount(item.account) || {};
+        const preview = await this.adapter.previewJourney(ctx, {
+          biz: payload.biz || (item.recon && item.recon.biz),
+          rating: payload.rating || 5,
+          text: payload.text || '',
+          ts: payload.ts,
+          id: item.id,
+          alias: item.target,
+          tz: acc.tz || payload.tz || null,
+          locale: acc.locale || 'en-US',
+          city: acc.city || null,
+          profileDir: acc.profile_dir || null,
+        });
+        this.bridge.simulateAction(item.id, {
+          verdict: 'preview', encid: null, status: 0, simulated: true,
+          planned: { alias: item.target, preview },
+        });
+        this.log.info('action_preview', { id: item.id, account: item.account, journey: preview && preview.journey ? preview.journey.ok : false });
+        return { id: item.id, state: 'RECON_PASSED', code: CODES.OK, verdict: 'preview', simulated: true, ms: now() - t0, mutated: false };
       }
 
-      // 2) Dry-run: mutate nothing, persist the plan but keep the item ready.
       if (simulate) {
         const payload = item.payload || {};
         this.bridge.simulateAction(item.id, {
@@ -155,13 +157,17 @@ class ActionEngine {
 
       // 3) Real mutation, hard timeout, then strict shape validation.
       const payload = item.payload || {};
+      const acc = this.bridge.getAccount(item.account) || {};
+      const target = this.bridge.getTarget(item.target) || {};
       const job = {
         biz: payload.biz || (item.recon && item.recon.biz),
         rating: payload.rating || (item.recon && item.recon.rating) || 5,
         text: payload.text || (item.recon && item.recon.text) || '',
         ts: payload.ts || undefined,
-        tz: payload.tz || null,
-        city: payload.city || null,
+        tz: acc.tz || payload.tz || null,
+        locale: acc.locale || 'en-US',
+        city: acc.city || target.city || payload.city || null,
+        profileDir: acc.profile_dir || null,
         alias: item.target,
         id: item.id,
         reviewOrigin: payload.reviewOrigin || null,
@@ -241,9 +247,10 @@ class ActionEngine {
         }
         const result = { verdict: res.verdict, encid: res.encid, reviewId: res.encid, status: res.status, code: res.code || null, shape: res.shape };
         if (res.journey) result.shape = { ...(result.shape || {}), journey: res.journey };
-        this.bridge.completeAction(item.id, result);
+        this.bridge.completeAction(item.id, result, { outbox: !!(this.cfg.legacyOutbox && this.cfg.legacyOutbox.enabled === true) });
         this._bumpAccount(item, res.verdict === 'created');
         this.bridge.touchAccountAction(item.account);
+        this._scheduleObserver(item, res.encid);
         this._reportProxy(ctx, true, String(res.status));
         this.log.info('action_done', { id: item.id, account: item.account, alias: item.target, verdict: res.verdict, encid: res.encid });
         return { id: item.id, state: 'ACTION_DONE', code: CODES.OK, verdict: res.verdict, ms: now() - t0, mutated: true };

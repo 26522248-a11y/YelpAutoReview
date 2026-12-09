@@ -53,14 +53,18 @@ function createRuntime(cfg, deps = {}) {
     return createYelpAdapter({ cfg, log });
   });
 
+  const browserSessions = deps.browserSessions || new Map();
+
   const runtime = {
-    cfg, log, bridge, forensics, proxies,
+    cfg, log, bridge, forensics, proxies, browserSessions,
     identity, baseline, graph, content, guard, adapterFactory,
 
     reconEngine(adapter, opts = {}) {
       return new ReconEngine({
         cfg, bridge, adapter, proxies, forensics, log,
         loginSemaphore: opts.loginSemaphore || null,
+        keepBrowser: !!opts.keepBrowser,
+        browserSessions,
         offline: !!cfg.offline,
         filter: opts.filter || {},
         signal: opts.signal || null,
@@ -75,6 +79,11 @@ function createRuntime(cfg, deps = {}) {
         signal: opts.signal || null,
         identity, baseline, graph, content, guard,
       });
+    },
+
+    closeBrowsers() {
+      for (const b of browserSessions.values()) { try { b.close(); } catch (e) { /* ignore */ } }
+      browserSessions.clear();
     },
 
     close() {

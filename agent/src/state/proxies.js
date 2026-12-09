@@ -101,6 +101,18 @@ class ProxyPool {
 
   all() { return this.items.slice(); }
 
+  // Sticky lookup: an account pins host:port (or full key) and must always exit
+  // through that proxy. Returns null when the pinned proxy is gone.
+  byId(id) {
+    if (!id) return null;
+    const raw = String(id);
+    const exact = this.items.find(px => px.key === raw || `${px.host}:${px.port}` === raw);
+    if (exact) return exact;
+    const [host, port] = raw.split(':');
+    if (!host) return null;
+    return this.items.find(px => px.host === host && (!port || Number(px.port) === Number(port))) || null;
+  }
+
   alive() {
     const t = now();
     return this.items.filter(px => {

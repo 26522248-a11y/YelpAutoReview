@@ -58,6 +58,7 @@ class SessionContext {
     this.user_agent = o.user_agent || '';
     this.cookies = (Array.isArray(o.cookies) ? o.cookies : []).filter(c => c && c.name).map(normCookie);
     this.tz = o.tz || '';
+    this.locale = o.locale || 'en-US';
     this.ip = o.ip || '';
     this.fingerprint = o.fingerprint || null;
     this.created_at = Number(o.created_at || now());
@@ -73,6 +74,7 @@ class SessionContext {
       user_agent: s.ua || meta.ua || '',
       cookies: s.cookies,
       tz: s.tz || meta.tz || '',
+      locale: s.locale || meta.locale || 'en-US',
       ip: s.ip || meta.ip || '',
       fingerprint: meta.fingerprint || null,
       created_at: now(),
@@ -109,6 +111,7 @@ class SessionContext {
       cookies: this.cookies,
       ua: this.user_agent,
       tz: this.tz,
+      locale: this.locale,
       ip: this.ip,
       savedAt: new Date(this.created_at).toISOString(),
     };
@@ -153,6 +156,7 @@ class SessionContext {
       cookies: this.cookies.length,
       hasAuth: hasAuthCookie(this.cookies),
       tz: this.tz || null,
+      locale: this.locale || null,
       ua: this.user_agent ? String(this.user_agent).slice(0, 40) : null,
       createdAt: new Date(this.created_at).toISOString(),
       expiresAt: new Date(this.expires_at).toISOString(),
@@ -167,6 +171,7 @@ class SessionContext {
       user_agent: this.user_agent,
       cookies: this.cookies,
       tz: this.tz,
+      locale: this.locale,
       ip: this.ip,
       fingerprint: this.fingerprint,
       created_at: this.created_at,

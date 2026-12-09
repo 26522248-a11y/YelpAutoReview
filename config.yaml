@@ -65,7 +65,6 @@ agent:
     profileDeleteRetries: 3
     profileDeleteDelayMs: 250
     journey: true                   # search -> biz page -> dwell -> mutation
-    loadAssets: true                # render images/fonts in browser sessions
     dwellMinMs: 2500
     dwellMaxMs: 7000
     preSubmitMs: 400
@@ -148,7 +147,7 @@ agent:
     yelpHost: www.yelp.com
     protocol: auto                  # auto | h1 | h2
     fingerprint: chrome             # chrome | node
-    actionTransport: impit          # impit (debug) | http | browser (phase 2 default)
+    actionTransport: browser        # browser (default) | impit (debug) | http
     maxBodyBytes: 4194304
     reviewOrigin: biz-details-war-button
 

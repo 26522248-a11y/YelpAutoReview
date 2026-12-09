@@ -157,6 +157,7 @@ class Orchestrator {
           const engine = kind === 'recon'
             ? this.runtime.reconEngine(adapter, {
               loginSemaphore: this.loginSem, filter: opts.filter, signal: this.signal,
+              keepBrowser: this.cfg.adapters.actionTransport === 'browser' && !!opts.keepBrowser,
             })
             : this.runtime.actionEngine(adapter, {
               filter: opts.filter, signal: this.signal,
@@ -301,6 +302,7 @@ class Orchestrator {
       await Promise.all(loops);
     } finally {
       clearInterval(sweep); clearInterval(progress); clearInterval(watch);
+      try { this.runtime.closeBrowsers(); } catch (e) { /* ignore */ }
       if (unregisterSweep) unregisterSweep();
       if (unregisterProgress) unregisterProgress();
       if (unregisterWatch) unregisterWatch();

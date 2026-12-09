@@ -206,7 +206,9 @@ async function closeBrowserAndProfile(browser, opts = {}) {
   if (pid) killBrowserTree(pid);
   try { if (browser && typeof browser.close === 'function') browser.close(); } catch (e) { /* already closed */ }
   const dir = opts.dir || profileDirOfChild(browser && browser.chrome);
-  if (dir) await removeProfileDir(dir, opts);
+  // Persistent profiles survive the session on purpose; only throwaway farm
+  // profiles are deleted.
+  if (dir && !opts.keep) await removeProfileDir(dir, opts);
   return dir;
 }
 

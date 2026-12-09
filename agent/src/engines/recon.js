@@ -1,12 +1,19 @@
 'use strict';
 // Recon engine (producer). Read-only against the platform: validate/login a
-// session, resolve the target, freeze a SessionContext. It never posts reviews.
+// session, resolve the target from the enriched `targets` row, freeze a
+// SessionContext. It never posts reviews and never queries review buckets — the
+// observer owns those reads.
+//
+// Geo is a precondition, not a guess: an account without city/tz/sticky proxy is
+// refused (ACCOUNT_GEO_UNPINNED) and a target without biz/city/hours is refused
+// (TARGET_NOT_ENRICHED). Both are permanent, so the item quarantines instead of
+// spinning.
 
 const { SessionContext } = require('../state/session');
 const { classifyError, DriftError, AppError, CODES } = require('../core/errors');
 const { assertRecon } = require('../core/schema');
-const { withTimeout, backoffMs, now, truncate } = require('../core/util');
-const { proxyToUrl } = require('../state/session');
+const { withTimeout, backoffMs, now, truncate, sha1 } = require('../core/util');
+const path = require('path');
 
 function accountClass(profile) {
   if (!profile) return null;
@@ -17,7 +24,7 @@ function accountClass(profile) {
 }
 
 class ReconEngine {
-  constructor(opts) {
+  constructor(opts = {}) {
     this.cfg = opts.cfg;
     this.bridge = opts.bridge;
     this.adapter = opts.adapter;
@@ -28,11 +35,32 @@ class ReconEngine {
     this.offline = !!opts.offline;
     this.filter = opts.filter || {};
     this.signal = opts.signal || null;
+    this.keepBrowser = !!opts.keepBrowser;
+    this.browserSessions = opts.browserSessions || null;
   }
 
-  _proxyFor() {
+  _profileDir(acc) {
+    if (acc.profile_dir) return acc.profile_dir;
+    const dir = path.join(this.cfg.profiles.dir, sha1(acc.email));
+    this.bridge.upsertAccount({ email: acc.email, profileDir: dir });
+    return dir;
+  }
+
+  _proxyFor(acc) {
     if (this.offline) return null;
-    return this.proxies.pick({ ttl: this.cfg.recon.proxyTtlSec, city: this.cfg.recon.city || '' });
+    if (acc && acc.sticky_proxy_id) {
+      const pinned = this.proxies.byId(acc.sticky_proxy_id);
+      if (!pinned) throw new AppError(CODES.PROXY_EXHAUSTED, `pinned proxy missing: ${acc.sticky_proxy_id}`, {
+        hint: 'Restore the proxy in proxies.txt or re-pin the account with identity pin --proxy.',
+      });
+      return { ...pinned, key: pinned.key };
+    }
+    const px = this.proxies.pick({ ttl: this.cfg.recon.proxyTtlSec });
+    if (!px) throw new AppError(CODES.PROXY_EXHAUSTED, 'proxy pool is empty');
+    // First successful pick becomes the account's home exit.
+    this.bridge.upsertAccount({ email: acc.email, stickyProxyId: `${px.host}:${px.port}` });
+    acc.sticky_proxy_id = `${px.host}:${px.port}`;
+    return px;
   }
 
   async _loadAccount(item) {
@@ -45,40 +73,48 @@ class ReconEngine {
       throw new AppError(CODES.NEEDS_EMAIL, 'account requires email confirmation');
     }
     if (!acc.pass) throw new AppError(CODES.CONFIG_ERROR, 'account has no password');
+    if (!acc.city || !acc.tz || !acc.sticky_proxy_id) {
+      throw new AppError(CODES.ACCOUNT_GEO_UNPINNED, `account ${acc.email} is missing city/tz/sticky_proxy_id`, {
+        hint: 'Run: node agent/bin/cli.js identity --action pin --email <e> --city "<city>" --proxy <host:port>',
+      });
+    }
     return acc;
   }
 
   async _session(acc) {
-    const proxy = this._proxyFor();
-    if (!this.offline && !proxy) throw new AppError(CODES.PROXY_EXHAUSTED, 'proxy pool is empty');
+    const proxy = this._proxyFor(acc);
+    const profileDir = this._profileDir(acc);
 
     // 1) Reuse a stored session, but only on the proxy it was minted on.
     const stored = SessionContext.fromStored(acc.session, null);
     if (stored && !stored.expired()) {
-      try {
-        const chk = await withTimeout(this.adapter.validateSession(stored), this.cfg.timeouts.profileMs, CODES.NETWORK_TIMEOUT);
-        if (chk && chk.ok) return { ctx: stored, profile: chk.profile, proxy, reused: true };
-        this.log.info('session_rejected', { account: acc.email });
-      } catch (e) {
-        const info = classifyError(e);
-        if (info.code === CODES.SESSION_EXPIRED || info.code === CODES.AUTH_INVALID) {
-          this.log.info('session_invalid', { account: acc.email, code: info.code });
-        } else if (info.code === CODES.PROXY_DEAD) {
-          // Stored session was minted on a dead IP. Discard it; login fresh below.
-          this.bridge.upsertAccount({ email: acc.email, session: null, state: 'new' });
-          this.proxies && proxy && this.proxies.report(proxy, false, '407');
-          this.log.warn('session_proxy_dead', { account: acc.email });
-        } else {
-          throw e;
+      const sameExit = !stored.proxy_url || stored.proxy_url === 'direct://'
+        || !proxy || String(stored.proxy_url).includes(`${proxy.host}:${proxy.port}`);
+      if (sameExit) {
+        try {
+          const chk = await withTimeout(this.adapter.validateSession(stored), this.cfg.timeouts.profileMs, CODES.NETWORK_TIMEOUT);
+          if (chk && chk.ok) return { ctx: stored, profile: chk.profile, proxy, reused: true, browser: null };
+          this.log.info('session_rejected', { account: acc.email });
+        } catch (e) {
+          const info = classifyError(e);
+          if (info.code === CODES.PROXY_DEAD) {
+            this.bridge.upsertAccount({ email: acc.email, session: null, state: 'new' });
+            this.proxies && proxy && this.proxies.report(proxy, false, '407');
+            this.log.warn('session_proxy_dead', { account: acc.email });
+          } else if (![CODES.SESSION_EXPIRED, CODES.AUTH_INVALID].includes(info.code)) {
+            throw e;
+          }
         }
       }
     }
 
     // 2) Cold login through the login farm (headful Chrome, one lane).
-    const fresh = this._proxyFor();
-    if (!this.offline && !fresh) throw new AppError(CODES.PROXY_EXHAUSTED, 'proxy pool is empty');
     const run = () => withTimeout(
-      this.adapter.login({ email: acc.email, pass: acc.pass, proxy: fresh, tz: this.cfg.recon.defaultTz }),
+      this.adapter.login({
+        email: acc.email, pass: acc.pass, proxy,
+        tz: acc.tz, locale: acc.locale, profileDir,
+        keepBrowser: this.keepBrowser,
+      }),
       this.cfg.timeouts.loginMs,
       CODES.NETWORK_TIMEOUT,
     );
@@ -91,20 +127,19 @@ class ReconEngine {
         throw new AppError(CODES.ACCOUNT_BANNED, `login rejected: ${st}`);
       }
       if (st === 'link') {
-        const attempts = this.bridge.noteLinkAttempt(acc.email, fresh && fresh.key);
-        const max = Math.max(1, Number(this.cfg.recon.linkMaxAttempts || 2));
-        if (attempts >= max) {
-          this.bridge.upsertAccount({ email: acc.email, state: 'needs_email', session: null });
-          throw new AppError(CODES.NEEDS_EMAIL, `magic link ${attempts}/${max} on clean exits: require email confirmation`);
-        }
-        throw new AppError(CODES.PROXY_DEAD, `magic link ${attempts}/${max}: retry on another proxy`, { status: 200, noProxyPenalty: true });
+        // Magic link means the password path is closed on this exit. Do not
+        // rotate proxies: mark the account and quarantine the item.
+        this.bridge.upsertAccount({ email: acc.email, state: 'needs_email', session: null });
+        throw new AppError(CODES.NEEDS_EMAIL, 'login requires an email magic link; account marked needs_email', {
+          hint: 'Confirm the email manually, then identity pin the account again.',
+        });
       }
       if (st === 'tokfail' || st === 'noise' || st === 'block') {
         throw new AppError(CODES.NETWORK_TIMEOUT, `login could not mint a token: ${st}`);
       }
       throw new AppError(CODES.AUTH_INVALID, `login failed: ${st || 'no row'}`);
     }
-    const ctx = SessionContext.fromLogin(row, fresh, this.cfg.recon.sessionTtlMs);
+    const ctx = SessionContext.fromLogin(row, proxy, this.cfg.recon.sessionTtlMs, { locale: acc.locale, tz: acc.tz });
     this.bridge.upsertAccount({
       email: acc.email,
       state: 'valid',
@@ -113,19 +148,10 @@ class ReconEngine {
       lastLoginAt: now(),
       lastIp: row.session.ip || acc.last_ip || null,
       reviewCount: acc.review_count || (row.stats && row.stats.reviews) || 0,
+      profileDir,
     });
-    this.bridge.resetLinkAttempts(acc.email);
-    if (fresh) this.proxies.report(fresh, true, '200');
-    return { ctx, profile: row.stats || null, proxy: fresh, reused: false };
-  }
-
-  async _resolve(alias, proxyUrl) {
-    const cached = this.bridge.getTarget(alias);
-    if (cached && cached.biz) return { biz: cached.biz, alias, name: cached.name || '' };
-    const t = await withTimeout(this.adapter.resolve(alias, proxyUrl), this.cfg.timeouts.resolveMs, CODES.NETWORK_TIMEOUT);
-    if (!t || !t.biz) throw new AppError(CODES.TARGET_CONDITION_NOT_MET, `cannot resolve business ${alias}`);
-    this.bridge.upsertTarget({ alias, biz: t.biz, name: t.name || null });
-    return t;
+    if (proxy) this.proxies.report(proxy, true, '200');
+    return { ctx, profile: row.stats || null, proxy, reused: false, browser: out && out.browser ? out.browser : null };
   }
 
   async tick(owner) {
@@ -140,16 +166,23 @@ class ReconEngine {
       if (text.trim().length < 10) throw new AppError(CODES.NO_TEXT, 'item has no review text (seed it first)');
 
       const acc = await this._loadAccount(item);
-      const { ctx, profile, proxy, reused } = await this._session(acc);
-      const target = payload.biz
-        ? { biz: payload.biz, alias, name: payload.name || '' }
-        : await this._resolve(alias, ctx.proxy_url);
+      const { ctx, profile, proxy, reused, browser } = await this._session(acc);
+
+      // Target must already be enriched by the observer.
+      const cached = this.bridge.getTarget(alias);
+      const biz = payload.biz || (cached && cached.biz);
+      if (!biz || !cached || !cached.city || !cached.hours_json) {
+        throw new AppError(CODES.TARGET_NOT_ENRICHED, `target ${alias} is not enriched`, {
+          hint: 'Run: node agent/bin/cli.js observe --enrich --alias ' + alias,
+        });
+      }
 
       const rating = Math.max(1, Math.min(5, Number(payload.rating) || 5));
       const facts = {
         alias,
-        biz: target.biz,
-        name: target.name || '',
+        biz,
+        name: cached.name || payload.name || '',
+        city: cached.city,
         rating,
         text,
         queueId: payload.queueId || null,
@@ -171,10 +204,15 @@ class ReconEngine {
       if (ctx.expired()) throw new AppError(CODES.SESSION_EXPIRED, 'session expired during recon');
       assertRecon(facts);
 
+      if (browser && this.browserSessions) this.browserSessions.set(acc.email, browser);
+
       this.bridge.passRecon(item.id, { session: ctx.toJSON(), facts });
       if (proxy) this.proxies.report(proxy, true, '200');
       this.log.info('recon_pass', { id: item.id, account: item.account, alias, reused, ms: now() - t0 });
-      return { id: item.id, state: 'RECON_PASSED', code: null, ms: now() - t0, mutated: false };
+      return {
+        id: item.id, state: 'RECON_PASSED', code: null, ms: now() - t0, mutated: false,
+        liveBrowserHandle: !!(browser && this.browserSessions),
+      };
     } catch (e) {
       const info = classifyError(e);
       const attempts = Number(item.attempts_recon || 1);
@@ -197,7 +235,6 @@ class ReconEngine {
         this.bridge.markDrift(item.id, drift);
       }
 
-      // Proxy dead: discard the session so the next attempt logs in elsewhere.
       if (info.code === CODES.PROXY_DEAD) {
         this.bridge.upsertAccount({ email: item.account, session: null, state: 'new' });
       }

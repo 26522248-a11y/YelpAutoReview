@@ -20,7 +20,7 @@ const { usageText } = require('./args');
 const { readLegacy } = require('../state/legacy');
 const { planPosture } = require('../ops/posture');
 const {
-  cmdIdentity, cmdBaseline, cmdGraph, cmdContent, cmdPostcare, cmdEffort, cmdGate, cmdGuard,
+  cmdIdentity, cmdBaseline, cmdGraph, cmdContent, cmdPostcare, cmdEffort, cmdGate, cmdGuard, cmdObserve,
 } = require('./planCommands');
 
 function readPause(cfg) {
@@ -311,6 +311,7 @@ async function runStages(ctx, mode) {
     accountId: f.accountId,
     rate: f.rate,
     idleMs: f.idleMs || ctx.cfg.timeouts.idleExitMs,
+    keepBrowser: mode === 'both' && !f.dryRun,
     budgetMs: Math.max(1000, hardMs - 750),
   });
   const exit = decideExit(outcome);
@@ -855,6 +856,7 @@ const REGISTRY = {
   effort: { run: cmdEffort, lock: false },
   gate: { run: cmdGate, lock: false },
   guard: { run: cmdGuard, lock: false },
+  observe: { run: cmdObserve, lock: false },
   'import-done': { run: cmdImportDone, lock: true, lockUnlessDryRun: true },
   proxies: {
     run: cmdProxies,
@@ -886,5 +888,5 @@ function needsLock(parsed) {
 module.exports = {
   REGISTRY, needsLock, statusData, flatStatus,
   cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdRetryDead, cmdClean, cmdSweep, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion,
-  cmdIdentity, cmdBaseline, cmdGraph, cmdContent, cmdPostcare, cmdEffort, cmdGate, cmdGuard,
+  cmdIdentity, cmdBaseline, cmdGraph, cmdContent, cmdPostcare, cmdEffort, cmdGate, cmdGuard, cmdObserve,
 };

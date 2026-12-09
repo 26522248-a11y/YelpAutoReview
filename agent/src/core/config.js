@@ -52,7 +52,6 @@ const DEFAULTS = {
     profileDeleteRetries: 3,
     profileDeleteDelayMs: 250,
     journey: true,           // search -> biz page -> form before the mutation
-    loadAssets: true,        // browser action sessions must render images/fonts
     dwellMinMs: 2500,
     dwellMaxMs: 7000,
     preSubmitMs: 400,
@@ -118,7 +117,7 @@ const DEFAULTS = {
     yelpHost: 'www.yelp.com',
     protocol: 'auto',
     fingerprint: 'chrome',           // chrome | node (TLS/HTTP2 shape)
-    actionTransport: 'impit',        // impit | http | browser
+    actionTransport: 'browser',      // browser (default) | impit (debug) | http
     maxBodyBytes: 4 * 1024 * 1024,
     reviewOrigin: 'biz-details-war-button',
   },
@@ -192,7 +191,7 @@ const SCHEMA = {
     launchMinMs: D.num, launchMaxMs: D.num, launchWindowMs: D.num,
     launchLockTtlMs: D.num, cdpConnectMs: D.num, cdpNavMs: D.num, cdpCreateMs: D.num,
     profileDeleteRetries: D.num, profileDeleteDelayMs: D.num, journey: D.bool,
-    loadAssets: D.bool, dwellMinMs: D.num, dwellMaxMs: D.num, preSubmitMs: D.num,
+    dwellMinMs: D.num, dwellMaxMs: D.num, preSubmitMs: D.num,
   },
   breaker: { window: D.num, minSamples: D.num, errorRate: D.num, baseMs: D.num, maxMs: D.num, halfOpenProbes: D.num },
   worker: { recycleAfter: D.num },

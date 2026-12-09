@@ -86,6 +86,12 @@ function sample(seed) {
   return new Sampler(seed);
 }
 
+// Named alias used by the seed/adapter contracts: every stochastic browser or
+// metadata decision is reproducible from a single string.
+function createSeededRng(seed) {
+  return new Sampler(seed);
+}
+
 // Shannon entropy in bits over a list of discrete labels. Used to prove that a
 // post-care calendar is not a fixed weekly cadence (target >= 3 bits for hours).
 function entropyBits(values) {
@@ -111,4 +117,4 @@ function cv(values) {
   return Math.round((Math.sqrt(variance) / mean) * 1000) / 1000;
 }
 
-module.exports = { Sampler, sample, mulberry32, seedOf, entropyBits, cv };
+module.exports = { Sampler, sample, createSeededRng, mulberry32, seedOf, entropyBits, cv };

@@ -12,14 +12,6 @@ const { Sampler } = require('../core/sample');
 
 const DEFAULT_HOURS = { open: 11, close: 21, days: [0, 1, 2, 3, 4, 5, 6] };
 
-function bucketOf(s) {
-  // 60% recent, 25% medium, 15% long tail.
-  const r = s.float();
-  if (r < 0.60) return { min: 1, max: 14 };
-  if (r < 0.85) return { min: 15, max: 45 };
-  return { min: 46, max: 120 };
-}
-
 function dayOfWeek(tsMs) {
   return new Date(tsMs).getUTCDay();
 }
@@ -36,14 +28,23 @@ function sampleTimeVisited(opts = {}) {
   const s = new Sampler(seed);
   const hours = { ...DEFAULT_HOURS, ...(opts.hours || {}) };
   const openDays = Array.isArray(hours.days) && hours.days.length ? new Set(hours.days) : new Set(DEFAULT_HOURS.days);
-  const bucket = bucketOf(s);
+  const minDays = Math.max(1, Number(opts.minDays || 1));
+  const maxDays = Math.max(minDays, Number(opts.maxDays || 120));
 
-  let daysAgo = s.int(bucket.min, bucket.max);
+  // Mixture of recent / medium / long-tail, clipped to [minDays, maxDays].
+  const spans = [
+    [Math.max(minDays, 1), Math.min(14, maxDays), 0.60],
+    [Math.max(minDays, 15), Math.min(45, maxDays), 0.25],
+    [Math.max(minDays, 46), maxDays, 0.15],
+  ].filter(([a, b]) => b >= a);
+  const [lo, hi] = s.weighted(spans.map(([a, b, w]) => [[a, b], w]));
+  let daysAgo = s.int(lo, hi);
+
   // Re-draw the calendar day (not the age) until it lands on an open weekday.
   for (let i = 0; i < 6; i++) {
     const ts = nowMs - daysAgo * 86400000;
     if (openDays.has(dayOfWeek(ts))) break;
-    daysAgo = Math.max(1, daysAgo + s.int(-2, 3));
+    daysAgo = Math.max(minDays, Math.min(maxDays, daysAgo + s.int(-2, 3)));
   }
   const dayMs = nowMs - daysAgo * 86400000;
   // Draw the hour from the open window, then bias toward the evening by taking
