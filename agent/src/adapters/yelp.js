@@ -425,6 +425,36 @@ class YelpAdapter {
     }
   }
 
+  // Exact star selection: Yelp renders a radio group (name="rating-...",
+  // value 1..5). Click the matching input or its label, then confirm checked.
+  async _selectStar(B, lane, rating) {
+    const want = Math.max(1, Math.min(5, Number(rating) || 5));
+    const raw = await B.ev(lane, `(() => {
+      const inputs = [...document.querySelectorAll('input[type="radio"]')].filter(i => /^rating-/.test(i.name || ''));
+      const el = inputs.find(i => Number(i.value) === ${want});
+      if (!el) return JSON.stringify({ matched: false, count: inputs.length });
+      const label = el.id ? document.querySelector('label[for="' + el.id + '"]') : null;
+      (label || el).click();
+      return JSON.stringify({ matched: true, count: inputs.length, value: el.value, checked: !!el.checked, id: el.id || null, usedLabel: !!label });
+    })()`).catch(() => null);
+    let out = null;
+    try { out = JSON.parse(raw || 'null'); } catch (e) { out = null; }
+    if (!out || !out.matched) return { matched: false, count: out ? out.count : 0, selected: false };
+    if (!out.checked) {
+      await B.ev(lane, `(() => {
+        const el = [...document.querySelectorAll('input[type="radio"]')].find(i => /^rating-/.test(i.name || '') && Number(i.value) === ${want});
+        if (el) el.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      })()`).catch(() => {});
+      await sleep(200);
+      const chk = await B.ev(lane, `(() => {
+        const el = [...document.querySelectorAll('input[type="radio"]')].find(i => /^rating-/.test(i.name || '') && Number(i.value) === ${want});
+        return el ? !!el.checked : false;
+      })()`).catch(() => false);
+      out.checked = chk === true;
+    }
+    return { matched: true, count: out.count, value: Number(out.value), selected: !!out.checked, usedLabel: !!out.usedLabel };
+  }
+
   // G1 helper: click the CTA, wait for the editor, report the selectors the
   // submit path will use. Never types, never submits.
   async _openReviewForm(B, lane, input) {
@@ -442,21 +472,26 @@ class YelpAdapter {
     for (let i = 0; i < 18; i++) {
       await sleep(300 + rng.int(0, 250));
       const raw = await B.ev(lane, `(() => {
-        const stars = document.querySelectorAll('[aria-label*="star" i],[data-testid*="star" i],[data-testid*="rating" i],input[name*="rating" i]').length;
+        const stars = [...document.querySelectorAll('input[type="radio"]')].filter(i => /^rating-/.test(i.name || '')).length;
         const ta = !!document.querySelector('textarea');
-        const ce = !!document.querySelector('[contenteditable="true"]');
-        const submit = [...document.querySelectorAll('button,[role="button"]')]
-          .some(e => /(post review|submit review|submit)/i.test((e.textContent || '').trim()) && !e.disabled);
+        const ce = !!document.querySelector('[contenteditable="true"][role="textbox"], [contenteditable="true"]');
+        const btn = document.querySelector('button[data-testid="post-button"]');
+        const submit = btn ? !btn.disabled : [...document.querySelectorAll('button,[role="button"]')]
+          .some(e => /(post review|submit review)/i.test((e.textContent || '').trim()) && !e.disabled);
         return JSON.stringify({ stars, textarea: ta, editable: ce, submit, url: location.href, title: document.title });
       })()`).catch(() => null);
       try { probe = JSON.parse(raw || 'null'); } catch (e) { probe = null; }
       if (probe && (probe.textarea || probe.editable)) break;
     }
     if (!probe) return { ctaClicked: clicked, opened: false, error: 'probe_failed' };
+    const star = (probe.textarea || probe.editable) ? await this._selectStar(B, lane, input.rating) : null;
     return {
       ctaClicked: clicked,
       opened: !!(probe.textarea || probe.editable),
       stars: Number(probe.stars || 0),
+      starCount: star ? star.count : 0,
+      starValue: star ? star.value : null,
+      starSelected: star ? !!star.selected : false,
       textarea: !!probe.textarea,
       editable: !!probe.editable,
       submit: !!probe.submit,
@@ -506,18 +541,12 @@ class YelpAdapter {
     }
     if (!ready) return { ok: false, error: 'editor_missing' };
 
-    await B.ev(lane, `(() => {
-      const re = new RegExp(String(${rating}) + '\\\\s*star', 'i');
-      const el = [...document.querySelectorAll('[aria-label],[data-testid]')].find(e => re.test((e.getAttribute('aria-label') || '') + ' ' + (e.getAttribute('data-testid') || '')));
-      if (!el) return false;
-      el.scrollIntoView({ block: 'center' });
-      el.click();
-      return true;
-    })()`).catch(() => false);
+    const star = await this._selectStar(B, lane, rating);
+    if (!star.matched || !star.selected) return { ok: false, error: 'star_not_selected:' + (star.matched ? 'not_checked' : 'missing') };
     await sleep(200 + rng.int(0, 400));
 
     const focused = await B.ev(lane, `(() => {
-      const el = document.querySelector('textarea') || document.querySelector('[contenteditable="true"]');
+      const el = document.querySelector('[contenteditable="true"][role="textbox"]') || document.querySelector('textarea') || document.querySelector('[contenteditable="true"]');
       if (!el) return false;
       el.focus();
       return true;
@@ -533,14 +562,37 @@ class YelpAdapter {
       await sleep(40 + rng.int(0, 120));
     }
 
+    const typedLen = async () => {
+      const n = await B.ev(lane, `(() => {
+        const el = document.querySelector('[contenteditable="true"][role="textbox"]') || document.querySelector('textarea') || document.querySelector('[contenteditable="true"]');
+        if (!el) return 0;
+        const v = el.value !== undefined && el.value !== null ? el.value : (el.innerText || el.textContent || '');
+        return String(v).length;
+      })()`).catch(() => 0);
+      return Number(n) || 0;
+    };
+    let have = await typedLen();
+    if (have < Math.floor(text.length * 0.8)) {
+      const remaining = text.slice(have);
+      await B.ev(lane, `(() => {
+        const el = document.querySelector('[contenteditable="true"][role="textbox"]') || document.querySelector('textarea') || document.querySelector('[contenteditable="true"]');
+        if (!el) return false;
+        el.focus();
+        return document.execCommand('insertText', false, ${JSON.stringify(remaining)});
+      })()`).catch(() => false);
+      await sleep(300);
+      have = await typedLen();
+    }
+    if (have < Math.floor(text.length * 0.8)) return { ok: false, error: 'text_not_accepted:' + have };
+
     const submitted = await B.ev(lane, `(() => {
-      const re = /(post review|submit review|submit)/i;
-      const el = [...document.querySelectorAll('button,[role="button"]')].find(e => re.test((e.textContent || '').trim()) && !e.disabled);
-      if (!el) return false;
+      const btn = document.querySelector('button[data-testid="post-button"]');
+      const el = btn || [...document.querySelectorAll('button,[role="button"]')].find(e => /(post review|submit review)/i.test((e.textContent || '').trim()));
+      if (!el || el.disabled) return false;
       el.click();
       return true;
     })()`).catch(() => false);
-    if (!submitted) return { ok: false, error: 'submit_missing' };
+    if (!submitted) return { ok: false, error: 'submit_missing_or_disabled' };
 
     const end = now() + Math.max(5000, Number(timeoutMs || 30000));
     while (now() < end) {

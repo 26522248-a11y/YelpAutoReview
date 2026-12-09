@@ -17,6 +17,14 @@ const { createYelpAdapter } = require('../adapters/yelp');
 const { hoursFromText } = require('../content/timing');
 const { now } = require('../core/util');
 
+// Public review feed (discovered from the business page network trace). This is
+// the only positive source for "recommended": absence from the filtered/removed
+// buckets means nothing on its own.
+const DOC_REVIEW_FEED = 'dc826b1825d439ff8c6e55d1362cb1dd1222b829cc07e1cf866797fda9324723';
+const FEED_GUV = '2186CBB87E5EBC9F';
+const FEED_PAGE = 10;
+const FEED_MAX_PAGES = 8;
+
 function samePath(a, b) {
   if (!a || !b) return false;
   const norm = p => path.resolve(String(p)).toLowerCase();
@@ -174,6 +182,91 @@ class Observer {
     return out;
   }
 
+  _feedVariables(biz, after, sortBy) {
+    return {
+      eliteAllStarSourceFlow: 'biz_page_review_feed',
+      fetchMediaReviewContent: false,
+      photoSize: 'SQUARE_348',
+      encBizId: biz,
+      reviewsPerPage: FEED_PAGE,
+      selectedReviewEncId: '',
+      hasSelectedReview: false,
+      sortBy: sortBy || 'DATE_DESC',
+      ratings: [5, 4, 3, 2, 1],
+      queryText: '',
+      isSearching: false,
+      after: after || null,
+      isTranslating: false,
+      translateLanguageCode: 'en',
+      reactionsSourceFlow: 'businessPageReviewSection',
+      guv: FEED_GUV,
+      minConfidenceLevel: 'HIGH_CONFIDENCE',
+      highlightType: '',
+      highlightIdentifier: '',
+      isHighlighting: false,
+    };
+  }
+
+  // Walk the public feed until every wanted encid is found or pages run out.
+  async _recommendedSet(ctx, biz, want) {
+    const found = new Set();
+    if (!biz || !want || !want.length) return found;
+    let after = null;
+    for (let page = 0; page < FEED_MAX_PAGES; page++) {
+      let res;
+      try {
+        res = await this.adapter._gql(ctx, 'GetBusinessReviewFeed', DOC_REVIEW_FEED, this._feedVariables(biz, after, page === 0 ? 'DATE_DESC' : 'DATE_DESC'), 'query', this.cfg.timeouts.resolveMs);
+      } catch (e) {
+        this.log.warn('observer_feed_failed', { biz, error: String(e.message || e).slice(0, 160) });
+        break;
+      }
+      const node = res && res.json && res.json[0] && res.json[0].data && res.json[0].data.business;
+      const conn = node && node.reviews;
+      for (const edge of (conn && conn.edges) || []) {
+        const encid = edge && edge.node && edge.node.encid;
+        if (encid && want.includes(encid)) found.add(encid);
+      }
+      if (found.size >= want.length) break;
+      const pi = conn && conn.pageInfo;
+      if (!pi || !pi.hasNextPage || !pi.endCursor) break;
+      after = pi.endCursor;
+    }
+    return found;
+  }
+
+  // Positive verification. filtered/removed come from the not-recommended GQL;
+  // recommended must be *seen* in the public feed; everything else is not_found.
+  async verifyEncids(alias, encids) {
+    this.init();
+    const list = (Array.isArray(encids) ? encids : []).filter(Boolean);
+    if (!list.length) return [];
+    const ctx = this._ctx();
+    const out = new Map();
+    const row = this.bridge.getTarget(alias);
+    let biz = row && row.biz;
+    if (!biz) {
+      try { biz = (await this.adapter.resolve(alias, ctx.proxy_url)).biz; } catch (e) { biz = null; }
+    }
+
+    let filtered = [];
+    try {
+      filtered = await this.adapter.verify(alias, list, ctx);
+    } catch (e) {
+      this.log.warn('observer_verify_failed', { alias, error: String(e.message || e).slice(0, 160) });
+    }
+    for (const item of (Array.isArray(filtered) ? filtered : [])) {
+      if (item && item.state === 'filtered') out.set(item.encid, 'filtered');
+      else if (item && item.state === 'removed') out.set(item.encid, 'removed');
+    }
+
+    const remaining = list.filter(e => !out.has(e));
+    if (remaining.length && biz) {
+      const found = await this._recommendedSet(ctx, biz, remaining);
+      for (const e of remaining) if (found.has(e)) out.set(e, 'recommended');
+    }
+    return list.map(encid => ({ encid, state: out.get(encid) || 'not_found' }));
+  }
+
   // Cohort verification. One anonymous read per due row; failures are recorded
   // as bucket=unknown instead of aborting the batch.
   async runDueChecks(limit = 50) {
@@ -184,10 +277,13 @@ class Observer {
       let bucket = 'unknown';
       let raw = null;
       try {
-        const list = await this.adapter.verify(row.business_alias, [row.review_encid], this._ctx());
+        const list = await this.verifyEncids(row.business_alias, [row.review_encid]);
         const hit = (Array.isArray(list) ? list : []).find(x => x && x.encid === row.review_encid);
         if (hit) {
-          bucket = hit.state === 'recommended' ? 'recommended' : hit.state === 'filtered' ? 'notRecommended' : hit.state === 'removed' ? 'removed' : 'unknown';
+          bucket = hit.state === 'recommended' ? 'recommended'
+            : hit.state === 'filtered' ? 'notRecommended'
+              : hit.state === 'removed' ? 'removed'
+                : 'not_found';
           raw = hit.state;
         }
       } catch (e) {

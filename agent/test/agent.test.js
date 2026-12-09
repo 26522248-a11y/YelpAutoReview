@@ -1499,8 +1499,11 @@ test('observer refuses the posting proxy pool and never carries cookies', async 
       }),
       verify: async (alias, encids, ctx) => {
         sawCookie = Array.isArray(ctx.cookies) && ctx.cookies.length > 0;
-        return [{ encid: encids[0], state: 'recommended' }];
+        return [];
       },
+      _gql: async () => ({
+        json: [{ data: { business: { reviews: { totalCount: 1, edges: [{ node: { encid: 'ENCID-1' } }], pageInfo: { hasNextPage: false } } } } }],
+      }),
       close() {},
     };
     const cfg = { proxiesFile: pool, observer: { proxyPoolPath: obsPool, cohortsDays: [1, 3] }, recon: { proxyTtlSec: 60 }, timeouts: { resolveMs: 1000 } };
@@ -1668,4 +1671,61 @@ test('observer refuses a proxy exit pinned by a posting account', () => {
     });
     assert.throws(() => o.init(), /shares 1 exit/);
   } finally { bridge.close(); }
+});
+
+test('observer verify classifies recommended/filtered/removed/not_found', async () => {
+  const { Observer } = require('../src/engines/observer');
+  const dir = tmpDir('observer-4state');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const pool = path.join(dir, 'observer.txt');
+  fs.writeFileSync(pool, '127.0.0.1:9100\n');
+  try {
+    bridge.upsertTarget({ alias: 'biz-x', biz: 'BIZ-X', name: 'X', city: 'Norfolk' });
+    const adapter = {
+      resolve: async () => ({ biz: 'BIZ-X' }),
+      _gql: async (ctx, op, doc, vars) => {
+        assert.equal(op, 'GetBusinessReviewFeed');
+        assert.equal(vars.encBizId, 'BIZ-X');
+        return {
+          json: [{
+            data: {
+              business: {
+                reviews: {
+                  totalCount: 2,
+                  edges: [{ node: { encid: 'REAL-1' } }, { node: { encid: 'REAL-2' } }],
+                  pageInfo: { hasNextPage: false },
+                },
+              },
+            },
+          }],
+        };
+      },
+      verify: async () => [
+        { encid: 'FILT-1', state: 'filtered' },
+        { encid: 'REM-1', state: 'removed' },
+      ],
+      close() {},
+    };
+    const o = new Observer({
+      cfg: { proxiesFile: path.join(dir, 'posting.txt'), observer: { proxyPoolPath: pool }, recon: {}, timeouts: { resolveMs: 1000 } },
+      bridge, adapter, proxies: { pick: () => null, all: () => [] },
+    });
+    const out = await o.verifyEncids('biz-x', ['REAL-1', 'FILT-1', 'REM-1', 'DOES-NOT-EXIST-000000']);
+    const byId = Object.fromEntries(out.map(x => [x.encid, x.state]));
+    assert.equal(byId['REAL-1'], 'recommended');
+    assert.equal(byId['FILT-1'], 'filtered');
+    assert.equal(byId['REM-1'], 'removed');
+    assert.equal(byId['DOES-NOT-EXIST-000000'], 'not_found', 'absence must never default to recommended');
+  } finally { bridge.close(); }
+});
+
+test('review form selectors are explicit (radio rating, post-button, editor check)', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'agent', 'src', 'adapters', 'yelp.js'), 'utf8');
+  assert.ok(/radio/.test(src), 'rating must use the radio group');
+  assert.ok(/rating-/.test(src), 'radio name prefix must be addressed');
+  assert.ok(/_selectStar/.test(src));
+  assert.ok(/star_not_selected/.test(src), 'submit path must refuse an unselected star');
+  assert.ok(/post-button/.test(src), 'submit must target the post-button');
+  assert.ok(/text_not_accepted/.test(src), 'typing must be verified against the editor state');
+  assert.ok(/execCommand\('insertText'/.test(src), 'contenteditable fallback must be insertText');
 });
