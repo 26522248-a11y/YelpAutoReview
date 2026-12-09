@@ -340,10 +340,15 @@ async function runStages(ctx, mode) {
     errors: Object.entries(outcome.errors).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k, v]) => `${k}:${v}`).join(' ') || 'none',
     stopped: outcome.stopped,
   };
+  const breakerOpen = (outcome.breakers || []).some(b => b.state === 'OPEN');
+  const topError = Object.keys(outcome.errors || {})[0] || null;
   const code = exit === EXIT.OK ? CODES.OK
     : exit === EXIT.DRIFT ? CODES.SCHEMA_DRIFT
       : exit === EXIT.RESOURCE ? CODES.PROXY_EXHAUSTED
-        : exit === EXIT.TRANSIENT ? (outcome.timedOut ? CODES.TIMEOUT : (outcome.errors.RATE_LIMITED ? CODES.RATE_LIMITED : CODES.CIRCUIT_OPEN))
+        : exit === EXIT.TRANSIENT
+          ? (outcome.timedOut ? CODES.TIMEOUT
+            : (outcome.errors.RATE_LIMITED ? CODES.RATE_LIMITED
+              : (breakerOpen ? CODES.CIRCUIT_OPEN : (topError || CODES.CIRCUIT_OPEN))))
           : CODES.CONFIG_ERROR;
   return {
     ok: exit === EXIT.OK,

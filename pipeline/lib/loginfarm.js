@@ -244,6 +244,51 @@ async function captureSession(B, lane, ip) {
   return { cookies, ua: String(ua || ''), tz: String(tz || ''), ip: ip || '', savedAt: new Date().toISOString() };
 }
 
+// Positive profile check. Only /user_details + an auth cookie counts as
+// logged-in; "no #ajax-login" alone is not evidence.
+async function checkProfileSession(B, o = {}) {
+  const lane = { sid: null };
+  try {
+    const a = await B.send('Target.attachToTarget', { targetId: B.first, flatten: true });
+    lane.sid = a && a.result && a.result.sessionId;
+    if (!lane.sid) return { loggedIn: false, reason: 'no_lane' };
+    await setupTab(B, lane, { tz: o.tz, locale: o.locale, assets: true });
+
+    const settle = async (url) => {
+      await B.sendS(lane, 'Page.navigate', { url });
+      let last = null;
+      for (let i = 0; i < 16; i++) {
+        await sleep(700);
+        const raw = await B.ev(lane, `JSON.stringify({
+          url: location.href,
+          title: document.title,
+          login: !!document.getElementById('ajax-login'),
+          challenge: /unusual traffic|are you a robot|verify you are human/i.test((document.body && document.body.innerText) || '')
+        })`).catch(() => null);
+        try { last = JSON.parse(raw || 'null'); } catch (e) { last = null; }
+        if (last && (/\/user_details/.test(last.url) || /\/login/.test(last.url) || last.challenge)) break;
+      }
+      return last;
+    };
+
+    // /profile is Account Settings when logged in; it does NOT redirect to
+    // /user_details. Positive check: follow /user_details, which resolves to
+    // /user_details?userid=... only for an authenticated session.
+    let last = await settle('https://www.yelp.com/profile');
+    if (last && !/\/login/.test(last.url) && !/\/user_details/.test(last.url)) {
+      last = await settle('https://www.yelp.com/user_details');
+    }
+    const session = await captureSession(B, lane, o.ip);
+    const auth = (session.cookies || []).some(c => c && (c.name === 'zss' || c.name === 'ys') && c.value);
+    const url = last && last.url ? last.url : '';
+    if (last && /\/user_details/.test(url) && auth) return { loggedIn: true, loginRequired: false, session, url };
+    if (last && /\/login/.test(url)) return { loggedIn: false, loginRequired: true, url };
+    return { loggedIn: false, loginRequired: false, challenge: !!(last && last.challenge), url, reason: 'profile_check_inconclusive' };
+  } catch (e) {
+    return { loggedIn: false, loginRequired: false, error: String((e && e.message) || e).slice(0, 120) };
+  }
+}
+
 async function parseLogin(B, lane, cred, o) {
   const csrf = o.csrf;
   const t0 = Date.now();
@@ -290,7 +335,8 @@ async function loginFarm(o = {}) {
   const onRow = typeof o.onRow === 'function' ? o.onRow : null;
   const log = typeof o.log === 'function' ? o.log : () => {};
   const t0 = Date.now();
-  const B = await openBrowser({ proxy: o.proxy, cacheDir: o.cacheDir, profileDir: o.profileDir, assets: o.assets !== false });
+  const ownsBrowser = !o.browser;
+  const B = o.browser || await openBrowser({ proxy: o.proxy, cacheDir: o.cacheDir, profileDir: o.profileDir, assets: o.assets !== false });
   const rows = [];
   const waiters = [];
   let posted = 0, success = 0, link = 0, bad = 0, tokfail = 0, aborted = null;
@@ -389,7 +435,9 @@ async function loginFarm(o = {}) {
     await Promise.all(active.map(laneLoop));
     if (waiters.length) await Promise.allSettled(waiters);
   } finally {
-    if (!o.keepBrowser) B.close();
+    // Keep the browser only when asked AND a login actually succeeded; a failed
+    // login must not leak a Chrome process.
+    if (!o.keepBrowser || success === 0) B.close();
   }
   const summary = {
     n: accounts.length, posted, success, link, bad, tokfail, aborted,
@@ -406,4 +454,4 @@ async function createInPage(B, lane, payload) {
   return { status: o.s || 0, text: String(o.b || '') };
 }
 
-module.exports = { loginFarm, openBrowser, createInPage, captureSession, setupTab, hydrate, arm, mint, csrfOf, PROFILE_IN_PAGE, DEFAULT_POST };
+module.exports = { loginFarm, openBrowser, createInPage, captureSession, setupTab, hydrate, arm, mint, csrfOf, checkProfileSession, PROFILE_IN_PAGE, DEFAULT_POST };

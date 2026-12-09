@@ -14,6 +14,7 @@ const { classifyError, DriftError, AppError, CODES } = require('../core/errors')
 const { assertRecon } = require('../core/schema');
 const { withTimeout, backoffMs, now, truncate, sha1 } = require('../core/util');
 const path = require('path');
+const fs = require('fs');
 
 function accountClass(profile) {
   if (!profile) return null;
@@ -84,9 +85,41 @@ class ReconEngine {
   async _session(acc) {
     const proxy = this._proxyFor(acc);
     const profileDir = this._profileDir(acc);
+    let preBrowser = null;
 
-    // 1) Reuse a stored session, but only on the proxy it was minted on.
-    const stored = SessionContext.fromStored(acc.session, null);
+    // 0) Persistent profile is the source of truth. Positive check only:
+    //    /profile must land on /user_details with an auth cookie. If it lands on
+    //    /login we keep the SAME browser and log in inside it.
+    const hasProfile = fs.existsSync(profileDir) && fs.readdirSync(profileDir).length > 0;
+    if (hasProfile && typeof this.adapter.openProfile === 'function') {
+      const pre = await this.adapter.openProfile({
+        proxy, tz: acc.tz, locale: acc.locale, profileDir, ip: proxy && proxy.key,
+      });
+      if (pre && pre.loggedIn && pre.session && Array.isArray(pre.session.cookies) && pre.session.cookies.length) {
+        const ctx = SessionContext.fromLogin({ session: pre.session }, proxy, this.cfg.recon.sessionTtlMs, { locale: acc.locale, tz: acc.tz });
+        this.bridge.upsertAccount({
+          email: acc.email, state: 'valid', session: ctx.toJSON(), cookieAt: now(),
+          lastLoginAt: now(), lastIp: pre.session.ip || acc.last_ip || null, profileDir,
+        });
+        if (!this.keepBrowser) { try { pre.browser.close(); } catch (e) { /* ignore */ } }
+        if (proxy) this.proxies.report(proxy, true, '200');
+        this.log.info('profile_session_reused', { account: acc.email, url: pre.url });
+        return { ctx, profile: null, proxy, reused: true, browser: this.keepBrowser ? pre.browser : null };
+      }
+      if (pre && pre.loginRequired) {
+        preBrowser = pre.browser;
+        this.log.info('profile_login_required', { account: acc.email, url: pre.url });
+      } else {
+        try { pre.browser.close(); } catch (e) { /* ignore */ }
+        throw new AppError(CODES.AUTH_INVALID, `profile check inconclusive: ${(pre && (pre.reason || pre.url || pre.error)) || 'unknown'}`, {
+          hint: 'Open the profile manually. Do not delete cookies or rotate proxies automatically.',
+        });
+      }
+    }
+
+    // 1) Reuse a stored session, but only on the proxy it was minted on and only
+    //    when the profile did not explicitly ask for a login.
+    const stored = preBrowser ? null : SessionContext.fromStored(acc.session, null);
     if (stored && !stored.expired()) {
       const sameExit = !stored.proxy_url || stored.proxy_url === 'direct://'
         || !proxy || String(stored.proxy_url).includes(`${proxy.host}:${proxy.port}`);
@@ -113,7 +146,7 @@ class ReconEngine {
       this.adapter.login({
         email: acc.email, pass: acc.pass, proxy,
         tz: acc.tz, locale: acc.locale, profileDir,
-        keepBrowser: this.keepBrowser,
+        keepBrowser: this.keepBrowser, browser: preBrowser,
       }),
       this.cfg.timeouts.loginMs,
       CODES.NETWORK_TIMEOUT,

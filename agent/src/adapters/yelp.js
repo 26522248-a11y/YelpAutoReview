@@ -847,7 +847,23 @@ class YelpAdapter {
     }
   }
 
-  async login({ email, pass, proxy, tz, locale, profileDir, keepBrowser }) {
+  // Open the account's persistent profile and decide logged-in vs login-required
+  // from /profile. The browser is returned to the caller so a login can happen in
+  // the SAME window (no second Chrome).
+  async openProfile({ proxy, tz, locale, profileDir, ip }) {
+    let loginFarmMod;
+    try { loginFarmMod = require('../../../pipeline/lib/loginfarm'); }
+    catch (e) {
+      throw new AppError(CODES.CONFIG_ERROR, `browser profile unavailable: ${e.message}`);
+    }
+    const B = await loginFarmMod.openBrowser({
+      proxy, cacheDir: require('path').join(this.cfg.cacheDir, 'farm'), profileDir, assets: true,
+    });
+    const check = await loginFarmMod.checkProfileSession(B, { tz, locale, ip });
+    return { browser: B, ...check };
+  }
+
+  async login({ email, pass, proxy, tz, locale, profileDir, keepBrowser, browser }) {
     let loginFarm;
     try {
       ({ loginFarm } = require('../../../pipeline/lib/loginfarm'));
@@ -861,6 +877,7 @@ class YelpAdapter {
     await launchStagger({ cfg: this.cfg, log: this.log });
     const res = await loginFarm({
       accounts: [{ email, pass }],
+      browser: browser || null,
       proxy,
       lanes: 1,
       tz: tz || this.cfg.recon.defaultTz,

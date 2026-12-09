@@ -77,7 +77,9 @@ class DaemonEngine {
   _record(kind, res) {
     const ok = (kind === 'recon' && res.state === 'RECON_PASSED') || (kind === 'action' && res.state === 'ACTION_DONE');
     const prevTrips = this.breakers[kind].trips;
-    this.breakers[kind].record(ok, res.code || (ok ? 'OK' : 'UNKNOWN_ERROR'));
+    if (!['SESSION_EXPIRED', 'AUTH_INVALID', 'NEEDS_EMAIL'].includes(String(res.code || ''))) {
+      this.breakers[kind].record(ok, res.code || (ok ? 'OK' : 'UNKNOWN_ERROR'));
+    }
     if (this.breakers[kind].trips > prevTrips && this.alert) {
       try {
         this.alert('breaker_open', {

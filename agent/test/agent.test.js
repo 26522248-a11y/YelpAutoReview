@@ -1729,3 +1729,126 @@ test('review form selectors are explicit (radio rating, post-button, editor chec
   assert.ok(/text_not_accepted/.test(src), 'typing must be verified against the editor state');
   assert.ok(/execCommand\('insertText'/.test(src), 'contenteditable fallback must be insertText');
 });
+test('recon reuses an authenticated persistent profile without posting credentials', async () => {
+  const { ReconEngine } = require('../src/engines/recon');
+  const dir = tmpDir('recon-profile');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const profileDir = path.join(dir, 'profiles', 'p1');
+  fs.mkdirSync(profileDir, { recursive: true });
+  fs.writeFileSync(path.join(profileDir, 'Cookies'), 'x');
+  const text = 'A review long enough to satisfy the recon contract and describe a real visit.';
+  let loginCalls = 0;
+  const browser = { closed: false, close() { this.closed = true; } };
+  const adapter = {
+    openProfile: async () => ({
+      loggedIn: true,
+      loginRequired: false,
+      session: { cookies: [{ name: 'zss', value: 'cookie-value' }], ua: 'ua', tz: 'America/New_York', ip: '1.2.3.4' },
+      browser,
+      url: 'https://www.yelp.com/user_details?userid=abc',
+    }),
+    login: async () => { loginCalls++; throw new Error('must not log in'); },
+    close() {},
+  };
+  try {
+    bridge.upsertAccount({
+      email: 'reuse@example.com', pass: 'p', state: 'valid',
+      city: 'Norfolk', tz: 'America/New_York', locale: 'en-US',
+      stickyProxyId: '127.0.0.1:9000', profileDir,
+    });
+    bridge.upsertTarget({ alias: 'biz-r', biz: 'BIZ-R', name: 'R', city: 'Norfolk', hoursJson: JSON.stringify({ open: 11, close: 21, days: [0, 1, 2, 3, 4, 5, 6] }), reviewCount: 10 });
+    bridge.seedItems([{ account: 'reuse@example.com', target: 'biz-r', payload: { alias: 'biz-r', rating: 5, text } }]);
+    const sessions = new Map();
+    const engine = new ReconEngine({
+      cfg, bridge, adapter, proxies: null, forensics: null,
+      log: { debug() {}, info() {}, warn() {}, error() {} },
+      offline: true, keepBrowser: true, browserSessions: sessions,
+    });
+    const res = await engine.tick('w');
+    assert.equal(res.state, 'RECON_PASSED');
+    assert.equal(res.liveBrowserHandle, true);
+    assert.equal(loginCalls, 0, 'logged-in profile must never post credentials');
+    assert.equal(sessions.get('reuse@example.com'), browser);
+    assert.equal(browser.closed, false, 'handle must stay open for action');
+  } finally { bridge.close(); }
+});
+
+test('recon logs in on the same browser when the profile says login required', async () => {
+  const { ReconEngine } = require('../src/engines/recon');
+  const dir = tmpDir('recon-login-same');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const profileDir = path.join(dir, 'profiles', 'p2');
+  fs.mkdirSync(profileDir, { recursive: true });
+  fs.writeFileSync(path.join(profileDir, 'Cookies'), 'x');
+  const text = 'A review long enough to satisfy the recon contract and describe a real visit.';
+  let loginBrowser = null;
+  const browser = { id: 'B1', closed: false, close() { this.closed = true; } };
+  const adapter = {
+    openProfile: async () => ({ loggedIn: false, loginRequired: true, browser, url: 'https://www.yelp.com/login/' }),
+    login: async (opts) => {
+      loginBrowser = opts.browser;
+      return { row: { state: 'ok', session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua', tz: 'America/New_York' } }, browser };
+    },
+    close() {},
+  };
+  try {
+    bridge.upsertAccount({
+      email: 'login-same@example.com', pass: 'p', state: 'valid',
+      city: 'Norfolk', tz: 'America/New_York', locale: 'en-US',
+      stickyProxyId: '127.0.0.1:9000', profileDir,
+    });
+    bridge.upsertTarget({ alias: 'biz-l', biz: 'BIZ-L', name: 'L', city: 'Norfolk', hoursJson: JSON.stringify({ open: 11, close: 21, days: [0, 1, 2, 3, 4, 5, 6] }), reviewCount: 10 });
+    bridge.seedItems([{ account: 'login-same@example.com', target: 'biz-l', payload: { alias: 'biz-l', rating: 5, text } }]);
+    const sessions = new Map();
+    const engine = new ReconEngine({
+      cfg, bridge, adapter, proxies: null, forensics: null,
+      log: { debug() {}, info() {}, warn() {}, error() {} },
+      offline: true, keepBrowser: true, browserSessions: sessions,
+    });
+    const res = await engine.tick('w');
+    assert.equal(res.state, 'RECON_PASSED');
+    assert.equal(loginBrowser, browser, 'login must run inside the browser opened for the profile check');
+    assert.equal(sessions.get('login-same@example.com'), browser);
+  } finally { bridge.close(); }
+});
+
+test('recon closes the browser and fails loud when the profile check is inconclusive', async () => {
+  const { ReconEngine } = require('../src/engines/recon');
+  const dir = tmpDir('recon-challenge');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const profileDir = path.join(dir, 'profiles', 'p3');
+  fs.mkdirSync(profileDir, { recursive: true });
+  fs.writeFileSync(path.join(profileDir, 'Cookies'), 'x');
+  const text = 'A review long enough to satisfy the recon contract and describe a real visit.';
+  let closed = 0;
+  const browser = { close() { closed++; } };
+  const adapter = {
+    openProfile: async () => ({ loggedIn: false, loginRequired: false, challenge: true, browser, url: 'https://www.yelp.com/profile' }),
+    login: async () => { throw new Error('must not log in'); },
+    close() {},
+  };
+  try {
+    bridge.upsertAccount({
+      email: 'challenge@example.com', pass: 'p', state: 'valid',
+      city: 'Norfolk', tz: 'America/New_York', locale: 'en-US',
+      stickyProxyId: '127.0.0.1:9000', profileDir,
+    });
+    bridge.upsertTarget({ alias: 'biz-c', biz: 'BIZ-C', name: 'C', city: 'Norfolk', hoursJson: JSON.stringify({ open: 11, close: 21, days: [0, 1, 2, 3, 4, 5, 6] }), reviewCount: 10 });
+    bridge.seedItems([{ account: 'challenge@example.com', target: 'biz-c', payload: { alias: 'biz-c', rating: 5, text } }]);
+    const engine = new ReconEngine({
+      cfg, bridge, adapter, proxies: null, forensics: null,
+      log: { debug() {}, info() {}, warn() {}, error() {} },
+      offline: true, keepBrowser: true, browserSessions: new Map(),
+    });
+    const res = await engine.tick('w');
+    assert.equal(res.state, 'QUARANTINE');
+    assert.equal(res.code, 'AUTH_INVALID');
+    assert.equal(closed, 1, 'inconclusive profile check must close the browser');
+  } finally { bridge.close(); }
+});

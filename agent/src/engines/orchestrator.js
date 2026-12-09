@@ -69,8 +69,12 @@ class Orchestrator {
     this.lastWorkAt = now();
     const ok = (kind === 'recon' && res.state === 'RECON_PASSED' && !res.code)
       || (kind === 'action' && ((res.state === 'ACTION_DONE' && (!res.code || res.code === 'OK')) || (res.simulated && !res.code)));
-    this.breakers[kind].record(ok, res.code || (ok ? 'OK' : 'UNKNOWN_ERROR'));
-    this._persistBreakers();
+    // Session/auth lifecycle events are not infrastructure failures; they must
+    // not accumulate toward an OPEN breaker.
+    if (!['SESSION_EXPIRED', 'AUTH_INVALID', 'NEEDS_EMAIL'].includes(String(res.code || ''))) {
+      this.breakers[kind].record(ok, res.code || (ok ? 'OK' : 'UNKNOWN_ERROR'));
+      this._persistBreakers();
+    }
     if (res.drift) {
       this.counters.drift.push({ file: res.drift.file, missing: res.drift.missing, at: res.drift.at });
       if (this.counters.drift.length > 5) this.counters.drift.shift();
