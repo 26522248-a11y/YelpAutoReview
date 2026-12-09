@@ -2018,8 +2018,9 @@ test('submit capture uses a CDP Network tap, not a page fetch patch', async () =
   assert.equal(await adapter._tapResult(B, 'S1', tap), null, 'a body must be read once');
   assert.equal(bodyCalls, 1);
 
-  // Non-/gql endpoint and a business error are still captured.
-  emit('Network.requestWillBeSent', { requestId: 'R2', request: { method: 'POST', url: 'https://www.yelp.com/graphql', postData: '{}' } });
+  // Non-/gql endpoint and a business error are still captured for the
+  // CreateReview operation only.
+  emit('Network.requestWillBeSent', { requestId: 'R2', request: { method: 'POST', url: 'https://www.yelp.com/graphql', postData: '{"operationName":"CreateReview","variables":{}}' } });
   emit('Network.responseReceived', { requestId: 'R2', response: { url: 'https://www.yelp.com/graphql', status: 400, mimeType: 'application/json' } });
   emit('Network.loadingFinished', { requestId: 'R2' });
   const B2 = { ...B, send: async () => ({ result: { body: '{"errors":[{"message":"CANNOT_CREATE_REVIEW_UPDATE"}]}' } }) };
@@ -2161,6 +2162,69 @@ test('journey probe JS runs without a double-IIFE and returns ctaCandidate', () 
   assert.equal(out.form.ctaKind, 'draft');
   assert.equal(out.form.ctaCandidate.text, 'Finish your draft');
   assert.match(out.form.ctaCandidate.href, /\/writeareview\/biz\//);
+});
+
+test('createReview is found across batch entries and before-click traffic is ignored', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const handlers = new Map();
+  const bodies = {
+    B1: JSON.stringify([{ data: { business: { encid: 'biz-1', __typename: 'Business' } } }, { data: { other: {} } }]),
+    B2: JSON.stringify([
+      { data: { business: { encid: 'biz-1', __typename: 'Business' } } },
+      { data: { createReview: { code: 'OK', review: { encid: 'rev-42' } } }, __typename: 'CreateReviewSuccess' },
+    ]),
+  };
+  const B = {
+    on: (m, fn) => { handlers.set(m, fn); return () => handlers.delete(m); },
+    send: async (m, p) => ({ result: { body: bodies[p.requestId] } }),
+  };
+  const emit = (m, p) => { const f = handlers.get(m); if (f) f(p); };
+  const tap = adapter._networkTap(B, 'S1');
+
+  // Auto-save/business traffic from the typing phase happens before click.
+  emit('Network.requestWillBeSent', { requestId: 'OLD', request: { method: 'POST', url: 'https://www.yelp.com/gql/batch', postData: '{"operationName":"SaveDraft"}' } });
+  emit('Network.responseReceived', { requestId: 'OLD', response: { url: 'https://www.yelp.com/gql/batch', status: 200, mimeType: 'application/json' } });
+  emit('Network.loadingFinished', { requestId: 'OLD' });
+  tap.reset();
+  assert.equal(tap.posts.length, 0, 'pre-click requests must be dropped');
+
+  // First real response is a business query with an encid: not the submission.
+  emit('Network.requestWillBeSent', { requestId: 'B1', request: { method: 'POST', url: 'https://www.yelp.com/gql/batch', postData: '[{"operationName":"GetBusinessReviewFeed"}]' } });
+  emit('Network.responseReceived', { requestId: 'B1', response: { url: 'https://www.yelp.com/gql/batch', status: 200, mimeType: 'application/json' } });
+  emit('Network.loadingFinished', { requestId: 'B1' });
+  assert.equal(await adapter._tapResult(B, 'S1', tap), null, 'business/encid payload must not count as the submission');
+  assert.equal(tap.posts[0].skipped, 'no_create_review');
+  assert.deepEqual(tap.posts[0].dataKeys, [['business'], ['other']]);
+
+  // The create operation lands later in the same batch.
+  emit('Network.requestWillBeSent', { requestId: 'B2', request: { method: 'POST', url: 'https://www.yelp.com/gql/batch', postData: '[{"operationName":"GetBusinessReviewFeed"},{"operationName":"CreateReview"}]' } });
+  emit('Network.responseReceived', { requestId: 'B2', response: { url: 'https://www.yelp.com/gql/batch', status: 200, mimeType: 'application/json' } });
+  emit('Network.loadingFinished', { requestId: 'B2' });
+  const res = await adapter._tapResult(B, 'S1', tap);
+  assert.equal(res.ok, true);
+  assert.equal(res.entry.data.createReview.review.encid, 'rev-42');
+  assert.deepEqual(tap.posts[1].operationNames, ['GetBusinessReviewFeed', 'CreateReview']);
+
+  // _classify reads the same entry, not arr[0].
+  const out = adapter._classify(200, res.body, false, res.json);
+  assert.equal(out.encid, 'rev-42');
+  assert.equal(out.verdict, 'created');
+});
+
+test('a drift from _classify keeps journey and submit_attempt in meta', () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const journey = { ok: true, steps: [{ url: 'https://www.yelp.com/biz/x' }], form: { ctaCandidate: { kind: 'draft', text: 'Finish your draft' } } };
+  const submitAttempt = { editorInitialLen: 120, editorBeforeLen: 0, editorAfterLen: 421, hitMatchesButton: true, posts: [], modal: null, navigatedTo: null };
+  let err = null;
+  try {
+    adapter._classifyWithMeta({ status: 200, body: '[]', json: [{ data: { business: {} } }], url: 'https://www.yelp.com/gql/batch', submitAttempt }, journey);
+  } catch (e) { err = e; }
+  assert.ok(err, 'must throw on a payload without createReview');
+  assert.equal(err.name, 'DriftError');
+  assert.deepEqual(err.meta.journey, journey);
+  assert.equal(err.meta.submitAttempt.editorInitialLen, 120);
+  assert.equal(err.meta.submitAttempt.hitMatchesButton, true);
+  assert.equal(err.meta.url, 'https://www.yelp.com/gql/batch');
 });
 
 test('page shells and challenges are not classified as SCHEMA_DRIFT', () => {

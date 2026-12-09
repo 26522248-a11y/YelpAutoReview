@@ -26,10 +26,77 @@ function cookieHeader(cookies, host, path = '/') {
   }).map(c => `${c.name}=${c.value}`).join('; ');
 }
 
-function firstError(arr) {
-  const e = Array.isArray(arr) && arr[0] && arr[0].errors;
-  if (!Array.isArray(e) || !e.length) return null;
-  return { message: String(e[0].message || ''), code: String((e[0].extensions && e[0].extensions.code) || '') };
+function batchEntries(json) {
+  if (Array.isArray(json)) return json;
+  return json && typeof json === 'object' ? [json] : [];
+}
+
+function operationNamesOf(postData) {
+  try {
+    const j = JSON.parse(String(postData || 'null'));
+    const arr = Array.isArray(j) ? j : [j];
+    return arr.map(x => (x && typeof x === 'object' ? x.operationName : null)).filter(Boolean).map(String);
+  } catch (e) {
+    return [];
+  }
+}
+
+function isCreateReviewOp(names) {
+  return (names || []).some(n => /create\s*review|post\s*review|submit\s*review|createReview/i.test(String(n)));
+}
+
+// A GQL batch can hold several operations; the create result is not necessarily
+// at index 0. Scan every entry.
+function createReviewEntry(json) {
+  const entries = batchEntries(json);
+  for (const e of entries) {
+    const data = e && e.data;
+    if (data && typeof data === 'object' && data.createReview) return { entry: e, node: data.createReview };
+  }
+  for (const e of entries) {
+    const data = e && e.data;
+    if (data && /CANNOT_CREATE_REVIEW_UPDATE/.test(JSON.stringify(data))) {
+      return { entry: e, node: null, cannotUpdate: true };
+    }
+  }
+  for (const e of entries) {
+    const errs = e && e.errors;
+    if (Array.isArray(errs) && errs.length) {
+      return {
+        entry: e,
+        node: null,
+        error: { message: String(errs[0].message || ''), code: String((errs[0].extensions && errs[0].extensions.code) || '') },
+      };
+    }
+  }
+  return null;
+}
+
+// Tap-side matcher: shape first, then the request's own operationName.
+function findCreateReviewPayload(json, opNames) {
+  const entries = batchEntries(json);
+  for (const e of entries) {
+    const data = e && e.data;
+    if (data && typeof data === 'object' && data.createReview) {
+      return { entry: e, kind: 'createReview', createReview: data.createReview };
+    }
+  }
+  for (const e of entries) {
+    const data = e && e.data;
+    if (data && /CANNOT_CREATE_REVIEW_UPDATE/.test(JSON.stringify(data))) {
+      return { entry: e, kind: 'cannotUpdate', data };
+    }
+  }
+  if (isCreateReviewOp(opNames)) {
+    for (const e of entries) {
+      if (e && Array.isArray(e.errors) && e.errors.length) return { entry: e, kind: 'errors', errors: e.errors };
+    }
+  }
+  return null;
+}
+
+function dataKeysOf(json) {
+  return batchEntries(json).slice(0, 4).map(e => (e && e.data && typeof e.data === 'object' ? Object.keys(e.data) : []));
 }
 
 function jsonOf(text) {
@@ -402,16 +469,33 @@ class YelpAdapter {
     return input;
   }
 
+  // Wrap the response parser so a drift still carries where we navigated and
+  // exactly what the submit attempt did.
+  _classifyWithMeta(dom, journey) {
+    try {
+      return this._classify(dom.status, dom.body, false, dom.json);
+    } catch (e) {
+      if (e && (e.name === 'DriftError' || e.code === CODES.SCHEMA_DRIFT)) {
+        e.meta = {
+          ...(e.meta || {}),
+          url: (dom && dom.url) || null,
+          journey: journey || null,
+          submitAttempt: (dom && dom.submitAttempt) || null,
+        };
+      }
+      throw e;
+    }
+  }
+
   _classify(status, text, html, json) {
-    const arr = json;
-    const first = arr && arr[0];
-    const data = first && first.data;
-    const node = data && data.createReview;
-    const err = firstError(arr);
-    if (!node && !err) {
+    const hit = createReviewEntry(json);
+    const first = batchEntries(json)[0];
+    const node = hit && hit.node;
+    const err = (hit && hit.error) || null;
+    if (!hit) {
       throw new DriftError('create: neither createReview nor errors present', {
         stage: 'action', status, body: text,
-        missing: ['0.data.createReview', '0.data.createReview.code', '0.data.createReview.review.encid', '0.errors'],
+        missing: ['data.createReview', 'data.createReview.code', 'data.createReview.review.encid', 'errors'],
       });
     }
     const code = (node && node.code) || (err && (err.code || err.message)) || null;
@@ -721,7 +805,7 @@ class YelpAdapter {
   // CDP Network tap: every POST to yelp.com in the submit window plus the JSON
   // responses, including bodies. Nothing touches the page's own JS objects.
   _networkTap(B, sid) {
-    const tap = { posts: [], responses: [], finished: new Set(), bodies: new Map(), navigatedTo: null, stop: null };
+    const tap = { posts: [], responses: [], finished: new Set(), bodies: new Map(), navigatedTo: null, stop: null, reset: null };
     if (typeof B.on !== 'function') return tap;
     const subs = [];
     subs.push(B.on('Network.requestWillBeSent', (p) => {
@@ -730,7 +814,12 @@ class YelpAdapter {
         if (String(req.method || '').toUpperCase() !== 'POST') return;
         const url = String(req.url || '');
         if (!/yelp\.com/.test(url)) return;
-        tap.posts.push({ requestId: p.requestId, url, at: now(), bodyHead: String(req.postData || '').slice(0, 400) });
+        tap.posts.push({
+          requestId: p.requestId, url, at: now(),
+          bodyHead: String(req.postData || '').slice(0, 400),
+          operationNames: operationNamesOf(req.postData),
+          status: null, dataKeys: [], skipped: null,
+        });
       } catch (e) { /* ignore */ }
     }));
     subs.push(B.on('Network.responseReceived', (p) => {
@@ -738,9 +827,13 @@ class YelpAdapter {
         const r = (p && p.response) || {};
         const url = String(r.url || '');
         if (!/yelp\.com/.test(url)) return;
-        const posted = tap.posts.some(x => x.requestId === p.requestId);
-        if (!posted && !/gql|graphql|review|batch/i.test(url)) return;
-        tap.responses.push({ requestId: p.requestId, url, status: Number(r.status) || 0, mimeType: String(r.mimeType || ''), at: now() });
+        // Only responses to a POST that started inside this tap window count.
+        const posted = tap.posts.find(x => x.requestId === p.requestId);
+        if (!posted) return;
+        tap.responses.push({
+          requestId: p.requestId, url, status: Number(r.status) || 0,
+          mimeType: String(r.mimeType || ''), at: now(), operationNames: posted.operationNames,
+        });
       } catch (e) { /* ignore */ }
     }));
     // A body can only be read after the stream is complete; reading on
@@ -754,13 +847,21 @@ class YelpAdapter {
         if (!f.parentId && /yelp\.com/.test(String(f.url || ''))) tap.navigatedTo = String(f.url);
       } catch (e) { /* ignore */ }
     }));
+    // Drop everything seen before the Post click: draft auto-saves and page
+    // loads from the typing phase must never be mistaken for the submission.
+    tap.reset = () => {
+      tap.posts.length = 0;
+      tap.responses.length = 0;
+      tap.finished.clear();
+      tap.bodies.clear();
+      tap.navigatedTo = null;
+    };
     tap.stop = () => { for (const un of subs) { try { if (typeof un === 'function') un(); } catch (e) { /* ignore */ } } };
     return tap;
   }
 
-  // Read the body of each finished JSON response and return the first one that
-  // looks like a create-review result. Endpoint-agnostic: matches business
-  // markers, not just /gql/batch.
+  // Read the body of each finished response and return only a real create-review
+  // payload. Anything else is summarised on the post and the wait continues.
   async _tapResult(B, sid, tap) {
     if (!tap || !tap.responses || !tap.responses.length) return null;
     for (const r of tap.responses.slice()) {
@@ -778,8 +879,11 @@ class YelpAdapter {
       tap.bodies.set(r.requestId, true);
       let json = null;
       try { json = JSON.parse(body); } catch (e) { json = null; }
-      const marker = /CreateReview|CANNOT_CREATE_REVIEW_UPDATE|"reviewId"|"review_id"|"encid"/i.test(body);
-      if (marker) return { ok: true, status: r.status, body, json, url: r.url };
+      const post = tap.posts.find(x => x.requestId === r.requestId);
+      if (post) { post.status = r.status; post.dataKeys = dataKeysOf(json); }
+      const hit = findCreateReviewPayload(json, r.operationNames);
+      if (hit) return { ok: true, status: r.status, body, json, entry: hit.entry, url: r.url };
+      if (post) post.skipped = 'no_create_review';
     }
     return null;
   }
@@ -999,6 +1103,8 @@ class YelpAdapter {
     try {
       await B.send('Network.enable', {}, sid);
       tap = this._networkTap(B, sid);
+      // Window starts here: only requests triggered by the Post click count.
+      if (tap && typeof tap.reset === 'function') tap.reset();
       await B.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: box.x, y: box.y }, sid);
       await sleep(80 + rng.int(0, 120));
       await B.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: box.x, y: box.y, button: 'left', clickCount: 1 }, sid).catch(() => null);
@@ -1030,7 +1136,11 @@ class YelpAdapter {
       await sleep(250);
     }
 
-    submitAttempt.posts = (tap && tap.posts ? tap.posts : []).map(p => ({ url: p.url, at: p.at, bodyHead: p.bodyHead }));
+    submitAttempt.posts = (tap && tap.posts ? tap.posts : []).map(p => ({
+      url: p.url, at: p.at, operationNames: p.operationNames || [],
+      status: p.status, dataKeys: p.dataKeys || [], skipped: p.skipped || null,
+      bodyHead: p.bodyHead,
+    }));
     submitAttempt.navigatedTo = (tap && tap.navigatedTo) || null;
     const editorAfter = await editorText().catch(() => '');
     submitAttempt.editorAfterLen = editorAfter.length;
@@ -1290,7 +1400,13 @@ class YelpAdapter {
         err.url = state.url;
         throw err;
       }
-      return { ...this._classify(dom.status, dom.body, false, dom.json), journey, mode: 'dom' };
+      let classified;
+      try {
+        classified = this._classifyWithMeta(dom, journey);
+      } catch (e) {
+        throw e;
+      }
+      return { ...classified, journey, submitAttempt: (dom && dom.submitAttempt) || null, mode: 'dom' };
     } catch (e) {
       if (isCdpDisconnectError(e)) {
         if (B && B.chrome && B.chrome.pid) killBrowserTree(B.chrome.pid);
@@ -1389,4 +1505,4 @@ function createYelpAdapter(opts) {
   return new YelpAdapter(opts);
 }
 
-module.exports = { createYelpAdapter, YelpAdapter, parseProfile, cookieHeader, classifyPageLoad, ctaKindOf, pickReviewCta, editorLengthVerdict, journeyProbeJs, HOST, sleep };
+module.exports = { createYelpAdapter, YelpAdapter, parseProfile, cookieHeader, classifyPageLoad, ctaKindOf, pickReviewCta, editorLengthVerdict, journeyProbeJs, createReviewEntry, findCreateReviewPayload, operationNamesOf, HOST, sleep };
