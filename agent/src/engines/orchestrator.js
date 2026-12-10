@@ -4,7 +4,7 @@
 
 const { CircuitBreaker } = require('../core/breaker');
 const { RateLimiter, Semaphore, sleep, jitter, now, ownerId } = require('../core/util');
-const { createRuntime } = require('./runtimeFactory');
+const { createRuntime, effectiveActionWatermark } = require('./runtimeFactory');
 
 class Orchestrator {
   constructor(opts) {
@@ -139,8 +139,8 @@ class Orchestrator {
         if (now() >= opts.endAt) { this._stop('timeout'); break; }
         if (kind === 'recon' && this.reconTicks >= opts.reconBudget) break;
         if (kind === 'action' && this.actionCount >= opts.actionBudget) { this._stop('budget'); break; }
-        if (kind === 'recon' && this.activeStages.action && Number(this.cfg.recon.actionWatermark) > 0) {
-          if (this.bridge.actionBacklog() >= Number(this.cfg.recon.actionWatermark)) {
+        if (kind === 'recon' && this.activeStages.action && effectiveActionWatermark(this.cfg) > 0) {
+          if (this.bridge.actionBacklog() >= effectiveActionWatermark(this.cfg)) {
             await sleep(jitter(this.cfg.timeouts.idlePollMs, 0.4), this.signal || undefined).catch(() => {});
             continue;
           }
@@ -208,6 +208,7 @@ class Orchestrator {
 
         if (this.cfg.worker.recycleAfter > 0 && ticks % this.cfg.worker.recycleAfter === 0) {
           try { adapter.close(); } catch (e) {}
+          try { this.runtime.closeBrowsers(); } catch (e) {}
           makeAdapter();
           this.log.debug('adapter_recycled', { kind, ticks });
         }

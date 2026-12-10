@@ -17,12 +17,22 @@ const { CoReviewGraph } = require('../analytics/graph');
 const { ContentAuditor } = require('../content/style');
 const { PreflightGuard } = require('../content/guard');
 const timing = require('../content/timing');
+const { BrowserSessions } = require('../core/browserSessions');
 const { ReconEngine } = require('./recon');
 const { ActionEngine } = require('./action');
 const { createYelpAdapter } = require('../adapters/yelp');
 const { MockAdapter, faultsFromEnv } = require('../adapters/mock');
 
 const NOOP_LOG = { debug() {}, info() {}, warn() {}, error() {} };
+
+// A browser handoff must be consumed immediately: keeping four recon browsers
+// parked while action backlog builds is a memory/footprint leak, not a queue
+// optimization. Non-browser transports keep the configured watermark.
+function effectiveActionWatermark(cfg) {
+  const configured = Number(cfg && cfg.recon && cfg.recon.actionWatermark) || 0;
+  if (configured > 0 && cfg && cfg.adapters && cfg.adapters.actionTransport === 'browser') return 1;
+  return configured;
+}
 
 function createRuntime(cfg, deps = {}) {
   const log = deps.log || NOOP_LOG;
@@ -53,7 +63,9 @@ function createRuntime(cfg, deps = {}) {
     return createYelpAdapter({ cfg, log });
   });
 
-  const browserSessions = deps.browserSessions || new Map();
+  const browserSessions = deps.browserSessions || new BrowserSessions(
+    cfg.chrome && cfg.chrome.browserSessionTtlMs,
+  );
 
   const runtime = {
     cfg, log, bridge, forensics, proxies, browserSessions,
@@ -83,8 +95,17 @@ function createRuntime(cfg, deps = {}) {
     },
 
     closeBrowsers() {
+      if (browserSessions && typeof browserSessions.closeAll === 'function') {
+        try { browserSessions.closeAll(); } catch (e) { /* ignore */ }
+        return;
+      }
       for (const b of browserSessions.values()) { try { b.close(); } catch (e) { /* ignore */ } }
       browserSessions.clear();
+    },
+
+    sweepBrowsers(at) {
+      if (browserSessions && typeof browserSessions.sweep === 'function') return browserSessions.sweep(at);
+      return 0;
     },
 
     close() {
@@ -94,4 +115,4 @@ function createRuntime(cfg, deps = {}) {
   return runtime;
 }
 
-module.exports = { createRuntime };
+module.exports = { createRuntime, effectiveActionWatermark };

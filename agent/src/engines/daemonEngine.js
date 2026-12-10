@@ -6,7 +6,7 @@
 const { CircuitBreaker } = require('../core/breaker');
 const { Latency } = require('../core/metrics');
 const { RateLimiter, Semaphore, sleep, jitter, now, ownerId } = require('../core/util');
-const { createRuntime } = require('./runtimeFactory');
+const { createRuntime, effectiveActionWatermark } = require('./runtimeFactory');
 
 class DaemonEngine {
   constructor(opts = {}) {
@@ -59,13 +59,23 @@ class DaemonEngine {
     this.slots[kind] = Math.max(0, Math.min(1, Number(n)));
   }
 
-  pause() { this.paused = true; this.log.info('engine_paused', {}); }
+  pause() {
+    this.paused = true;
+    try { this.runtime.closeBrowsers(); } catch (e) { /* ignore */ }
+    this.log.info('engine_paused', {});
+  }
   resume() { this.paused = false; this.log.info('engine_resumed', {}); }
   stop(reason = 'signal') {
     if (this.stopped) return;
     this.stopped = true;
     try { this.runtime.closeBrowsers(); } catch (e) { /* ignore */ }
     this.log.info('engine_stop', { reason });
+  }
+
+  // Browser handoff is one item deep. The configured watermark still applies
+  // to impit/http transports, where no Chrome handle is parked.
+  effectiveWatermark() {
+    return effectiveActionWatermark(this.cfg);
   }
 
   _persistBreakers() {
@@ -117,8 +127,9 @@ class DaemonEngine {
     if (this.signal && this.signal.aborted) return null;
     if (this.bridge.isPaused()) return null;
     const adapter = this._adapter();
-    const plan = this.cfg.recon.actionWatermark > 0
-      && this.bridge.actionBacklog() >= Number(this.cfg.recon.actionWatermark)
+    const watermark = this.effectiveWatermark();
+    const plan = watermark > 0
+      && this.bridge.actionBacklog() >= watermark
       ? 'action' : 'recon';
 
     const run = async kind => {
@@ -143,6 +154,7 @@ class DaemonEngine {
         if (this.cfg.worker.recycleAfter > 0 && this.ticks % this.cfg.worker.recycleAfter === 0) {
           try { this.adapter.close(); } catch (e) { /* ignore */ }
           this.adapter = null;
+          try { this.runtime.closeBrowsers(); } catch (e) { /* ignore */ }
         }
         return { kind, res };
       } catch (e) {

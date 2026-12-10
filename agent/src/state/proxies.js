@@ -51,7 +51,10 @@ function parseProxyLine(line) {
 }
 
 function keyOf(px) {
-  return `${px.host}:${px.port}|${px.kind}|${sha1(px.u || 'none').slice(0, 8)}`;
+  // Full user identity, not host:port. Gateway pools (Oxylabs/SocksNode) share
+  // one host:port across every session; truncating this hash or falling back to
+  // host:port makes byId() return the first entry and loses the pinned exit.
+  return `${px.host}:${px.port}|${px.kind}|${sha1(px.u || 'none')}`;
 }
 
 function parseProxies(text) {
@@ -106,10 +109,23 @@ class ProxyPool {
   byId(id) {
     if (!id) return null;
     const raw = String(id).trim();
-    // 1) exact key (host:port|kind|sha1(user)[0:8]) — the only unambiguous form
+    // 1) exact key (host:port|kind|sha1(user)) — the only unambiguous form
     //    on gateways where many sessions share one host:port.
     const byKey = this.items.find(px => px.key === raw);
     if (byKey) return byKey;
+    // 1b) legacy key from older builds: host:port|kind|8-char hash. Match the
+    //     hash prefix so an existing pin survives the full-hash migration.
+    const legacy = raw.match(/^([^|]+)\|([^|]+)\|([0-9a-f]{8,40})$/i);
+    if (legacy) {
+      const [host, port] = legacy[1].split(':');
+      const hit = this.items.find(px => (
+        px.host === host
+        && Number(px.port) === Number(port)
+        && px.kind === legacy[2]
+        && sha1(px.u || 'none').slice(0, legacy[3].length) === legacy[3].toLowerCase()
+      ));
+      if (hit) return hit;
+    }
     // 2) full line host:port:user:pass
     const full = this.items.find(px => `${px.host}:${px.port}:${px.u}:${px.p}` === raw);
     if (full) return full;
@@ -132,6 +148,25 @@ class ProxyPool {
       if (h.dead) return false;
       return !(Number(h.until) > t);
     });
+  }
+
+  // Health lookup for a pinned proxy. `byId` deliberately resolves legacy
+  // host:port pins, so this must use the resolved entry's key.
+  healthFor(idOrProxy) {
+    const px = typeof idOrProxy === 'string' ? this.byId(idOrProxy) : idOrProxy;
+    if (!px) return { missing: true, dead: true, until: 0, alive: false };
+    // Existing health files use the pre-migration 8-char key. Read both so a
+    // dead/cooldown exit cannot be skipped just because the key format changed.
+    const legacyKey = `${px.host}:${px.port}|${px.kind}|${sha1(px.u || 'none').slice(0, 8)}`;
+    const h = this.health[px.key] || this.health[legacyKey] || {};
+    const until = Number(h.until) || 0;
+    return {
+      key: px.key,
+      missing: false,
+      dead: !!h.dead,
+      until,
+      alive: !h.dead && !(until > now()),
+    };
   }
 
   score(px) {

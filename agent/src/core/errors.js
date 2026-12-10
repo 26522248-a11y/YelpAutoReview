@@ -17,6 +17,8 @@ const CODES = Object.freeze({
   LOCKED: 'LOCKED',
   PROXY_DEAD: 'PROXY_DEAD',
   PROXY_EXHAUSTED: 'PROXY_EXHAUSTED',
+  PINNED_PROXY_DEAD: 'PINNED_PROXY_DEAD',
+  PINNED_PROXY_COOLDOWN: 'PINNED_PROXY_COOLDOWN',
   NETWORK_TIMEOUT: 'NETWORK_TIMEOUT',
   TIMEOUT: 'TIMEOUT',
   RATE_LIMITED: 'RATE_LIMITED',
@@ -50,12 +52,14 @@ const RETRYABLE = new Set([
   CODES.ACCOUNT_COOLDOWN,
   CODES.CHALLENGE_BLOCKED,
   CODES.PAGE_LOAD_INCOMPLETE,
+  CODES.PINNED_PROXY_COOLDOWN,
 ]);
 
 const PERMANENT = new Set([
   CODES.SCHEMA_DRIFT, CODES.RESPONSE_TOO_LARGE, CODES.ACCOUNT_BANNED, CODES.AUTH_INVALID,
   CODES.VALIDATION_FAILED, CODES.CONFIG_ERROR, CODES.USAGE_ERROR, CODES.TARGET_CONDITION_NOT_MET,
   CODES.NEEDS_EMAIL, CODES.TARGET_NOT_ENRICHED, CODES.ACCOUNT_GEO_UNPINNED,
+  CODES.PINNED_PROXY_DEAD,
 ]);
 
 class AppError extends Error {
@@ -91,6 +95,8 @@ function codeOf(e) {
   // is a transport problem: retryable, never AUTH_INVALID.
   if (/profile[_ ]?check[_ ]?(inconclusive|timeout)/.test(msg)) return CODES.NETWORK_TIMEOUT;
   if (/proxy exhausted|no .*proxies|proxy pool (is )?empty/.test(msg)) return CODES.PROXY_EXHAUSTED;
+  if (/pinned proxy.*(dead|missing|re-pin)/.test(msg)) return CODES.PINNED_PROXY_DEAD;
+  if (/pinned proxy.*(cooldown|cooling)|retryafterms/.test(msg)) return CODES.PINNED_PROXY_COOLDOWN;
   if (/407|proxy auth|proxy 40\d|dead proxy/.test(msg)) return CODES.PROXY_DEAD;
   if (status === 407 || status === 403) return CODES.PROXY_DEAD;
   if (/429|rate.?limit|too many requests/.test(msg)) return CODES.RATE_LIMITED;
@@ -126,7 +132,8 @@ function decideExit(outcome) {
   if (errors.CONFIG_ERROR || errors.USAGE_ERROR || errors.LOCKED) return EXIT.CONFIG;
   if (outcome.timedOut) return errors.CONFIG_ERROR ? EXIT.CONFIG : EXIT.TRANSIENT;
   if ((outcome.drift && outcome.drift.length) || errors.SCHEMA_DRIFT) return EXIT.DRIFT;
-  if (errors.PROXY_EXHAUSTED || errors.PROXY_DEAD || outcome.resourceExhausted) return EXIT.RESOURCE;
+  if (errors.PROXY_EXHAUSTED || errors.PROXY_DEAD || errors.PINNED_PROXY_DEAD || outcome.resourceExhausted) return EXIT.RESOURCE;
+  if (errors.PINNED_PROXY_COOLDOWN) return EXIT.TRANSIENT;
   const a = outcome.action || {};
   if (a.sessionExpired >= 2 && a.mutated > 0 && a.sessionExpired >= Math.ceil(a.mutated / 2)) return EXIT.RESOURCE;
   if ((outcome.proxyDead || 0) >= 3) return EXIT.RESOURCE;
@@ -148,6 +155,9 @@ function hintFor(code, outcome) {
     case CODES.PROXY_DEAD:
     case CODES.PROXY_EXHAUSTED:
       return 'Add/replace proxies in proxies.txt, then: node agent/bin/cli.js doctor --probe --json';
+    case CODES.PINNED_PROXY_DEAD:
+    case CODES.PINNED_PROXY_COOLDOWN:
+      return 'The account is pinned to an unavailable proxy exit. Re-pin deliberately: node agent/bin/cli.js identity --action pin --email <email> --city "<city>" --proxy <host:port> --json';
     case CODES.SESSION_EXPIRED:
     case CODES.AUTH_INVALID:
     case CODES.NEEDS_EMAIL:

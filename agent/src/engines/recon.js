@@ -52,18 +52,50 @@ class ReconEngine {
     if (this.offline) return null;
     if (acc && acc.sticky_proxy_id) {
       const pinned = this.proxies.byId(acc.sticky_proxy_id);
-      if (!pinned) throw new AppError(CODES.PROXY_EXHAUSTED, `pinned proxy missing: ${acc.sticky_proxy_id}`, {
-        hint: 'Restore the proxy in proxies.txt or re-pin the account with identity pin --proxy.',
-      });
-      return { ...pinned, key: pinned.key };
+      if (!pinned) {
+        throw new AppError(CODES.PINNED_PROXY_DEAD, `pinned proxy missing: ${acc.sticky_proxy_id}`, {
+          hint: 'Re-pin the account to a live exit: identity pin --proxy <host:port>.',
+          account: acc.email, proxyId: acc.sticky_proxy_id,
+        });
+      }
+      const health = typeof this.proxies.healthFor === 'function'
+        ? this.proxies.healthFor(pinned)
+        : { alive: true, dead: false, until: 0 };
+      if (health.missing || health.dead) {
+        throw new AppError(CODES.PINNED_PROXY_DEAD, `pinned proxy is dead: ${acc.sticky_proxy_id}`, {
+          hint: 'Re-pin the account deliberately; do not let it rotate to a new metro.',
+          account: acc.email, proxyId: acc.sticky_proxy_id,
+        });
+      }
+      if (Number(health.until) > now()) {
+        throw new AppError(CODES.PINNED_PROXY_COOLDOWN, `pinned proxy cooling down: ${acc.sticky_proxy_id}`, {
+          retryAfterMs: Math.max(1000, Number(health.until) - now()),
+          account: acc.email, proxyId: acc.sticky_proxy_id,
+        });
+      }
+      // Gateway picks carry a per-account session suffix in `u`; proxy_session
+      // preserves it because host:port alone cannot identify the exit. Legacy
+      // rows stored the old key (or host:port) in this column, which is not a
+      // username; never feed that back into proxy auth.
+      const rawSession = String(acc.proxy_session || '');
+      const sessionUser = rawSession
+        && !rawSession.includes('|')
+        && !/^[^:]+:\d+$/.test(rawSession)
+        ? rawSession
+        : null;
+      return { ...pinned, u: sessionUser || pinned.u, key: pinned.key };
     }
     const px = this.proxies.pick({ ttl: this.cfg.recon.proxyTtlSec });
     if (!px) throw new AppError(CODES.PROXY_EXHAUSTED, 'proxy pool is empty');
     // First successful pick becomes the account's home exit — permanently.
+    // The full key (host:port|kind|sha1(user)) and the exact session user are
+    // both persisted so a gateway pin cannot collapse to the first entry.
+    const stickyId = px.key || `${px.host}:${px.port}`;
     this.bridge.upsertAccount({
-      email: acc.email, stickyProxyId: `${px.host}:${px.port}`, proxySession: `${px.host}:${px.port}`,
+      email: acc.email, stickyProxyId: stickyId, proxySession: px.u || null,
     });
-    acc.sticky_proxy_id = `${px.host}:${px.port}`;
+    acc.sticky_proxy_id = stickyId;
+    acc.proxy_session = px.u || null;
     return px;
   }
 
@@ -338,6 +370,18 @@ class ReconEngine {
           body: (isDrift ? e.body : (e.meta && e.meta.body)) || '',
         });
         this.bridge.markDrift(item.id, drift);
+      }
+
+      if (info.code === CODES.PINNED_PROXY_COOLDOWN) {
+        const waitMs = Math.max(1000, Number(e.meta && e.meta.retryAfterMs) || 60000);
+        const next = now() + waitMs;
+        try {
+          this.bridge.deferRecon(item.id, { code: info.code, message: info.message, nextRunAt: next });
+        } catch (e2) { /* lease raced */ }
+        this.log.warn('recon_pinned_proxy_cooldown', {
+          id: item.id, account: item.account, proxy: e.meta && e.meta.proxyId, retryAfterMs: waitMs,
+        });
+        return { id: item.id, state: 'RECON_FAILED', code: info.code, retryAfterMs: waitMs, ms: now() - t0, mutated: false };
       }
 
       if (info.code === CODES.PROXY_DEAD) {

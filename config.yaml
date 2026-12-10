@@ -68,6 +68,7 @@ agent:
     dwellMinMs: 2500
     dwellMaxMs: 7000
     preSubmitMs: 400
+    browserSessionTtlMs: 120000      # recon -> action handoff; stale Chrome is reaped
   breaker:
     window: 20
     minSamples: 8

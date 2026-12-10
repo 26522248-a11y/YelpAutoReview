@@ -722,6 +722,30 @@ class Bridge {
     });
   }
 
+  // A pinned exit in cooldown is a scheduling condition, not a failed attempt:
+  // release the item until health.until without spending attempts_recon.
+  deferRecon(id, { code, message, nextRunAt }) {
+    return this._tx(() => {
+      const cur = this.get(id);
+      if (!cur) throw new AppError(CODES.UNKNOWN_ERROR, `missing item ${id}`);
+      if (cur.state !== 'RECON_LOCKED') {
+        throw new AppError(CODES.LEASE_EXPIRED, `recon defer rejected for ${id} (state=${cur.state})`);
+      }
+      const r = this._transition(id, ['RECON_LOCKED'], 'RECON_FAILED', {
+        lease_owner: null, lease_until: null,
+        next_run_at: Number(nextRunAt || now()),
+        error_code: code || CODES.PINNED_PROXY_COOLDOWN,
+        error_msg: truncate(message, 500),
+        attempts_recon: Math.max(0, Number(cur.attempts_recon || 1) - 1),
+      });
+      this.event(id, 'recon', 'RECON_DEFERRED', code || CODES.PINNED_PROXY_COOLDOWN, {
+        message: truncate(message, 300),
+        nextRunAt: Number(nextRunAt || now()),
+      });
+      return r;
+    });
+  }
+
   markDrift(id, meta) {
     this.db.prepare('UPDATE items SET drift_json=?, updated_at=? WHERE id=?')
       .run(JSON.stringify(meta || {}), now(), String(id));

@@ -1876,6 +1876,134 @@ test('a pre-submit failure does not burn the target cooldown', async () => {
   } finally { bridge.close(); }
 });
 
+test('browser sessions cap at one handoff and expire stale handles', async () => {
+  const { BrowserSessions } = require('../src/core/browserSessions');
+  const { effectiveActionWatermark } = require('../src/engines/runtimeFactory');
+  assert.equal(effectiveActionWatermark({ recon: { actionWatermark: 4 }, adapters: { actionTransport: 'browser' } }), 1);
+  assert.equal(effectiveActionWatermark({ recon: { actionWatermark: 4 }, adapters: { actionTransport: 'impit' } }), 4);
+  assert.equal(effectiveActionWatermark({ recon: { actionWatermark: 0 }, adapters: { actionTransport: 'browser' } }), 0);
+
+  let closed = 0;
+  const sessions = new BrowserSessions(1000);
+  sessions.set('a@example.com', { close() { closed++; } });
+  assert.equal(sessions.size, 1);
+  await sleep(1050);
+  assert.equal(sessions.sweep(), 1);
+  assert.equal(closed, 1);
+  assert.equal(sessions.size, 0);
+
+  const live = new BrowserSessions(120000);
+  live.set('b@example.com', { close() { closed++; } });
+  assert.equal(typeof live.take('b@example.com'), 'object');
+  assert.equal(live.size, 0);
+
+  const dir = tmpDir('daemon-browser-pause');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.adapters.actionTransport = 'browser';
+  cfg.recon.actionWatermark = 4;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const handles = new BrowserSessions(120000);
+  handles.set('c@example.com', { close() { closed++; } });
+  try {
+    const engine = new DaemonEngine({
+      cfg, bridge, proxies: null, forensics: null,
+      log: { debug() {}, info() {}, warn() {}, error() {} },
+      runtime: {
+        closeBrowsers: () => handles.closeAll(),
+        sweepBrowsers: () => handles.sweep(),
+        adapterFactory: () => ({ close() {} }),
+        reconEngine: () => ({ tick: async () => null }),
+        actionEngine: () => ({ tick: async () => null }),
+      },
+    });
+    assert.equal(engine.effectiveWatermark(), 1);
+    engine.pause();
+    assert.equal(handles.size, 0);
+  } finally { bridge.close(); }
+});
+
+test('gateway proxies keep distinct full user identities for sticky pins', () => {
+  const { parseProxies, ProxyPool, keyOf } = require('../src/state/proxies');
+  const items = parseProxies('gateway-user-a:pass-a\ngateway-user-b:pass-b\n');
+  assert.equal(items.length, 2);
+  assert.notEqual(items[0].key, items[1].key);
+  const pool = new ProxyPool({ items });
+  assert.equal(pool.byId(items[0].key).u, 'gateway-user-a');
+  assert.equal(pool.byId(items[1].key).u, 'gateway-user-b');
+  assert.ok(!items[0].key.includes(':pass-a'), 'key must not expose the password');
+
+  // Existing accounts were pinned with the old 8-char hash. They must still
+  // resolve, and the old key stored in proxy_session must never become a user.
+  const parts = keyOf(items[0]).split('|');
+  const legacyKey = `${parts[0]}|${parts[1]}|${parts[2].slice(0, 8)}`;
+  assert.equal(pool.byId(legacyKey).u, 'gateway-user-a');
+  const { ReconEngine } = require('../src/engines/recon');
+  const engine = new ReconEngine({
+    cfg: { recon: { proxyTtlSec: 60 } }, bridge: null, adapter: null, proxies: pool,
+    log: { debug() {}, info() {}, warn() {}, error() {} },
+  });
+  const out = engine._proxyFor({
+    email: 'legacy@example.com', sticky_proxy_id: legacyKey, proxy_session: legacyKey,
+  });
+  assert.equal(out.u, 'gateway-user-a', 'legacy proxy_session must not be used as a username');
+  const healthPool = new ProxyPool({ items });
+  healthPool.health[legacyKey] = { dead: true, until: 0 };
+  assert.equal(healthPool.healthFor(items[0]).dead, true, 'legacy health keys must still gate the pin');
+});
+
+test('a dead pinned proxy fails fast and a cooling pin defers without an attempt', async () => {
+  const { ReconEngine } = require('../src/engines/recon');
+  const { parseProxies, ProxyPool } = require('../src/state/proxies');
+  const dir = tmpDir('pinned-health');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = false;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const text = 'A review long enough to satisfy the recon contract and describe a real visit.';
+  const mkPool = () => new ProxyPool({ items: parseProxies('10.9.9.9:8080\n') });
+  const mkItem = (suffix, pool) => {
+    const email = `pin-${suffix}@example.com`;
+    bridge.upsertAccount({
+      email, pass: 'p', state: 'valid', city: 'San Francisco', tz: 'America/Los_Angeles',
+      locale: 'en-US', stickyProxyId: pool.all()[0].key, proxySession: pool.all()[0].u,
+    });
+    bridge.seedItems([{ account: email, target: `biz-pin-${suffix}`, payload: { alias: `biz-pin-${suffix}`, rating: 5, text } }]);
+    return email;
+  };
+  try {
+    const deadPool = mkPool();
+    deadPool.report(deadPool.all()[0], false, '407');
+    deadPool.report(deadPool.all()[0], false, '407');
+    mkItem('dead', deadPool);
+    const deadEngine = new ReconEngine({
+      cfg, bridge, adapter: { close() {} }, proxies: deadPool, forensics: null,
+      log: { debug() {}, info() {}, warn() {}, error() {} },
+    });
+    const dead = await deadEngine.tick('w');
+    assert.equal(dead.state, 'QUARANTINE');
+    assert.equal(dead.code, 'PINNED_PROXY_DEAD');
+    const deadRow = bridge.db.prepare("SELECT error_code FROM items WHERE target='biz-pin-dead'").get();
+    assert.equal(deadRow.error_code, 'PINNED_PROXY_DEAD');
+
+    const coolPool = mkPool();
+    const px = coolPool.all()[0];
+    coolPool.report(px, false, '429');
+    const wait = Number(coolPool.healthFor(px).until) - Date.now();
+    assert.ok(wait > 60000);
+    mkItem('cool', coolPool);
+    const coolEngine = new ReconEngine({
+      cfg, bridge, adapter: { close() {} }, proxies: coolPool, forensics: null,
+      log: { debug() {}, info() {}, warn() {}, error() {} },
+    });
+    const cool = await coolEngine.tick('w');
+    assert.equal(cool.state, 'RECON_FAILED');
+    assert.equal(cool.code, 'PINNED_PROXY_COOLDOWN');
+    const coolRow = bridge.db.prepare("SELECT attempts_recon,next_run_at,error_code FROM items WHERE target='biz-pin-cool'").get();
+    assert.equal(coolRow.error_code, 'PINNED_PROXY_COOLDOWN');
+    assert.equal(coolRow.attempts_recon, 0, 'a cooldown defer must not burn a recon attempt');
+    assert.ok(Number(coolRow.next_run_at) > Date.now() + 60000);
+  } finally { bridge.close(); }
+});
+
 test('CANNOT_CREATE_REVIEW_UPDATE classifies as already without encid', () => {
   const a = Object.create(YelpAdapter.prototype);
   const body = JSON.stringify([{ data: { createReview: { code: 'CANNOT_CREATE_REVIEW_UPDATE' } } }]);

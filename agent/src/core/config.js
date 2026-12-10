@@ -56,6 +56,7 @@ const DEFAULTS = {
     dwellMinMs: 2500,
     dwellMaxMs: 7000,
     preSubmitMs: 400,
+    browserSessionTtlMs: 120000, // recon -> action handoff; stale Chrome is reaped
   },
   breaker: { window: 20, minSamples: 8, errorRate: 0.25, baseMs: 2000, maxMs: 120000, halfOpenProbes: 1, staleAfterMs: 300000 },
   worker: { recycleAfter: 40 },
@@ -211,7 +212,7 @@ const SCHEMA = {
     launchMinMs: D.num, launchMaxMs: D.num, launchWindowMs: D.num,
     launchLockTtlMs: D.num, cdpConnectMs: D.num, cdpNavMs: D.num, cdpCreateMs: D.num,
     profileDeleteRetries: D.num, profileDeleteDelayMs: D.num, journey: D.bool,
-    dwellMinMs: D.num, dwellMaxMs: D.num, preSubmitMs: D.num,
+    dwellMinMs: D.num, dwellMaxMs: D.num, preSubmitMs: D.num, browserSessionTtlMs: D.num,
   },
   breaker: { window: D.num, minSamples: D.num, errorRate: D.num, baseMs: D.num, maxMs: D.num, halfOpenProbes: D.num, staleAfterMs: D.num },
   worker: { recycleAfter: D.num },

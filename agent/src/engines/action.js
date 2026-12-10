@@ -92,12 +92,19 @@ class ActionEngine {
 
   // Take ownership of a live browser handle (recon may have left one). Removing
   // it from the registry before use means every early return is safe: the tick's
-  // finally block always closes it.
+  // finally block always closes it. Supports both BrowserSessions (TTL-aware)
+  // and a plain Map used by tests/callers.
   _takeHandle(email) {
-    if (!this.browserSessions || !this.browserSessions.has(email)) return null;
-    const h = this.browserSessions.get(email);
-    this.browserSessions.delete(email);
-    return h;
+    if (!this.browserSessions) return null;
+    let h = null;
+    if (typeof this.browserSessions.take === 'function') {
+      h = this.browserSessions.take(email);
+    } else {
+      if (!this.browserSessions.has(email)) return null;
+      h = this.browserSessions.get(email);
+      this.browserSessions.delete(email);
+    }
+    return h && h.handle ? h.handle : h;
   }
 
   _closeHandle(h) {
