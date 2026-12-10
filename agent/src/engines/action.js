@@ -111,7 +111,11 @@ class ActionEngine {
     try {
       if (!encid) return;
       const counts = this.cfg.observer && this.cfg.observer.cohortsDays ? this.cfg.observer.cohortsDays : [1, 3, 7, 30];
-      const tag = `${this.cfg.adapters.actionTransport || 'impit'}|${item.account}`;
+      // Cohorts are grouped by experiment config, never by account identity:
+      // an email in config_tag both splits every GROUP BY and leaks the author
+      // into the "anonymous" observer table.
+      const version = (this.cfg.observer && this.cfg.observer.configTag) || 'v1-anti-filter';
+      const tag = `${this.cfg.adapters.actionTransport || 'impit'}|${version}`;
       this.bridge.scheduleObserverChecks(item.id, item.target, encid, counts, tag);
     } catch (e) { /* scheduling must never fail an action */ }
   }

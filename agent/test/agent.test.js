@@ -2541,6 +2541,101 @@ test('chrome is launched with WebRTC IP isolation and a per-account locale', () 
   assert.ok(/--lang=' \+ \(o\.locale/.test(src));
 });
 
+test('observer enrich reuses the warm cookie jar and falls back to Fusion', async () => {
+  const { Observer } = require('../src/engines/observer');
+  const dir = tmpDir('observer-warm');
+  const cfg = loadConfig({ dataDir: dir });
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const log = { info() {}, warn() {}, debug() {}, error() {} };
+  try {
+    const seen = [];
+    const fakePool = {
+      request: async (req) => {
+        seen.push(req);
+        if (req.path === '/') {
+          return { status: 200, headers: { 'set-cookie': ['datadome=abc123; Path=/; Secure', 'sp=sess1; Path=/'] }, text: '<html>home</html>' };
+        }
+        return { status: 403, headers: {}, text: '<html><body>captcha-delivery</body></html>' };
+      },
+    };
+    const obs = Object.create(Observer.prototype);
+    obs.cfg = cfg;
+    obs.log = log;
+    obs.adapter = { _pool: () => fakePool };
+    const res = await obs._html({}, '/biz/x');
+    assert.equal(res.status, 403);
+    assert.equal(seen.length, 2);
+    assert.equal(seen[0].path, '/');
+    assert.match(String(seen[1].headers.cookie), /datadome=abc123/);
+    assert.match(String(seen[1].headers.cookie), /sp=sess1/);
+    assert.equal(seen[1].headers.referer, 'https://www.yelp.com/');
+
+    // Fusion fallback when the anonymous read is blocked.
+    const real = new Observer({ cfg, bridge, log });
+    real.adapter = {
+      resolve: async () => ({ biz: 'BIZ-FUSION', name: 'F' }),
+      close() {},
+    };
+    real._html = async () => ({ status: 403, headers: {}, text: '<html>denied</html>' });
+    process.env.YELP_FUSION_API_KEY = '';
+    const out = await real.enrichTarget('biz-fusion');
+    assert.equal(out.city, null);
+    assert.equal(out.complete, false);
+    assert.ok(out.error, 'a blocked enrich must report why');
+  } finally { bridge.close(); }
+});
+
+test('cohort config_tag never contains an account email', async () => {
+  const { ActionEngine } = require('../src/engines/action');
+  const dir = tmpDir('cohort-tag');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  cfg.observer.configTag = 'v1-anti-filter';
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 60000, leaseActionMs: 60000 });
+  const text = 'This review is long enough to pass the minimum length requirement and describe a real visit.';
+  try {
+    bridge.upsertTarget({ alias: 'biz-tag', biz: 'BIZ-TAG', name: 'T', city: 'Norfolk' });
+    bridge.seedItems([{ account: 'tag@example.com', target: 'biz-tag', payload: { alias: 'biz-tag', rating: 5, text } }]);
+    const it = bridge.claim('recon', 'setup');
+    bridge.passRecon(it.id, {
+      session: { proxy_url: 'direct://', user_agent: 'ua', cookies: [{ name: 'zss', value: 'x' }], created_at: Date.now(), expires_at: Date.now() + 600000, tz: 'America/New_York' },
+      facts: { alias: 'biz-tag', biz: 'BIZ-TAG', rating: 5, text },
+    });
+    const engine = new ActionEngine({
+      cfg, bridge,
+      adapter: { create: async () => ({ status: 200, code: 'OK', encid: 'R-TAG', verdict: 'created', shape: { kind: 'json' } }), close() {} },
+      proxies: null, forensics: null,
+      log: { debug() {}, info() {}, warn() {}, error() {} },
+      offline: true,
+    });
+    engine._pace = async () => ({ skip: false, waitMs: 0 });
+    await engine.tick('w');
+    const rows = bridge.db.prepare('select config_tag from observer_checks').all();
+    assert.equal(rows.length, 4);
+    for (const r of rows) {
+      assert.equal(r.config_tag, 'browser|v1-anti-filter');
+      assert.ok(!String(r.config_tag).includes('@'), 'no email in the cohort tag');
+    }
+  } finally { bridge.close(); }
+});
+
+test('a stale runner.pid is removed, a live one is kept', () => {
+  const { cleanStalePidFile, pidAlive } = require('../src/ops/daemon');
+  const dir = tmpDir('pid-clean');
+  const file = path.join(dir, 'runner.pid');
+  fs.writeFileSync(file, JSON.stringify({ pid: 999999, role: 'daemon' }));
+  const dead = cleanStalePidFile({ pidFile: file });
+  assert.equal(dead.removed, true);
+  assert.equal(fs.existsSync(file), false);
+
+  fs.writeFileSync(file, JSON.stringify({ pid: process.pid, role: 'daemon' }));
+  const live = cleanStalePidFile({ pidFile: file });
+  assert.equal(live.removed, false);
+  assert.equal(live.reason, 'alive');
+  assert.equal(fs.existsSync(file), true);
+  assert.equal(pidAlive(999999), false);
+});
+
 test('page shells and challenges are not classified as SCHEMA_DRIFT', () => {
   const { classifyPageLoad } = require('../src/adapters/yelp');
   const short = classifyPageLoad({ status: 200, html: '<html data-cookbook-theme="light"><head></head></html>' });

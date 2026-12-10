@@ -188,6 +188,11 @@ async function runCli(argv) {
       process.env.TEMP = cfg.tmpDir;
       process.env.TMPDIR = cfg.tmpDir;
       log = createLogger(cfg, { cmd: parsed.cmd, level: cfg.log.level, verbose: !!parsed.flags.verbose });
+      // A dead PID left by a crashed daemon must not look like a live lock.
+      try {
+        const { cleanStalePidFile } = require('../ops/daemon');
+        cleanStalePidFile(cfg, { log });
+      } catch (e) { /* cleanup is best effort */ }
     } catch (e) {
       const env = errorEnvelope(parsed.cmd, e, startedAt);
       emit(env, jsonMode);

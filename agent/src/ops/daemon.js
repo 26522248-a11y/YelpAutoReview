@@ -264,6 +264,7 @@ class AgentDaemon {
       alert: (event, payload) => this._alert(event, payload),
       runtime: this.runtime,
     });
+    cleanStalePidFile(this.cfg, { log: this.log });
     atomicWrite(this.cfg.pidFile, JSON.stringify({ pid: process.pid, role: 'daemon', startedAt: new Date().toISOString() }, null, 1) + '\n');
     this._startTimers();
     this.controlToken = process.env.AGENT_DAEMON_TOKEN || crypto.randomBytes(16).toString('hex');
@@ -324,4 +325,34 @@ class AgentDaemon {
   }
 }
 
-module.exports = { AgentDaemon };
+module.exports = { AgentDaemon, cleanStalePidFile, pidAlive };
+
+// A crashed/killed daemon leaves runner.pid behind. Treat it as a lock only
+// while its PID is actually alive; otherwise remove it so a fresh start is not
+// blocked by a ghost.
+function pidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isFinite(n) || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (e) {
+    return e && e.code === 'EPERM';
+  }
+}
+
+function cleanStalePidFile(cfg, opts = {}) {
+  try {
+    const file = cfg && cfg.pidFile;
+    if (!file || !fs.existsSync(file)) return { removed: false, reason: 'absent' };
+    let data = null;
+    try { data = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { data = null; }
+    const pid = Number(data && data.pid);
+    if (pid && pidAlive(pid)) return { removed: false, reason: 'alive', pid };
+    fs.unlinkSync(file);
+    if (opts.log) opts.log.warn('stale_pid_file_removed', { file, pid: pid || null, reason: 'process_not_running' });
+    return { removed: true, pid: pid || null };
+  } catch (e) {
+    return { removed: false, reason: 'error' };
+  }
+}

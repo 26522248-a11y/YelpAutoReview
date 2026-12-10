@@ -103,20 +103,114 @@ class Observer {
     return ctx;
   }
 
-  async _html(ctx, urlPath) {
+  async _html(ctx, urlPath, opts = {}) {
     const pool = this.adapter._pool(ctx);
+    const jar = new Map();
+    const absorb = (res) => {
+      const raw = res && res.headers && res.headers['set-cookie'];
+      const list = Array.isArray(raw) ? raw : (raw ? [raw] : []);
+      for (const sc of list) {
+        const pair = String(sc).split(';')[0];
+        const i = pair.indexOf('=');
+        if (i > 0) jar.set(pair.slice(0, i).trim(), pair.slice(i + 1));
+      }
+    };
+    const cookieHeader = () => [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+    const base = {
+      accept: 'text/html,application/xhtml+xml',
+      'accept-language': 'en-US,en;q=0.9',
+      'sec-fetch-mode': 'navigate',
+      'sec-fetch-dest': 'document',
+      'upgrade-insecure-requests': '1',
+    };
+    // Anonymous warm-up: GET / first so envoy hands out a DataDome session, then
+    // reuse that exact cookie jar on the business page with a same-origin referer.
+    let warm = null;
+    try {
+      warm = await pool.request({
+        method: 'GET', path: opts.warmPath || '/',
+        headers: { ...base, 'sec-fetch-site': 'none', 'sec-fetch-user': '?1' },
+        timeoutMs: this.cfg.timeouts.resolveMs,
+      });
+      absorb(warm);
+    } catch (e) {
+      this.log.warn('observer_warm_failed', { error: String(e.message || e).slice(0, 160) });
+    }
+    const referer = opts.referer || 'https://www.yelp.com/';
     const res = await pool.request({
       method: 'GET',
       path: urlPath,
-      headers: {
-        accept: 'text/html,application/xhtml+xml',
-        'accept-language': 'en-US,en;q=0.9',
-        'sec-fetch-mode': 'navigate',
-        'sec-fetch-dest': 'document',
-      },
+      headers: { ...base, referer, 'sec-fetch-site': 'same-origin', cookie: cookieHeader() || null },
       timeoutMs: this.cfg.timeouts.resolveMs,
     });
-    return res;
+    absorb(res);
+    return Object.assign(res, { warmStatus: warm ? warm.status : null });
+  }
+
+  // Yelp Fusion (official API) is the clean fallback when the anonymous HTML
+  // read is challenged. It needs only a business id or alias in the key's scope.
+  async _fusionBusiness(alias, biz) {
+    const envName = (this.cfg.observer && this.cfg.observer.fusionApiKeyEnv) || 'YELP_FUSION_API_KEY';
+    const key = process.env[envName];
+    if (!key) return null;
+    const id = biz || null;
+    if (!id) return null;
+    try {
+      const res = await fetch(`https://api.yelp.com/v3/businesses/${encodeURIComponent(id)}`, {
+        headers: { Authorization: `Bearer ${key}`, accept: 'application/json' },
+      });
+      if (!res.ok) return null;
+      const j = await res.json();
+      if (!j || !j.id) return null;
+      return {
+        city: j.location && j.location.city ? j.location.city : null,
+        reviewCount: Number(j.review_count || 0),
+        hours: null,
+      };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // Optional warm browser fallback: a throwaway anonymous profile, never the
+  // posting account's Chrome.
+  async _warmBrowser(alias) {
+    this.log.debug('observer_warm_browser_probe', { alias, enabled: !!(this.cfg.observer && this.cfg.observer.warmBrowser) });
+    if (!(this.cfg.observer && this.cfg.observer.warmBrowser)) return null;
+    let loginFarmMod;
+    try { loginFarmMod = require('../../../pipeline/lib/loginfarm'); }
+    catch (e) {
+      this.log.warn('observer_warm_browser_failed', { alias, error: 'require:' + String((e && e.message) || e).slice(0, 160) });
+      return null;
+    }
+    let B = null;
+    try {
+      B = await loginFarmMod.openBrowser({
+        proxy: this._ctx().proxy(), cacheDir: path.join(this.cfg.cacheDir, 'farm'), assets: false,
+        locale: 'en-US',
+      });
+      const a = await B.send('Target.attachToTarget', { targetId: B.first, flatten: true });
+      const sid = a && a.result && a.result.sessionId;
+      const lane = { sid };
+      await loginFarmMod.setupTab(B, lane, { tz: 'America/New_York', locale: 'en-US', assets: false });
+      await B.sendS(lane, 'Page.navigate', { url: `https://www.yelp.com/biz/${encodeURIComponent(alias)}` });
+      for (let i = 0; i < 30; i++) {
+        await new Promise(r => setTimeout(r, 300));
+        const ok = await B.ev(lane, "document.readyState==='complete' && !!document.body").catch(() => false);
+        if (ok) break;
+      }
+      const html = await B.ev(lane, 'document.documentElement.outerHTML').catch(() => '');
+      this.log.warn('observer_warm_browser_page', {
+        alias, bytes: String(html || '').length,
+        title: await B.ev(lane, 'document.title').catch(() => ''),
+      });
+      return html || null;
+    } catch (e) {
+      this.log.warn('observer_warm_browser_failed', { alias, error: String((e && e.message) || e).slice(0, 200) });
+      return null;
+    } finally {
+      try { if (B) B.close(); } catch (e) { /* ignore */ }
+    }
   }
 
   parseBusiness(html, alias) {
@@ -143,11 +237,40 @@ class Observer {
       this.log.warn('observer_resolve_failed', { alias, error: String(e.message || e).slice(0, 160) });
     }
     let parsed = { alias, city: null, reviewCount: 0, hours: null };
+    let pageStatus = null;
+    let failure = null;
     try {
       const res = await this._html(ctx, `/biz/${encodeURIComponent(alias)}`);
-      parsed = this.parseBusiness(res.text, alias);
+      pageStatus = res.status;
+      const blocked = res.status === 403 || (/captcha-delivery|geo\.captcha/i.test(res.text || '') && String(res.text || '').length < 25000);
+      if (blocked) failure = `blocked:${res.status}`;
+      else parsed = this.parseBusiness(res.text, alias);
     } catch (e) {
-      this.log.warn('observer_page_failed', { alias, error: String(e.message || e).slice(0, 160) });
+      failure = String(e.message || e).slice(0, 160);
+      this.log.warn('observer_page_failed', { alias, error: failure });
+    }
+    // Fallbacks only when the anonymous HTTP read did not produce a city.
+    if (!parsed.city) {
+      const fusion = await this._fusionBusiness(alias, biz).catch(() => null);
+      if (fusion && fusion.city) {
+        parsed = { ...parsed, ...fusion, source: 'fusion' };
+        failure = null;
+      } else {
+        const html = await this._warmBrowser(alias).catch(() => null);
+        if (html) {
+          const fromBrowser = this.parseBusiness(html, alias);
+          if (fromBrowser.city) {
+            parsed = { ...fromBrowser, source: 'warm-browser' };
+            failure = null;
+          }
+        }
+      }
+    }
+    if (!parsed.city) {
+      this.log.warn('observer_enrich_blocked', {
+        alias, status: pageStatus, reason: failure || 'city_not_parsed',
+        hint: 'HTTP cookie jar failed; set YELP_FUSION_API_KEY or observer.warmBrowser=true',
+      });
     }
     const row = this.bridge.upsertTarget({
       alias,
@@ -167,6 +290,9 @@ class Observer {
       reviewCount: Number(row.review_count || 0),
       hours: row.hours_json ? JSON.parse(row.hours_json) : null,
       complete: !!(row.biz && row.city && row.hours_json),
+      source: parsed.source || 'http',
+      pageStatus,
+      error: row.city ? null : (failure || 'city_not_parsed'),
     };
   }
 
