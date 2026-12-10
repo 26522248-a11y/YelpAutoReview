@@ -2341,6 +2341,70 @@ test('a rolled-back star rating fails loud instead of clicking Post', async () =
   assert.ok(!clicks.some(c => c.type === 'mousePressed' && c.y > 100), 'no Post click after an unaccepted star');
 });
 
+test('review_share redirect yields the created encid and counts as a mutation', async () => {
+  const { encidFromReviewShare } = require('../src/adapters/yelp');
+  const url = 'https://www.yelp.com/review_share/70CmRSDl5Tj6iVOdEIgn1A/review/njsMsMqMDgR4-eylE-hTYA';
+  assert.equal(encidFromReviewShare(url, '70CmRSDl5Tj6iVOdEIgn1A'), 'njsMsMqMDgR4-eylE-hTYA');
+  assert.equal(encidFromReviewShare(url, 'OTHERBIZ'), null, 'wrong biz must not be trusted');
+  assert.equal(encidFromReviewShare('https://www.yelp.com/review_share/70Cm/review/', null), null);
+  assert.equal(encidFromReviewShare('https://www.yelp.com/biz/x', null), null);
+
+  const { ActionEngine } = require('../src/engines/action');
+  const dir = tmpDir('nav-encid');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  cfg.observer.cohortsDays = [1, 3, 7, 30];
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 60000, leaseActionMs: 60000 });
+  const text = 'This review is long enough to pass the minimum length requirement and describe a real visit.';
+  try {
+    bridge.upsertTarget({ alias: 'biz-n', biz: '70CmRSDl5Tj6iVOdEIgn1A', name: 'N', city: 'Norfolk' });
+    bridge.seedItems([{ account: 'nav@example.com', target: 'biz-n', payload: { alias: 'biz-n', rating: 5, text } }]);
+    const it = bridge.claim('recon', 'setup');
+    bridge.passRecon(it.id, {
+      session: { proxy_url: 'direct://', user_agent: 'ua', cookies: [{ name: 'zss', value: 'x' }], created_at: Date.now(), expires_at: Date.now() + 600000, tz: 'America/New_York' },
+      facts: { alias: 'biz-n', biz: '70CmRSDl5Tj6iVOdEIgn1A', rating: 5, text },
+    });
+    const engine = new ActionEngine({
+      cfg, bridge,
+      adapter: {
+        create: async () => ({
+          status: 200, code: 'OK', encid: 'njsMsMqMDgR4-eylE-hTYA', verdict: 'created', via: 'navigation',
+          shape: { kind: 'navigation', url },
+        }),
+        close() {},
+      },
+      proxies: null, forensics: null,
+      log: { debug() {}, info() {}, warn() {}, error() {} },
+      offline: true,
+    });
+    engine._pace = async () => ({ skip: false, waitMs: 0 });
+    const res = await engine.tick('w');
+    assert.equal(res.state, 'ACTION_DONE');
+    assert.equal(res.verdict, 'created');
+    assert.equal(res.mutated, true, 'navigation-verified post must count as a mutation');
+    const row = bridge.db.prepare('select result_json from items where id=?').get(it.id);
+    const saved = JSON.parse(row.result_json || '{}');
+    assert.equal(saved.encid, 'njsMsMqMDgR4-eylE-hTYA');
+    assert.equal(saved.verdict, 'created');
+    const checks = bridge.db.prepare('select cohort_day, review_encid from observer_checks order by cohort_day').all();
+    assert.deepEqual(checks.map(c => c.cohort_day), [1, 3, 7, 30]);
+    assert.ok(checks.every(c => c.review_encid === 'njsMsMqMDgR4-eylE-hTYA'));
+  } finally { bridge.close(); }
+});
+
+test('a review_share redirect with a foreign biz still fails loud', () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const journey = { ok: true, steps: [] };
+  const submitAttempt = { navigatedTo: 'https://www.yelp.com/review_share/OTHERBIZ/review/abc123' };
+  let err = null;
+  try {
+    adapter._classifyWithMeta({ status: 200, body: '', json: null, url: null, submitAttempt }, journey);
+  } catch (e) { err = e; }
+  assert.ok(err, 'json null with no matching review_share must not be treated as success');
+  assert.equal(err.name, 'DriftError');
+  assert.equal(err.meta.submitAttempt.navigatedTo, submitAttempt.navigatedTo);
+});
+
 test('page shells and challenges are not classified as SCHEMA_DRIFT', () => {
   const { classifyPageLoad } = require('../src/adapters/yelp');
   const short = classifyPageLoad({ status: 200, html: '<html data-cookbook-theme="light"><head></head></html>' });

@@ -1251,8 +1251,8 @@ class Bridge {
 
   // Observer queue: one row per cohort (1/3/7/30 days) per review. The author
   // session never checks its own bucket; only the anonymous observer does.
-  scheduleObserverChecks(itemId, alias, encid, cohortsDays, configTag) {
-    const t = now();
+  scheduleObserverChecks(itemId, alias, encid, cohortsDays, configTag, opts = {}) {
+    const t = Number(opts.at) || now();
     const days = (Array.isArray(cohortsDays) ? cohortsDays : [1, 3, 7, 30]).map(Number).filter(d => d > 0);
     const ins = this.db.prepare('INSERT OR IGNORE INTO observer_checks(item_id,business_alias,review_encid,cohort_day,due_at,config_tag) VALUES (?,?,?,?,?,?)');
     return this._tx(() => {

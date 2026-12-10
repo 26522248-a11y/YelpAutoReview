@@ -263,6 +263,16 @@ function journeyProbeJs() {
       })()`;
 }
 
+// A successful post redirects to /review_share/<biz>/review/<encid>. Yelp often
+// unloads the page before the CreateReview body can be read, so this URL is the
+// authoritative proof of the created review.
+function encidFromReviewShare(url, biz) {
+  const m = String(url || '').match(/\/review_share\/([^/]+)\/review\/([A-Za-z0-9_-]+)/);
+  if (!m) return null;
+  if (biz && String(m[1]) !== String(biz)) return null;
+  return m[2];
+}
+
 function timeVisitedFor(ts, tz, seedKey) {
   const dayMs = 86400e3;
   const nowMs = Date.now();
@@ -1541,6 +1551,17 @@ class YelpAdapter {
         err.url = state.url;
         throw err;
       }
+      // Page unloaded before the CreateReview body arrived: the review_share
+      // redirect carries the created review's own encid.
+      const navEncid = encidFromReviewShare(dom && dom.navigatedTo, input.biz);
+      if (navEncid && (!dom.json || !createReviewEntry(dom.json))) {
+        return {
+          status: 200, code: 'OK', encid: navEncid, verdict: 'created', via: 'navigation',
+          shape: { kind: 'navigation', url: dom.navigatedTo },
+          journey, submitAttempt: (dom && dom.submitAttempt) || null, mode: 'dom',
+        };
+      }
+
       let classified;
       try {
         classified = this._classifyWithMeta(dom, journey);
@@ -1646,4 +1667,4 @@ function createYelpAdapter(opts) {
   return new YelpAdapter(opts);
 }
 
-module.exports = { createYelpAdapter, YelpAdapter, parseProfile, cookieHeader, classifyPageLoad, ctaKindOf, pickReviewCta, editorLengthVerdict, journeyProbeJs, createReviewEntry, findCreateReviewPayload, operationNamesOf, HOST, sleep };
+module.exports = { createYelpAdapter, YelpAdapter, parseProfile, cookieHeader, classifyPageLoad, ctaKindOf, pickReviewCta, editorLengthVerdict, journeyProbeJs, createReviewEntry, findCreateReviewPayload, operationNamesOf, encidFromReviewShare, HOST, sleep };
