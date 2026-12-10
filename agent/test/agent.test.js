@@ -1803,6 +1803,77 @@ test('observer verify classifies recommended/filtered/removed/not_found', async 
   } finally { bridge.close(); }
 });
 
+test('observer feed failure is unknown, never a silent not_found', async () => {
+  const { Observer } = require('../src/engines/observer');
+  const dir = tmpDir('observer-feed-error');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const pool = path.join(dir, 'observer.txt');
+  fs.writeFileSync(pool, '127.0.0.1:9100\n');
+  const cfg = { proxiesFile: path.join(dir, 'posting.txt'), observer: { proxyPoolPath: pool }, recon: { proxyTtlSec: 60 }, timeouts: { resolveMs: 1000 } };
+  const make = gql => {
+    const logs = [];
+    const o = new Observer({
+      cfg, bridge,
+      log: { debug() {}, info() {}, warn: (event, data) => logs.push({ event, data }), error() {} },
+      adapter: { resolve: async () => ({ biz: 'BIZ-X' }), verify: async () => [], _gql: gql, close() {} },
+      proxies: { pick: () => null, all: () => [] },
+    });
+    return { o, logs };
+  };
+  try {
+    bridge.upsertTarget({ alias: 'biz-x', biz: 'BIZ-X', name: 'X', city: 'Norfolk' });
+
+    const netErr = make(async () => { const e = new Error('feed down'); e.code = 'NETWORK_TIMEOUT'; e.status = 500; throw e; });
+    const r1 = await netErr.o.verifyEncids('biz-x', ['E-NET']);
+    assert.equal(r1[0].state, 'unknown', 'network failure must not become not_found');
+    assert.ok(netErr.logs.some(x => x.event === 'observer_feed_drift'), 'feed error must be logged');
+
+    const graphErr = make(async () => ({ res: { status: 200 }, json: [{ errors: [{ message: 'doc retired' }] }], err: { message: 'doc retired' } }));
+    const r2 = await graphErr.o.verifyEncids('biz-x', ['E-GQL']);
+    assert.equal(r2[0].state, 'unknown', 'GQL errors must not become not_found');
+
+    const schemaErr = make(async () => ({ res: { status: 200 }, json: [{ data: { business: { reviews: null } } }] }));
+    const r3 = await schemaErr.o.verifyEncids('biz-x', ['E-SHAPE']);
+    assert.equal(r3[0].state, 'unknown', 'missing feed structure must not become not_found');
+
+    const empty = make(async () => ({ res: { status: 200 }, json: [{ data: { business: { reviews: { edges: [], pageInfo: { hasNextPage: false } } } } }] }));
+    const r4 = await empty.o.verifyEncids('biz-x', ['E-ABSENT']);
+    assert.equal(r4[0].state, 'not_found', 'a complete empty feed is the only not_found path');
+  } finally { bridge.close(); }
+});
+
+test('observer cohort stays pending when the feed cannot be read', async () => {
+  const { Observer } = require('../src/engines/observer');
+  const dir = tmpDir('observer-cohort-feed');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const pool = path.join(dir, 'observer.txt');
+  fs.writeFileSync(pool, '127.0.0.1:9100\n');
+  const cfg = { proxiesFile: path.join(dir, 'posting.txt'), observer: { proxyPoolPath: pool }, recon: { proxyTtlSec: 60 }, timeouts: { resolveMs: 1000 } };
+  const o = new Observer({
+    cfg, bridge,
+    log: { debug() {}, info() {}, warn() {}, error() {} },
+    adapter: {
+      resolve: async () => ({ biz: 'BIZ-X' }),
+      verify: async () => [],
+      _gql: async () => ({ res: { status: 200 }, json: [{ errors: [{ message: 'feed unavailable' }] }], err: { message: 'feed unavailable' } }),
+      close() {},
+    },
+    proxies: { pick: () => null, all: () => [] },
+  });
+  try {
+    bridge.upsertTarget({ alias: 'biz-x', biz: 'BIZ-X', name: 'X', city: 'Norfolk' });
+    bridge.scheduleObserverChecks('item-1', 'biz-x', 'ENC-1', [1], 'test');
+    bridge.db.prepare('UPDATE observer_checks SET due_at=0').run();
+    const out = await o.runDueChecks(10);
+    assert.equal(out.checked, 0);
+    assert.equal(out.deferred, 1);
+    assert.equal(out.feedErrors, 1);
+    const row = bridge.db.prepare('SELECT checked_at, bucket FROM observer_checks').get();
+    assert.equal(row.checked_at, null, 'a deferred cohort must remain retryable');
+    assert.equal(row.bucket, null);
+  } finally { bridge.close(); }
+});
+
 test('review form selectors are explicit (radio rating, post-button, editor check)', () => {
   const src = fs.readFileSync(path.join(ROOT, 'agent', 'src', 'adapters', 'yelp.js'), 'utf8');
   assert.ok(/radio/.test(src), 'rating must use the radio group');

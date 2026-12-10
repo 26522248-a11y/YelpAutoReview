@@ -334,34 +334,82 @@ class Observer {
   }
 
   // Walk the public feed until every wanted encid is found or pages run out.
+  // A failed feed is NOT an empty feed: returning a Set here used to turn every
+  // unseen encid into not_found, which is indistinguishable from a removed
+  // review. Callers must branch on `ok` and keep the cohort retryable.
   async _recommendedSet(ctx, biz, want) {
-    const found = new Set();
-    if (!biz || !want || !want.length) return found;
+    const result = {
+      ok: false,
+      reason: 'not_started',
+      found: new Set(),
+      pages: 0,
+      docId: DOC_REVIEW_FEED,
+      status: null,
+    };
+    const fail = (reason, extra = {}) => {
+      result.ok = false;
+      result.reason = reason;
+      Object.assign(result, extra);
+      this.log.warn('observer_feed_drift', {
+        biz,
+        docId: DOC_REVIEW_FEED,
+        status: result.status,
+        reason,
+        error: extra.error || null,
+      });
+      return result;
+    };
+    if (!biz || !want || !want.length) return fail('missing_input');
     let after = null;
     for (let page = 0; page < FEED_MAX_PAGES; page++) {
       let res;
       try {
-        res = await this.adapter._gql(ctx, 'GetBusinessReviewFeed', DOC_REVIEW_FEED, this._feedVariables(biz, after, page === 0 ? 'DATE_DESC' : 'DATE_DESC'), 'query', this.cfg.timeouts.resolveMs);
+        res = await this.adapter._gql(ctx, 'GetBusinessReviewFeed', DOC_REVIEW_FEED, this._feedVariables(biz, after, 'DATE_DESC'), 'query', this.cfg.timeouts.resolveMs);
       } catch (e) {
-        this.log.warn('observer_feed_failed', { biz, error: String(e.message || e).slice(0, 160) });
-        break;
+        result.status = e && (e.status || (e.meta && e.meta.status)) || null;
+        return fail(e && e.code ? `gql_${e.code}` : 'request_failed', {
+          error: String((e && e.message) || e).slice(0, 180),
+        });
       }
-      const node = res && res.json && res.json[0] && res.json[0].data && res.json[0].data.business;
+      result.pages = page + 1;
+      const status = Number(res && res.res && res.res.status);
+      result.status = Number.isFinite(status) ? status : null;
+      if (result.status && result.status !== 200) return fail(`http_${result.status}`);
+      if (res && res.err) {
+        return fail('graphql_error', { error: String(res.err.message || res.err).slice(0, 180) });
+      }
+      const batch = Array.isArray(res && res.json) ? res.json : null;
+      const node = batch && batch[0] && batch[0].data && batch[0].data.business;
       const conn = node && node.reviews;
-      for (const edge of (conn && conn.edges) || []) {
+      if (!batch || !conn || !Array.isArray(conn.edges)) return fail('schema_missing');
+      for (const edge of conn.edges) {
         const encid = edge && edge.node && edge.node.encid;
-        if (encid && want.includes(encid)) found.add(encid);
+        if (encid && want.includes(encid)) result.found.add(encid);
       }
-      if (found.size >= want.length) break;
-      const pi = conn && conn.pageInfo;
-      if (!pi || !pi.hasNextPage || !pi.endCursor) break;
+      if (result.found.size >= want.length) {
+        result.ok = true;
+        result.reason = 'complete';
+        return result;
+      }
+      const pi = conn.pageInfo;
+      if (!pi) return fail('schema_missing_page_info');
+      if (!pi.hasNextPage) {
+        result.ok = true;
+        result.reason = 'complete';
+        return result;
+      }
+      if (!pi.endCursor) return fail('schema_missing_cursor');
       after = pi.endCursor;
     }
-    return found;
+    result.ok = true;
+    result.reason = 'page_limit';
+    return result;
   }
 
   // Positive verification. filtered/removed come from the not-recommended GQL;
-  // recommended must be *seen* in the public feed; everything else is not_found.
+  // recommended must be *seen* in the public feed; everything else is not_found
+  // only when both reads completed. A failed read leaves the encid unknown so
+  // the cohort is retried instead of being closed as a missing review.
   async verifyEncids(alias, encids) {
     this.init();
     const list = (Array.isArray(encids) ? encids : []).filter(Boolean);
@@ -375,9 +423,11 @@ class Observer {
     }
 
     let filtered = [];
+    let filteredOk = true;
     try {
       filtered = await this.adapter.verify(alias, list, ctx);
     } catch (e) {
+      filteredOk = false;
       this.log.warn('observer_verify_failed', { alias, error: String(e.message || e).slice(0, 160) });
     }
     for (const item of (Array.isArray(filtered) ? filtered : [])) {
@@ -386,11 +436,18 @@ class Observer {
     }
 
     const remaining = list.filter(e => !out.has(e));
+    let feed = { ok: false, reason: 'no_biz_or_remaining', found: new Set() };
     if (remaining.length && biz) {
-      const found = await this._recommendedSet(ctx, biz, remaining);
-      for (const e of remaining) if (found.has(e)) out.set(e, 'recommended');
+      feed = await this._recommendedSet(ctx, biz, remaining);
+      if (feed.ok) {
+        for (const e of remaining) if (feed.found.has(e)) out.set(e, 'recommended');
+      }
     }
-    return list.map(encid => ({ encid, state: out.get(encid) || 'not_found' }));
+    const canConcludeAbsent = filteredOk && feed.ok;
+    return list.map(encid => {
+      if (out.has(encid)) return { encid, state: out.get(encid) };
+      return { encid, state: canConcludeAbsent ? 'not_found' : 'unknown' };
+    });
   }
 
   // Cohort verification. One anonymous read per due row; failures are recorded
@@ -398,23 +455,41 @@ class Observer {
   async runDueChecks(limit = 50) {
     this.init();
     const due = this.bridge.dueObserverChecks(limit);
-    const out = { checked: 0, buckets: {}, errors: 0 };
+    const out = { checked: 0, buckets: {}, errors: 0, deferred: 0, feedErrors: 0 };
     for (const row of due) {
-      let bucket = 'unknown';
+      let bucket = null;
       let raw = null;
+      let retryable = false;
       try {
         const list = await this.verifyEncids(row.business_alias, [row.review_encid]);
         const hit = (Array.isArray(list) ? list : []).find(x => x && x.encid === row.review_encid);
         if (hit) {
-          bucket = hit.state === 'recommended' ? 'recommended'
-            : hit.state === 'filtered' ? 'notRecommended'
-              : hit.state === 'removed' ? 'removed'
-                : 'not_found';
           raw = hit.state;
+          if (hit.state === 'unknown') {
+            retryable = true;
+          } else {
+            bucket = hit.state === 'recommended' ? 'recommended'
+              : hit.state === 'filtered' ? 'notRecommended'
+                : hit.state === 'removed' ? 'removed'
+                  : 'not_found';
+          }
+        } else {
+          retryable = true;
         }
       } catch (e) {
         out.errors++;
+        retryable = true;
         raw = String(e.message || e).slice(0, 160);
+      }
+      if (retryable) {
+        // Do not set checked_at: the next observe --verify must retry this
+        // cohort. A feed/network failure is not evidence the review is gone.
+        out.deferred++;
+        out.feedErrors++;
+        this.log.warn('observer_cohort_deferred', {
+          row: row.id, alias: row.business_alias, cohort: row.cohort_day, reason: raw || 'unknown',
+        });
+        continue;
       }
       this.bridge.completeObserverCheck(row.id, { bucket, rawStatus: raw });
       out.checked++;
