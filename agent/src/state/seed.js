@@ -21,12 +21,45 @@ const { idOf, idemOf } = require('./bridge');
 const { IdentityStore } = require('./identity');
 const { sampleTimeVisited } = require('../content/timing');
 const { findMetro, norm } = require('../core/geo');
+const { CoReviewGraph } = require('../analytics/graph');
 
 const MIN_TEXT = 20;
 const COOLDOWN_HOURS = 24;
 const TARGET_COOLDOWN_SMALL_H = 48;
 const TARGET_COOLDOWN_LARGE_H = 12;
 const SMALL_REVIEWS = 50;
+
+function hashUnit(str) {
+  let h = 2166136261 >>> 0;
+  for (const ch of String(str)) {
+    h ^= ch.charCodeAt(0);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) / 4294967296;
+}
+
+// Deterministic jitter inside a configured [min,max] hour range.
+function jitterHours(range, seed, fallback = 48) {
+  const lo = Array.isArray(range) ? Number(range[0]) : NaN;
+  const hi = Array.isArray(range) ? Number(range[1]) : NaN;
+  if (!Number.isFinite(lo)) return fallback;
+  if (!Number.isFinite(hi) || hi <= lo) return lo;
+  return lo + hashUnit(seed) * (hi - lo);
+}
+
+function targetGapHours(seedCfg, reviewCount, seed) {
+  const s = seedCfg || {};
+  const rc = Number(reviewCount);
+  if (!Number.isFinite(rc) || rc <= 0) return jitterHours(s.targetDefaultH || [48, 72], `${seed}:default`, 48);
+  if (rc < Number(s.targetSmallMax || 30)) return jitterHours(s.targetSmallH || [48, 72], `${seed}:small`, 48);
+  if (rc <= Number(s.targetMediumMax || 150)) return jitterHours(s.targetMediumH || [24, 36], `${seed}:medium`, 24);
+  return jitterHours(s.targetLargeH || [12, 24], `${seed}:large`, 12);
+}
+
+function accountGapHours(seedCfg, email) {
+  const s = seedCfg || {};
+  return jitterHours([s.accountCooldownMinH || 48, s.accountCooldownMaxH || 96], `acct:${email}`, 48);
+}
 
 function parseAccountsFile(file) {
   if (!file) return [];
@@ -114,6 +147,31 @@ class Seeder {
     this.bridge = opts.bridge;
     this.log = opts.log || { info() {}, warn() {}, debug() {} };
     this.identity = opts.identity || new IdentityStore({ bridge: opts.bridge, cfg: opts.cfg, log: this.log });
+    this.graph = new CoReviewGraph({ bridge: opts.bridge, cfg: opts.cfg, log: this.log });
+    this.seedCfg = (opts.cfg && opts.cfg.seed) || {};
+  }
+
+  // Same pair of accounts on two different businesses inside the lockstep
+  // window is the "moved together" signature.
+  _lockstepBlocked(account, alias, days) {
+    const since = now() - Math.max(1, Number(days || 7)) * 86400000;
+    try {
+      const row = this.bridge.db.prepare(`
+        SELECT 1 AS hit
+        FROM items mine
+        JOIN items peer ON peer.target = mine.target AND peer.account <> mine.account
+        JOIN items now2 ON now2.account = peer.account AND now2.target = ?
+        WHERE mine.account = ?
+          AND mine.target <> ?
+          AND mine.state IN ('ACTION_DONE','RECON_PASSED','ACTION_RETRY','ACTION_LOCKED')
+          AND peer.state IN ('ACTION_DONE','RECON_PASSED','ACTION_RETRY','ACTION_LOCKED')
+          AND now2.state IN ('ACTION_DONE','RECON_PASSED','ACTION_RETRY','ACTION_LOCKED')
+          AND mine.updated_at >= ? AND peer.updated_at >= ? AND now2.updated_at >= ?
+        LIMIT 1`).get(String(alias), String(account), String(alias), since, since, since);
+      return !!row;
+    } catch (e) {
+      return false;
+    }
   }
 
   // Overlap query: A is blocked for target T when some other account B has
@@ -198,25 +256,28 @@ class Seeder {
     const reviewed = new Set();
     for (const r of legacy.reviews || []) if (!/deleted|removed/i.test(String(r.state))) reviewed.add(`${r.alias}\u0000${r.email}`);
 
-    const accCutoff = now() - COOLDOWN_HOURS * 3600e3;
+    const accCutoffFor = a => now() - accountGapHours(this.seedCfg, a.email) * 3600e3;
     const skipped = {
       exists: 0, noText: 0, noAccount: 0, cooldown: 0,
-      targetCooldown: 0, overlap: 0, notEnriched: 0, geoUnpinned: 0, cityMismatch: 0,
+      targetCooldown: 0, overlap: 0, graph: 0, lockstep: 0, notEnriched: 0, geoUnpinned: 0, cityMismatch: 0,
     };
 
     const pool = [];
     for (const a of accounts.values()) {
       if (!a.email || !a.pass) continue;
       if (/dead|banned|closed|removed|sai pass|needs_email/i.test(String(a.state || ''))) continue;
-      if (Number(a.last_review_at || a.lastReviewAt || 0) > accCutoff) { skipped.cooldown++; continue; }
+      if (Number(a.last_review_at || a.lastReviewAt || 0) > accCutoffFor(a)) { skipped.cooldown++; continue; }
       if (!a.city || !a.tz || !a.sticky_proxy_id) { skipped.geoUnpinned++; continue; }
       pool.push(a);
     }
     const validRank = a => (/valid/i.test(String(a.state || '')) ? 0 : 1);
+    // Do NOT put the thinnest nick first: accounts with real history (higher
+    // review_count / older) lead, so a fresh account never opens the queue.
     pool.sort((x, y) => (
       validRank(x) - validRank(y)
-      || (Number(x.hidden_rate || 0) - Number(y.hidden_rate || 0))
+      || (Number(y.review_count || 0) - Number(x.review_count || 0))
       || (Number(y.age_days || 0) - Number(x.age_days || 0))
+      || (Number(x.hidden_rate || 0) - Number(y.hidden_rate || 0))
       || (Number(x.last_action_at || 0) - Number(y.last_action_at || 0))
       || String(x.email).localeCompare(String(y.email))
     ));
@@ -255,7 +316,7 @@ class Seeder {
       const left = Math.max(0, Number(q.need || 1) - done);
       if (!left) continue;
 
-      const targetGapH = Number(meta.review_count || 0) < SMALL_REVIEWS ? TARGET_COOLDOWN_SMALL_H : TARGET_COOLDOWN_LARGE_H;
+      const targetGapH = targetGapHours(this.seedCfg, meta.review_count, `target:${q.alias}`);
       const lastAt = Number(targetLast.get(q.alias) || 0);
       if (lastAt && now() - lastAt < targetGapH * 3600e3) { skipped.targetCooldown += left; continue; }
 
@@ -286,6 +347,11 @@ class Seeder {
         const a = candidates[i];
         const t = texts[i];
         if (this._overlapBlocked(a.email, q.alias)) { skipped.overlap++; continue; }
+        // Co-review graph: never build a near-biclique. Blocked regardless of
+        // graph.enforce; the seeder is the last guard before a real post.
+        const admit = this.graph.admit(a.email, q.alias, { rating: Number(t.rating || q.rating || 5), at: now() });
+        if (admit && (admit.ok === false || admit.wouldBlock)) { skipped.graph++; continue; }
+        if (this._lockstepBlocked(a.email, q.alias, Number(this.seedCfg.lockstepDays || 7))) { skipped.lockstep++; continue; }
 
         const visit = sampleTimeVisited({
           now: Date.now(),
@@ -377,5 +443,6 @@ class Seeder {
 
 module.exports = {
   Seeder, parseAccountsFile, parseTargetsFile, mergeQueue, sameArea, parseHours,
+  targetGapHours, accountGapHours, jitterHours,
   MIN_TEXT, COOLDOWN_HOURS, SMALL_REVIEWS, truncate,
 };

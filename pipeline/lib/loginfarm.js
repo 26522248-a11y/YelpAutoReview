@@ -65,7 +65,9 @@ async function openBrowser(o = {}) {
   try { fs.mkdirSync(CDD, { recursive: true }); } catch (e) {}
   const flags = [
     '--no-first-run', '--no-default-browser-check', '--disable-blink-features=AutomationControlled',
-    '--window-size=1000,780', '--lang=en-US', '--user-data-dir=' + udd,
+    '--window-size=1000,780', '--lang=' + (o.locale || 'en-US'), '--user-data-dir=' + udd,
+    // Never leak the real IP through WebRTC: all non-proxied UDP is disabled.
+    '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
     '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
     '--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,Prerender2,SpeculationRulesPrefetch',
     ...(o.assets === false ? ['--blink-settings=imagesEnabled=false', '--disable-remote-fonts'] : []),

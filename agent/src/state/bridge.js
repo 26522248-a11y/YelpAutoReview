@@ -320,6 +320,10 @@ class Bridge {
     this._addColumn('accounts', 'profile_dir', 'TEXT');
     this._addColumn('accounts', 'age_days', 'INTEGER DEFAULT 0');
     this._addColumn('accounts', 'hidden_rate', 'REAL DEFAULT 0.0');
+    // v7: sticky geo identity. metro is the permanent anchor (never re-derived
+    // from a new city) and proxy_session is the exact exit string it was pinned on.
+    this._addColumn('accounts', 'metro', 'TEXT');
+    this._addColumn('accounts', 'proxy_session', 'TEXT');
     this._addColumn('targets', 'hours_json', 'TEXT');
     this._addColumn('targets', 'review_count', 'INTEGER DEFAULT 0');
     this._addColumn('targets', 'enriched_at', 'INTEGER');
@@ -415,19 +419,21 @@ class Bridge {
       tz: acc.tz !== undefined ? acc.tz : (cur.tz || null),
       locale: acc.locale !== undefined ? acc.locale : (cur.locale || 'en-US'),
       sticky_proxy_id: acc.stickyProxyId !== undefined ? acc.stickyProxyId : (cur.sticky_proxy_id || null),
+      metro: acc.metro !== undefined ? acc.metro : (cur.metro || null),
+      proxy_session: acc.proxySession !== undefined ? acc.proxySession : (cur.proxy_session || null),
       profile_dir: acc.profileDir !== undefined ? acc.profileDir : (cur.profile_dir || null),
       age_days: acc.ageDays !== undefined ? num(acc.ageDays) : num(cur.age_days),
       hidden_rate: acc.hiddenRate !== undefined ? Number(acc.hiddenRate) : num(cur.hidden_rate),
       updated_at: t,
     };
-    this.db.prepare(`INSERT INTO accounts(email,pass,state,class,session_json,cookie_at,last_login_at,last_ip,review_count,last_review_at,city,tz,locale,sticky_proxy_id,profile_dir,age_days,hidden_rate,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    this.db.prepare(`INSERT INTO accounts(email,pass,state,class,session_json,cookie_at,last_login_at,last_ip,review_count,last_review_at,city,tz,locale,sticky_proxy_id,profile_dir,age_days,hidden_rate,metro,proxy_session,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(email) DO UPDATE SET pass=excluded.pass,state=excluded.state,class=excluded.class,session_json=excluded.session_json,
         cookie_at=excluded.cookie_at,last_login_at=excluded.last_login_at,last_ip=excluded.last_ip,review_count=excluded.review_count,
         last_review_at=excluded.last_review_at,city=excluded.city,tz=excluded.tz,locale=excluded.locale,
         sticky_proxy_id=excluded.sticky_proxy_id,profile_dir=excluded.profile_dir,age_days=excluded.age_days,
-        hidden_rate=excluded.hidden_rate,updated_at=excluded.updated_at`)
-      .run(row.email, nul(row.pass), nul(row.state), nul(row.class), nul(row.session_json), nul(row.cookie_at), nul(row.last_login_at), nul(row.last_ip), row.review_count, nul(row.last_review_at), nul(row.city), nul(row.tz), nul(row.locale), nul(row.sticky_proxy_id), nul(row.profile_dir), row.age_days, row.hidden_rate, row.updated_at);
+        hidden_rate=excluded.hidden_rate,metro=excluded.metro,proxy_session=excluded.proxy_session,updated_at=excluded.updated_at`)
+      .run(row.email, nul(row.pass), nul(row.state), nul(row.class), nul(row.session_json), nul(row.cookie_at), nul(row.last_login_at), nul(row.last_ip), row.review_count, nul(row.last_review_at), nul(row.city), nul(row.tz), nul(row.locale), nul(row.sticky_proxy_id), nul(row.profile_dir), row.age_days, row.hidden_rate, nul(row.metro), nul(row.proxy_session), row.updated_at);
     return this.getAccount(row.email);
   }
 

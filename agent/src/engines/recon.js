@@ -15,6 +15,7 @@ const { assertRecon } = require('../core/schema');
 const { withTimeout, backoffMs, now, truncate, sha1 } = require('../core/util');
 const path = require('path');
 const fs = require('fs');
+const { deriveProfile, findMetro } = require('../core/geo');
 
 function accountClass(profile) {
   if (!profile) return null;
@@ -58,8 +59,10 @@ class ReconEngine {
     }
     const px = this.proxies.pick({ ttl: this.cfg.recon.proxyTtlSec });
     if (!px) throw new AppError(CODES.PROXY_EXHAUSTED, 'proxy pool is empty');
-    // First successful pick becomes the account's home exit.
-    this.bridge.upsertAccount({ email: acc.email, stickyProxyId: `${px.host}:${px.port}` });
+    // First successful pick becomes the account's home exit — permanently.
+    this.bridge.upsertAccount({
+      email: acc.email, stickyProxyId: `${px.host}:${px.port}`, proxySession: `${px.host}:${px.port}`,
+    });
     acc.sticky_proxy_id = `${px.host}:${px.port}`;
     return px;
   }
@@ -74,10 +77,30 @@ class ReconEngine {
       throw new AppError(CODES.NEEDS_EMAIL, 'account requires email confirmation');
     }
     if (!acc.pass) throw new AppError(CODES.CONFIG_ERROR, 'account has no password');
+    // Sticky geo identity: metro is a permanent anchor. A city that drifts to a
+    // different metro is a geo-jump signal, not a harmless update.
+    const metro = acc.city ? findMetro(acc.city) : null;
+    if (acc.metro && metro && metro.city !== acc.metro) {
+      throw new AppError(CODES.ACCOUNT_GEO_UNPINNED, `account ${acc.email} metro moved ${acc.metro} -> ${metro.city}`, {
+        hint: 'Geo-jumping is a hard signal. Re-pin the account deliberately, never let it drift.',
+      });
+    }
     if (!acc.city || !acc.tz || !acc.sticky_proxy_id) {
       throw new AppError(CODES.ACCOUNT_GEO_UNPINNED, `account ${acc.email} is missing city/tz/sticky_proxy_id`, {
         hint: 'Run: node agent/bin/cli.js identity --action pin --email <e> --city "<city>" --proxy <host:port>',
       });
+    }
+    // Derive the timezone/locale from the account's own metro instead of a
+    // hardcoded fallback; persist so every later stage agrees.
+    const derived = deriveProfile({ city: acc.city, fallbackTz: acc.tz, fallbackLocale: acc.locale });
+    if (derived.confident && (acc.tz !== derived.tz || acc.metro !== derived.city || acc.locale !== derived.locale)) {
+      this.bridge.upsertAccount({
+        email: acc.email, tz: derived.tz, locale: derived.locale, metro: derived.city,
+        proxySession: acc.sticky_proxy_id,
+      });
+      acc.tz = derived.tz;
+      acc.locale = derived.locale;
+      acc.metro = derived.city;
     }
     return acc;
   }
@@ -194,15 +217,30 @@ class ReconEngine {
         throw new AppError(CODES.ACCOUNT_BANNED, `login rejected: ${st}`);
       }
       if (st === 'link') {
-        // Magic link means the password path is closed on this exit. Do not
-        // rotate proxies: mark the account and quarantine the item.
+        // Magic link means the password path is closed on this exit. Do NOT
+        // rotate to another proxy/city: an account that suddenly logs in from a
+        // new metro after a challenge is an ATO signature. Stop on this exact
+        // IP, mark the account and impose a cooldown.
         this.bridge.upsertAccount({ email: acc.email, state: 'needs_email', session: null });
+        try { this.bridge.touchAccountAction(acc.email); } catch (e) { /* best effort */ }
+        this.log.warn('ato_guard_stop', {
+          account: acc.email, reason: 'magic_link', proxy: proxy && proxy.key, noProxyRotation: true,
+        });
         throw new AppError(CODES.NEEDS_EMAIL, 'login requires an email magic link; account marked needs_email', {
           hint: 'Confirm the email manually, then identity pin the account again.',
+          noProxyRotation: true,
         });
       }
       if (st === 'tokfail' || st === 'noise' || st === 'block') {
-        throw new AppError(CODES.NETWORK_TIMEOUT, `login could not mint a token: ${st}`);
+        // Verification challenge: stay on the pinned IP and cool down instead of
+        // cycling proxies, which would look like credential stuffing.
+        try { this.bridge.touchAccountAction(acc.email); } catch (e) { /* best effort */ }
+        this.log.warn('ato_guard_stop', {
+          account: acc.email, reason: st, proxy: proxy && proxy.key, noProxyRotation: true,
+        });
+        throw new AppError(CODES.NETWORK_TIMEOUT, `login could not mint a token: ${st} (no proxy rotation)`, {
+          noProxyRotation: true,
+        });
       }
       throw new AppError(CODES.AUTH_INVALID, `login failed: ${st || 'no row'}`);
     }

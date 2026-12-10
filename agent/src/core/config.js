@@ -110,6 +110,25 @@ const DEFAULTS = {
   observer: {
     proxyPoolPath: null,  // MUST differ from the posting proxy pool
     cohortsDays: [1, 3, 7, 30],
+    configTag: 'v1-anti-filter', // group key for cohorts; never contains an email
+    fusionApiKeyEnv: 'YELP_FUSION_API_KEY',
+    warmBrowser: false,
+  },
+  seed: {
+    // Account cooldown: fat accounts wait longer between posts (48-96h).
+    accountCooldownMinH: 48,
+    accountCooldownMaxH: 96,
+    // Target cooldown tiers by the business's review_count.
+    targetSmallMax: 30,
+    targetMediumMax: 150,
+    targetSmallH: [48, 72],
+    targetMediumH: [24, 36],
+    targetLargeH: [12, 24],
+    targetDefaultH: [48, 72],
+    // Co-review guard: one shared small business is already too many.
+    maxSharedTargets: 1,
+    smallTargetMax: 100,
+    lockstepDays: 7,
   },
   legacyOutbox: {
     enabled: false,       // no legacy sync unless explicitly turned on
@@ -219,7 +238,13 @@ const SCHEMA = {
     requireFriction: D.bool, minScore: D.num,
   },
   profiles: { dir: D.strNull },
-  observer: { proxyPoolPath: D.strNull, cohortsDays: D.nums },
+  observer: { proxyPoolPath: D.strNull, cohortsDays: D.nums, configTag: D.strNull, fusionApiKeyEnv: D.str, warmBrowser: D.bool },
+  seed: {
+    accountCooldownMinH: D.num, accountCooldownMaxH: D.num,
+    targetSmallMax: D.num, targetMediumMax: D.num,
+    targetSmallH: D.nums, targetMediumH: D.nums, targetLargeH: D.nums, targetDefaultH: D.nums,
+    maxSharedTargets: D.num, smallTargetMax: D.num, lockstepDays: D.num,
+  },
   legacyOutbox: { enabled: D.bool },
   adapters: {
     yelpHost: D.str, protocol: D.str, fingerprint: D.str, actionTransport: D.str,

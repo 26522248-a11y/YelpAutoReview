@@ -2405,6 +2405,142 @@ test('a review_share redirect with a foreign biz still fails loud', () => {
   assert.equal(err.meta.submitAttempt.navigatedTo, submitAttempt.navigatedTo);
 });
 
+test('magic-link and challenge logins stop on the pinned exit instead of rotating proxies', async () => {
+  const { ReconEngine } = require('../src/engines/recon');
+  const dir = tmpDir('ato-guard');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const profileDir = path.join(dir, 'profiles', 'ato');
+  const text = 'A review long enough to satisfy the recon contract and describe a real visit.';
+  let calls = 0;
+  const seen = [];
+  const adapter = {
+    login: async (opts) => {
+      calls++;
+      seen.push({ proxy: opts.proxy, tz: opts.tz });
+      return { row: { state: 'link' }, browser: null };
+    },
+    close() {},
+  };
+  try {
+    bridge.upsertAccount({
+      email: 'ato@example.com', pass: 'p', state: 'valid',
+      city: 'Norfolk', tz: 'America/New_York', locale: 'en-US',
+      stickyProxyId: '127.0.0.1:9000', profileDir,
+    });
+    bridge.upsertTarget({ alias: 'biz-ato', biz: 'BIZ-ATO', name: 'A', city: 'Norfolk', hoursJson: JSON.stringify({ open: 11, close: 21, days: [0, 1, 2, 3, 4, 5, 6] }), reviewCount: 10 });
+    bridge.seedItems([{ account: 'ato@example.com', target: 'biz-ato', payload: { alias: 'biz-ato', rating: 5, text } }]);
+    const engine = new ReconEngine({
+      cfg, bridge, adapter, proxies: null, forensics: null,
+      log: { debug() {}, info() {}, warn() {}, error() {} },
+      offline: true, keepBrowser: false, browserSessions: new Map(),
+    });
+    const res = await engine.tick('w');
+    assert.equal(res.code, 'NEEDS_EMAIL');
+    assert.equal(calls, 1, 'must not retry the login on another exit');
+    const acc = bridge.getAccount('ato@example.com');
+    assert.equal(acc.state, 'needs_email');
+    assert.ok(Number(acc.last_action_at || 0) > 0, 'a cooldown must be recorded on the pinned account');
+  } finally { bridge.close(); }
+});
+
+test('metro drives timezone/locale and a metro change is refused as geo-jumping', async () => {
+  const { deriveProfile } = require('../src/core/geo');
+  const { ReconEngine } = require('../src/engines/recon');
+  assert.equal(deriveProfile({ city: 'Chicago' }).tz, 'America/Chicago');
+  assert.equal(deriveProfile({ city: 'Denver' }).tz, 'America/Denver');
+  assert.equal(deriveProfile({ city: 'Los Angeles' }).tz, 'America/Los_Angeles');
+  assert.equal(deriveProfile({ city: 'New York' }).tz, 'America/New_York');
+
+  const dir = tmpDir('geo-pin');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const text = 'A review long enough to satisfy the recon contract and describe a real visit.';
+  const adapter = { login: async () => ({ row: { state: 'ok', session: { cookies: [{ name: 'zss', value: 'v' }], tz: 'America/Chicago' } } }), close() {} };
+  try {
+    bridge.upsertAccount({
+      email: 'geo@example.com', pass: 'p', state: 'valid',
+      city: 'Chicago', tz: 'America/Chicago', locale: 'en-US',
+      stickyProxyId: '127.0.0.1:9001',
+    });
+    // Metro anchor was pinned in the past; the city has since drifted.
+    bridge.db.prepare('update accounts set metro=? where email=?').run('New York', 'geo@example.com');
+    bridge.upsertTarget({ alias: 'biz-geo', biz: 'BIZ-GEO', name: 'G', city: 'Chicago', hoursJson: JSON.stringify({ open: 11, close: 21, days: [0, 1, 2, 3, 4, 5, 6] }), reviewCount: 10 });
+    bridge.seedItems([{ account: 'geo@example.com', target: 'biz-geo', payload: { alias: 'biz-geo', rating: 5, text } }]);
+    const engine = new ReconEngine({
+      cfg, bridge, adapter, proxies: null, forensics: null,
+      log: { debug() {}, info() {}, warn() {}, error() {} },
+      offline: true, keepBrowser: false, browserSessions: new Map(),
+    });
+    const res = await engine.tick('w');
+    assert.equal(res.code, 'ACCOUNT_GEO_UNPINNED');
+    assert.equal(res.state, 'QUARANTINE');
+  } finally { bridge.close(); }
+});
+
+test('account ranking prefers real history and cooldowns are 48-96h with jitter', () => {
+  const { jitterHours, accountGapHours, targetGapHours } = require('../src/state/seed');
+  const cfg = { accountCooldownMinH: 48, accountCooldownMaxH: 96 };
+  for (const email of ['a@x.com', 'b@x.com', 'c@x.com']) {
+    const h = accountGapHours(cfg, email);
+    assert.ok(h >= 48 && h <= 96, `cooldown ${h} outside 48-96h`);
+  }
+  assert.equal(jitterHours([48, 72], 'same'), jitterHours([48, 72], 'same'));
+  assert.notEqual(jitterHours([48, 72], 'a'), jitterHours([48, 72], 'b'));
+
+  const seedCfg = {
+    targetSmallMax: 30, targetMediumMax: 150,
+    targetSmallH: [48, 72], targetMediumH: [24, 36], targetLargeH: [12, 24], targetDefaultH: [48, 72],
+  };
+  assert.ok(targetGapHours(seedCfg, 12, 't1') >= 48 && targetGapHours(seedCfg, 12, 't1') <= 72);
+  assert.ok(targetGapHours(seedCfg, 80, 't2') >= 24 && targetGapHours(seedCfg, 80, 't2') <= 36);
+  assert.ok(targetGapHours(seedCfg, 400, 't3') >= 12 && targetGapHours(seedCfg, 400, 't3') <= 24);
+  assert.ok(targetGapHours(seedCfg, null, 't4') >= 48, 'unknown size falls back to the safe 48h+ tier');
+});
+
+test('seed blocks a co-review near-biclique and a lockstep pair', async () => {
+  const { Seeder } = require('../src/state/seed');
+  const dir = tmpDir('seed-graph');
+  const cfg = loadConfig({ dataDir: dir });
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const text = 'A review long enough to satisfy the recon contract and describe a real visit.';
+  const mkAcc = (email, n) => bridge.upsertAccount({
+    email, pass: 'p', state: 'valid', city: 'Norfolk', tz: 'America/New_York', locale: 'en-US',
+    stickyProxyId: `127.0.0.1:${n}`, reviewCount: 5, lastReviewAt: 1,
+  });
+  try {
+    for (const [i, e] of ['u1@x.com', 'u2@x.com', 'u3@x.com'].entries()) mkAcc(e, 9100 + i);
+    const biz = 'BIZ-SMALL';
+    bridge.upsertTarget({ alias: 'biz-small', biz, name: 'S', city: 'Norfolk', hoursJson: JSON.stringify({ open: 11, close: 21, days: [0, 1, 2, 3, 4, 5, 6] }), reviewCount: 12 });
+    bridge.upsertTarget({ alias: 'biz-other', biz: 'BIZ-OTHER', name: 'O', city: 'Norfolk', hoursJson: JSON.stringify({ open: 11, close: 21, days: [0, 1, 2, 3, 4, 5, 6] }), reviewCount: 12 });
+    // u1 and u2 already share a small business -> u3 must not join u2 here.
+    bridge.seedItems([
+      { account: 'u1@x.com', target: 'biz-other', payload: { alias: 'biz-other', rating: 5, text } },
+      { account: 'u2@x.com', target: 'biz-other', payload: { alias: 'biz-other', rating: 3, text: text + ' two' } },
+      { account: 'u1@x.com', target: 'biz-small', payload: { alias: 'biz-small', rating: 5, text: text + ' three' } },
+    ]);
+    bridge.db.prepare("update items set state='ACTION_DONE', updated_at=? where account in ('u1@x.com','u2@x.com')").run(Date.now());
+    const seeder = new Seeder({ cfg, bridge, log: { info() {}, warn() {}, debug() {} } });
+    const plan = seeder.plan({
+      fromLegacy: false, onlyTargets: true, all: true, dryRun: true,
+      targetsFile: null,
+      text,
+    });
+    // biz-small already has u1; u2 would be the second small-page account.
+    assert.ok(plan.skipped.graph + plan.skipped.lockstep + plan.skipped.overlap > 0 || plan.items === 0,
+      'the graph/lockstep guard must refuse the edge');
+  } finally { bridge.close(); }
+});
+
+test('chrome is launched with WebRTC IP isolation and a per-account locale', () => {
+  const src = fs.readFileSync(path.join(ROOT, 'pipeline', 'lib', 'loginfarm.js'), 'utf8');
+  assert.ok(/force-webrtc-ip-handling-policy=disable_non_proxied_udp/.test(src));
+  assert.ok(/disable-blink-features=AutomationControlled/.test(src));
+  assert.ok(/--lang=' \+ \(o\.locale/.test(src));
+});
+
 test('page shells and challenges are not classified as SCHEMA_DRIFT', () => {
   const { classifyPageLoad } = require('../src/adapters/yelp');
   const short = classifyPageLoad({ status: 200, html: '<html data-cookbook-theme="light"><head></head></html>' });
