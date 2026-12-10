@@ -3,6 +3,25 @@
 > Đọc file này trước mọi thao tác. Sau đó đọc `README.md`, `ARCHITECTURE.md` và chạy `node agent/bin/cli.js status --json`.
 > Repo: `C:\Users\Administrator\yelp-VPS1-test`. Mọi lệnh chạy từ repo root.
 
+## 0. Cấu trúc repo hiện tại
+
+Chỉ có một entrypoint và một cây runtime:
+
+```
+agent/bin/cli.js        # entrypoint duy nhất (một lệnh = một JSON)
+agent/bin/daemon.js     # worker 24/7
+agent/src/              # engines, state, adapters, browser, net, content, ops
+agent/test/agent.test.js
+agent/data/             # SQLite WAL, log, snapshot, profile (gitignored)
+config.yaml             # cấu hình duy nhất (strict schema)
+README.md
+ARCHITECTURE.md
+_local/pools/           # proxy pool (gitignored, ngoài cây git)
+_local/archive/         # dữ liệu lịch sử đã đóng băng
+```
+
+Không còn các cây legacy đã xoá; lịch sử trước khi dọn nằm ở tag `archive/pre-cleanup-c1b0dec`.
+
 ## 1. Hệ thống là gì
 
 Hai engine tách rời, gặp nhau qua một SQLite WAL (`agent/data/bridge.db`):
@@ -52,7 +71,7 @@ Nếu bước 1–3 lỗi: **dừng**, đọc `error.hint` + snapshot, sửa tay
 |---|---|---|
 | `node agent/bin/cli.js status --json` | hiện trạng + next | read-only, không lock |
 | `node agent/bin/cli.js doctor --json` | preflight môi trường | thêm `--probe` để test proxy |
-| `node agent/bin/cli.js seed --from-legacy --dry-run --json` | xem sẽ nạp gì từ legacy | legacy dir: `_local/archive/autoreview-data/data` |
+| `node agent/bin/cli.js seed --from-legacy --dry-run --json` | xem sẽ nạp gì từ legacy | legacy archive dưới `_local/archive/` |
 | `node agent/bin/cli.js seed --accounts <file> --targets <file> --limit 20 --json` | nạp việc | idempotent |
 | `node agent/bin/cli.js recon --limit 5 --json` | chỉ tầng 1 | `--account-id` để khoanh |
 | `node agent/bin/cli.js act --limit 3 --dry-run --json` | mô phỏng tầng 2 | không gửi mutation |
@@ -61,7 +80,7 @@ Nếu bước 1–3 lỗi: **dừng**, đọc `error.hint` + snapshot, sửa tay
 | `node agent/bin/cli.js inspect --id <id> --json` | soi 1 item | có event + session summary |
 | `node agent/bin/cli.js inspect --snapshot --json` | đọc drift snapshot | trả `head` + `missing` |
 | `node agent/bin/cli.js retry-dead --state QUARANTINE --limit 3 --json` | mở khoá cách ly | `--code SCHEMA_DRIFT` để lọc |
-| `node agent/bin/cli.js import-done --from-stage <dir> --all --json` | import lịch sử v4 | chỉ khi còn bridge v4; hiện lịch sử nằm ở legacy state.db |
+| `node agent/bin/cli.js import-done --from-stage <dir> --all --json` | import lịch sử v4 | chỉ khi có bridge v4 cũ; truyền `<dir>` tường minh |
 | `node agent/bin/cli.js clean --auto --json` | bảo trì + archive + WAL | **không VACUUM khi active** |
 | `node agent/bin/cli.js clean --vacuum --json` | VACUUM thủ công | chỉ khi pause/không chạy batch |
 | `node agent/bin/cli.js proxies --action status --json` | balance SocksNode + pool | không lộ key |
@@ -74,7 +93,7 @@ Nếu bước 1–3 lỗi: **dừng**, đọc `error.hint` + snapshot, sửa tay
 | `node agent/bin/daemon.js` | worker 24/7 | 1 SQLite, 1 vòng tuần tự |
 | `node agent/bin/cli.js health --json` | health daemon | fallback SQLite nếu daemon tắt |
 | `node agent/bin/soak.js --json --hours 24` | telemetry 24h | PASS/FAIL: RSS trend, lag <100ms, WAL drain |
-| `npm test` | 110 test offline | phải xanh trước khi commit |
+| `npm test` | 119 test offline | phải xanh trước khi commit |
 
 Flags chung: `--json --offline --data DIR --proxies FILE --config FILE --timeout-ms N --force-lock --allow-concurrent`.
 `--offline` dùng mock adapter, không mạng/Chrome — dùng để test logic.
@@ -100,6 +119,8 @@ Flags chung: `--json --offline --data DIR --proxies FILE --config FILE --timeout
 | Máy trạng thái, claim, lease, idempotency | `agent/src/state/bridge.js` |
 | Session/proxy affinity, TTL | `agent/src/state/session.js` |
 | Proxy parse/health/cooldown | `agent/src/state/proxies.js` |
+| Pinned proxy health / re-pin | `agent/src/engines/recon.js` + `agent/src/state/proxies.js` |
+| Chrome handoff TTL | `agent/src/core/browserSessions.js` + `agent/src/engines/runtimeFactory.js` |
 | SocksNode API (fetch/balance) | `agent/src/state/proxiesApi.js` |
 | Chọn account/nạp việc | `agent/src/state/seed.js` + `agent/src/state/legacy.js` |
 | Import lịch sử | `agent/src/state/importDone.js` + `agent/src/state/bridge.js` (`seedDone`) |
@@ -120,6 +141,10 @@ Sau MỌI thay đổi: `npm test` và `node agent/bin/cli.js run --offline --lim
 - `clean --auto` **không VACUUM** khi hệ thống active (chỉ `wal_checkpoint(TRUNCATE)`). VACUUM chỉ chạy khi `pause` + đáo hạn, hoặc `clean --vacuum` thủ công.
 - `clean --auto` diệt Chrome mồ côi có `--user-data-dir` nằm trong `agent/data/tmp` + `--proxy-server=127.0.0.1` + `--remote-debugging-port`; không đụng Chrome cá nhân.
 - `adapters.actionTransport: browser` (mặc định) chạy toàn bộ mutation trong Chrome thật. `impit`/`http` chỉ dùng để debug.
+- Chrome handoff recon→action dùng `BrowserSessions` (`agent/src/core/browserSessions.js`): TTL `chrome.browserSessionTtlMs` (mặc định 120s), dọn trong housekeeping 60s, đóng khi `pause`/`stop`/`recycleAfter`. Khi transport là `browser`, `actionWatermark` hiệu lực bị ép về 1 để không giữ nhiều Chrome chờ.
+- Pinned proxy được kiểm tra health trước khi dùng: `dead` → `PINNED_PROXY_DEAD` (quarantine, cần re-pin); đang cooldown → `PINNED_PROXY_COOLDOWN` (defer tới `health.until`, không đốt `attempts_recon`). `sticky_proxy_id` mới lưu full key; `proxy_session` giữ user/session suffix cho gateway.
+- Observer chỉ trả `not_found` khi cả bucket filtered/removed và public feed đọc thành công. Feed lỗi/schema đổi → `unknown`, cohort giữ `checked_at = NULL` để retry; log `observer_feed_drift`.
+- Mutation timeout hoặc CTA `Edit review` được đối chiếu qua `listMyReviews(ctx)` trước khi submit lại: có review → `ACTION_DONE` / `already`, không tạo drift snapshot.
 - Cảnh báo cục bộ: `runner.hookCommand: "node agent/bin/alert.js"` → `agent/data/ALERT.json` + beep khi exit 2/3/4 hoặc `PAUSED_NEEDS_HUMAN`.
 - SocksNode: key ở `agent/data/socksnode.json` (gitignored) hoặc env `SOCKSNODE_API_KEY`. Daemon tự gọi `proxies --action ensure` khi pool sống < `runner.proxyMin` (mặc định 3); không in key ra log.
 - Pool đăng bài: `_local/pools/proxies.txt`; pool observer: `_local/pools/observers.txt` (phải khác ASN). Cả hai nằm ngoài cây git.
@@ -183,7 +208,7 @@ Snapshot ở `agent/data/debug_snapshots/latest_drift.{html,json}`. File HTML ch
 | `agent/data/archive/` | CSV lạnh của item đã xong/cách ly |
 | `_local/pools/proxies.txt` | pool đăng bài (gitignored) |
 | `_local/pools/observers.txt` | pool observer, khác ASN (gitignored) |
-| `_local/archive/` | dữ liệu lịch sử đã đóng băng (autoreview data, stage data, runs/logs cũ) |
+| `_local/archive/` | dữ liệu lịch sử đã đóng băng (legacy state.db, runs/logs cũ) |
 | `config.yaml` | cấu hình duy nhất (strict schema) |
 | `README.md`, `ARCHITECTURE.md` | 2 tài liệu dự án duy nhất |
 
