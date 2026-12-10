@@ -1396,7 +1396,7 @@ class YelpAdapter {
     let openBrowser;
     let setupTab;
     try {
-      ({ openBrowser, setupTab } = require('../../../pipeline/lib/loginfarm'));
+      ({ openBrowser, setupTab } = require('../browser/loginfarm'));
     } catch (e) {
       throw new AppError(CODES.CONFIG_ERROR, `browser transport unavailable: ${e.message}`, {
         hint: 'Chrome + pipeline/lib dependencies are required for actionTransport=browser',
@@ -1593,7 +1593,7 @@ class YelpAdapter {
   // the SAME window (no second Chrome).
   async openProfile({ proxy, tz, locale, profileDir, ip, timeoutMs }) {
     let loginFarmMod;
-    try { loginFarmMod = require('../../../pipeline/lib/loginfarm'); }
+    try { loginFarmMod = require('../browser/loginfarm'); }
     catch (e) {
       throw new AppError(CODES.CONFIG_ERROR, `browser profile unavailable: ${e.message}`);
     }
@@ -1610,7 +1610,7 @@ class YelpAdapter {
   async login({ email, pass, proxy, tz, locale, profileDir, keepBrowser, browser }) {
     let loginFarm;
     try {
-      ({ loginFarm } = require('../../../pipeline/lib/loginfarm'));
+      ({ loginFarm } = require('../browser/loginfarm'));
     } catch (e) {
       throw new AppError(CODES.CONFIG_ERROR, `login farm unavailable: ${e.message}`, {
         hint: 'Chrome + pipeline/lib dependencies are required for a cold login',

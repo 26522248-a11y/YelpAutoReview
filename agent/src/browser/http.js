@@ -3,7 +3,7 @@
 // Mục tiêu: 1 tunnel TLS tái sử dụng cho nhiều request (login → profile → create → verify)
 // để đường nóng chỉ còn 1 request Yelp thay vì mở lại tunnel mỗi lần.
 const net = require('net'), tls = require('tls'), zlib = require('zlib');
-const C = require('../../autoreview/lib/core');
+const C = require('./tunnel/core');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
 const sleep = ms => new Promise(r => setTimeout(r, ms));

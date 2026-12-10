@@ -178,7 +178,7 @@ class Observer {
     this.log.debug('observer_warm_browser_probe', { alias, enabled: !!(this.cfg.observer && this.cfg.observer.warmBrowser) });
     if (!(this.cfg.observer && this.cfg.observer.warmBrowser)) return null;
     let loginFarmMod;
-    try { loginFarmMod = require('../../../pipeline/lib/loginfarm'); }
+    try { loginFarmMod = require('../browser/loginfarm'); }
     catch (e) {
       this.log.warn('observer_warm_browser_failed', { alias, error: 'require:' + String((e && e.message) || e).slice(0, 160) });
       return null;

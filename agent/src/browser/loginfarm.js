@@ -6,7 +6,7 @@
 // Đầu ra mỗi row: { email, state, session?, stats?, tokMs, postMs, status, body, ip }
 // state: ok | badpass | link | closed | unable | noise | tokfail | block
 const fs = require('fs'), os = require('os'), path = require('path'), http = require('http'), { spawn } = require('child_process');
-const C = require('../../autoreview/lib/core');
+const C = require('./tunnel/core');
 const { fromCdp, yelpOnly } = require('./cookies');
 const { sleep } = require('./http');
 
@@ -220,7 +220,7 @@ async function setupTab(B, lane, o) {
     } catch (e) {}
   }
   if (o.assets === false) {
-    try { await B.sendS(lane, 'Network.setBlockedURLs', { urls: require('../../autoreview/runner/bw-blocklist') }); } catch (e) {}
+    try { await B.sendS(lane, 'Network.setBlockedURLs', { urls: require('./bw-blocklist') }); } catch (e) {}
   }
 }
 

@@ -1948,7 +1948,7 @@ test('an inconclusive profile check is retryable, never quarantine or account da
 });
 
 test('a /login redirect is detected in seconds and falls through to login on the same browser', async () => {
-  const { checkProfileSession } = require('../../pipeline/lib/loginfarm');
+  const { checkProfileSession } = require('../src/browser/loginfarm');
   const calls = [];
   const B = {
     first: 'T1',
@@ -1973,7 +1973,7 @@ test('a /login redirect is detected in seconds and falls through to login on the
 });
 
 test('a stalled profile probe ends on its own budget with a retryable reason', async () => {
-  const { checkProfileSession } = require('../../pipeline/lib/loginfarm');
+  const { checkProfileSession } = require('../src/browser/loginfarm');
   const B = {
     first: 'T1',
     send: async () => ({ result: { sessionId: 'S1' } }),
@@ -2535,7 +2535,7 @@ test('seed blocks a co-review near-biclique and a lockstep pair', async () => {
 });
 
 test('chrome is launched with WebRTC IP isolation and a per-account locale', () => {
-  const src = fs.readFileSync(path.join(ROOT, 'pipeline', 'lib', 'loginfarm.js'), 'utf8');
+  const src = fs.readFileSync(path.join(ROOT, 'agent', 'src', 'browser', 'loginfarm.js'), 'utf8');
   assert.ok(/force-webrtc-ip-handling-policy=disable_non_proxied_udp/.test(src));
   assert.ok(/disable-blink-features=AutomationControlled/.test(src));
   assert.ok(/--lang=' \+ \(o\.locale/.test(src));
