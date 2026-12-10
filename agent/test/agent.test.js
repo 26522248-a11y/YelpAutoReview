@@ -1719,6 +1719,163 @@ test('browser session handle is closed when action defers or paces', async () =>
   } finally { bridge.close(); }
 });
 
+test('edit-CTA reconciliation is already, not drift', async () => {
+  const { ActionEngine } = require('../src/engines/action');
+  const dir = tmpDir('edit-cta');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 60000, leaseActionMs: 60000 });
+  const text = 'This review is long enough to pass the minimum length requirement and describe a real visit.';
+  const adapter = Object.create(YelpAdapter.prototype);
+  adapter.log = { warn() {}, info() {}, debug() {}, error() {} };
+  adapter.listMyReviews = async () => [{ alias: 'biz-edit', encid: 'REV-EDIT' }];
+  const found = await adapter._reconcileEdit({}, 'biz-edit');
+  assert.deepEqual(found, { found: true, encid: 'REV-EDIT' });
+  adapter.listMyReviews = async () => [];
+  const absent = await adapter._reconcileEdit({}, 'biz-edit');
+  assert.deepEqual(absent, { found: false, encid: null });
+
+  const make = (suffix) => {
+    const target = `biz-edit-${suffix}`;
+    bridge.upsertTarget({ alias: target, biz: `BIZ-${suffix}`, name: 'E', city: 'Norfolk' });
+    bridge.seedItems([{ account: `edit-${suffix}@example.com`, target, payload: { alias: target, rating: 5, text } }]);
+    const it = bridge.claim('recon', 'setup');
+    bridge.passRecon(it.id, {
+      session: { proxy_url: 'direct://', user_agent: 'ua', cookies: [{ name: 'zss', value: 'x' }], created_at: Date.now(), expires_at: Date.now() + 600000 },
+      facts: { alias: target, biz: `BIZ-${suffix}`, rating: 5, text },
+    });
+    return it;
+  };
+  try {
+    const withId = make('with');
+    const engine = new ActionEngine({
+      cfg, bridge,
+      adapter: {
+        listMyReviews: async () => [],
+        create: async () => ({ status: 200, verdict: 'already', encid: 'REV-EDIT', via: 'edit-cta-reconcile', shape: {} }),
+        close() {},
+      },
+      proxies: null, forensics: null,
+      log: { debug() {}, info() {}, warn() {}, error() {} }, offline: true,
+    });
+    engine._pace = async () => ({ skip: false, waitMs: 0 });
+    const r1 = await engine.tick('w');
+    assert.equal(r1.state, 'ACTION_DONE');
+    assert.equal(r1.verdict, 'already');
+    const saved = bridge.get(withId.id);
+    assert.equal(saved.result.verdict, 'already');
+    assert.equal(saved.result.encid, 'REV-EDIT');
+    assert.equal(saved.drift_json, null);
+    assert.equal(bridge.db.prepare('SELECT COUNT(*) n FROM observer_checks WHERE review_encid=?').get('REV-EDIT').n, 4);
+
+    const withoutId = make('without');
+    const engine2 = new ActionEngine({
+      cfg, bridge,
+      adapter: {
+        listMyReviews: async () => [],
+        create: async () => ({ status: 200, verdict: 'already', encid: null, via: 'edit-cta-reconcile', shape: {} }),
+        close() {},
+      },
+      proxies: null, forensics: null,
+      log: { debug() {}, info() {}, warn() {}, error() {} }, offline: true,
+    });
+    engine2._pace = async () => ({ skip: false, waitMs: 0 });
+    const r2 = await engine2.tick('w');
+    assert.equal(r2.state, 'ACTION_DONE');
+    assert.equal(bridge.get(withoutId.id).state, 'ACTION_DONE');
+    assert.equal(bridge.get(withoutId.id).error_code, null);
+    assert.equal(bridge.db.prepare('SELECT COUNT(*) n FROM observer_checks WHERE item_id=?').get(withoutId.id).n, 0);
+  } finally { bridge.close(); }
+});
+
+test('timed-out submit reconciles an already-landed review before retrying', async () => {
+  const { ActionEngine } = require('../src/engines/action');
+  const { AppError, CODES } = require('../src/core/errors');
+  const dir = tmpDir('timeout-reconcile');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 60000, leaseActionMs: 60000 });
+  const text = 'This review is long enough to pass the minimum length requirement and describe a real visit.';
+  try {
+    bridge.upsertTarget({ alias: 'biz-timeout', biz: 'BIZ-T', name: 'T', city: 'Norfolk' });
+    bridge.seedItems([{ account: 'timeout@example.com', target: 'biz-timeout', payload: { alias: 'biz-timeout', rating: 5, text } }]);
+    const it = bridge.claim('recon', 'setup');
+    bridge.passRecon(it.id, {
+      session: { proxy_url: 'direct://', user_agent: 'ua', cookies: [{ name: 'zss', value: 'x' }], created_at: Date.now(), expires_at: Date.now() + 600000 },
+      facts: { alias: 'biz-timeout', biz: 'BIZ-T', rating: 5, text },
+    });
+    let submits = 0;
+    const engine = new ActionEngine({
+      cfg, bridge,
+      adapter: {
+        listMyReviews: async () => [{ alias: 'biz-timeout', encid: 'REV-TIMEOUT' }],
+        create: async (ctx, job) => {
+          submits++;
+          if (job.onPhase) await job.onPhase('submit');
+          throw new AppError(CODES.NETWORK_TIMEOUT, 'response lost after submit');
+        },
+        close() {},
+      },
+      proxies: null, forensics: null,
+      log: { debug() {}, info() {}, warn() {}, error() {} }, offline: true,
+    });
+    engine._pace = async () => ({ skip: false, waitMs: 0 });
+    const res = await engine.tick('w');
+    assert.equal(submits, 1, 'must not submit twice');
+    assert.equal(res.state, 'ACTION_DONE');
+    assert.equal(res.verdict, 'already');
+    const row = bridge.get(it.id);
+    assert.equal(row.state, 'ACTION_DONE');
+    assert.equal(row.drift_json, null);
+    assert.equal(row.result.encid, 'REV-TIMEOUT');
+    assert.equal(bridge.db.prepare('SELECT COUNT(*) n FROM observer_checks WHERE review_encid=?').get('REV-TIMEOUT').n, 4);
+  } finally { bridge.close(); }
+});
+
+test('resource exit preserves the original error code', () => {
+  const { decideExit } = require('../src/core/errors');
+  const { selectResourceCode } = require('../src/cli/commands');
+  const outcome = { action: { sessionExpired: 2, mutated: 1 }, errors: { SESSION_EXPIRED: 2 } };
+  assert.equal(decideExit(outcome), 4);
+  assert.equal(selectResourceCode(outcome.errors), 'SESSION_EXPIRED');
+  assert.equal(selectResourceCode({ PINNED_PROXY_DEAD: 1, PROXY_EXHAUSTED: 2 }), 'PINNED_PROXY_DEAD');
+  assert.equal(selectResourceCode({ AUTH_INVALID: 1 }), 'AUTH_INVALID');
+});
+
+test('a pre-submit failure does not burn the target cooldown', async () => {
+  const { ActionEngine } = require('../src/engines/action');
+  const { AppError, CODES } = require('../src/core/errors');
+  const dir = tmpDir('target-pace');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 60000, leaseActionMs: 60000 });
+  const text = 'This review is long enough to pass the minimum length requirement and describe a real visit.';
+  try {
+    bridge.upsertTarget({ alias: 'biz-pace', biz: 'BIZ-P', name: 'P', city: 'Norfolk' });
+    bridge.seedItems([{ account: 'pace@example.com', target: 'biz-pace', payload: { alias: 'biz-pace', rating: 5, text } }]);
+    const it = bridge.claim('recon', 'setup');
+    bridge.passRecon(it.id, {
+      session: { proxy_url: 'direct://', user_agent: 'ua', cookies: [{ name: 'zss', value: 'x' }], created_at: Date.now(), expires_at: Date.now() + 600000 },
+      facts: { alias: 'biz-pace', biz: 'BIZ-P', rating: 5, text },
+    });
+    const engine = new ActionEngine({
+      cfg, bridge,
+      adapter: {
+        create: async () => { throw new AppError(CODES.PROXY_DEAD, 'proxy died before submit', { status: 407 }); },
+        close() {},
+      },
+      proxies: null, forensics: null,
+      log: { debug() {}, info() {}, warn() {}, error() {} }, offline: true,
+    });
+    engine._pace = async () => ({ skip: false, waitMs: 0 });
+    const res = await engine.tick('w');
+    assert.equal(res.state, 'NEW');
+    assert.equal(bridge.get(it.id).error_code, CODES.PROXY_DEAD);
+    const target = bridge.getTarget('biz-pace');
+    assert.equal(target.last_action_at, null, 'navigation/proxy failure must not reserve the target');
+  } finally { bridge.close(); }
+});
+
 test('CANNOT_CREATE_REVIEW_UPDATE classifies as already without encid', () => {
   const a = Object.create(YelpAdapter.prototype);
   const body = JSON.stringify([{ data: { createReview: { code: 'CANNOT_CREATE_REVIEW_UPDATE' } } }]);

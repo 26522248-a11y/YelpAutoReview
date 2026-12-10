@@ -493,6 +493,16 @@ class Bridge {
     try { this.db.prepare('UPDATE accounts SET last_action_at=? WHERE email=?').run(now(), String(email)); } catch (e) { /* ignore */ }
   }
 
+  // Per-target pacing: read-only wait check used before a mutation. The slot is
+  // reserved atomically only at the submit boundary (reserveTarget), so a
+  // failure during navigation/proxy setup must not burn the target cooldown.
+  targetCooldownWait(alias, cooldownMs = 0) {
+    const t = this.db.prepare('SELECT last_action_at FROM targets WHERE alias=?').get(String(alias));
+    if (!t) return 0;
+    const wait = Math.max(0, Number(t.last_action_at || 0) + Math.max(0, Number(cooldownMs) || 0) - now());
+    return wait;
+  }
+
   // Per-target pacing: reserve the next action slot atomically. Returns the
   // wait time when another worker has acted within the cooldown window.
   reserveTarget(alias, cooldownMs = 0, jitterMs = 0) {

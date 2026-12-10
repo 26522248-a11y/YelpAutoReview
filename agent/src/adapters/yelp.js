@@ -587,6 +587,22 @@ class YelpAdapter {
     return out;
   }
 
+  // Resolve an edit-only CTA into a terminal `already` result. A failure to
+  // read the author's own profile is not drift: the review may still exist and
+  // a retry must not submit a second one.
+  async _reconcileEdit(ctx, alias) {
+    try {
+      const rows = await this.listMyReviews(ctx);
+      const hit = (Array.isArray(rows) ? rows : []).find(r => r && String(r.alias || '') === String(alias || ''));
+      return { found: !!hit, encid: hit && hit.encid ? hit.encid : null };
+    } catch (e) {
+      this.log.warn('edit_cta_reconcile_failed', {
+        alias, error: String((e && e.message) || e).slice(0, 160),
+      });
+      return { found: false, encid: null };
+    }
+  }
+
   async create(ctx, job) {
     const input = this._createInput(job);
     if (this.cfg.adapters.actionTransport === 'impit') {
@@ -594,11 +610,39 @@ class YelpAdapter {
     }
     if (this.cfg.adapters.actionTransport === 'browser') {
       // Exact Chrome TLS/HTTP2 + cookies: execute the mutation inside the page.
-      return this.browserSem.use(() => withTimeout(
-        this._createInBrowser(ctx, { ...input, alias: job.alias || null, city: job.city || null, ts: job.ts, id: job.id, handle: job.handle || null, profileDir: job.profileDir || null, locale: job.locale || 'en-US', tz: job.tz || null }),
-        this.cfg.timeouts.browserCreateMs,
-        CODES.TIMEOUT,
-      ));
+      // The AbortSignal is the timeout contract: when the engine's hard budget
+      // expires, the adapter closes the tab/browser instead of leaking Chrome.
+      return this.browserSem.use(async () => {
+        const ac = new AbortController();
+        const outer = job.signal;
+        const onOuterAbort = () => ac.abort();
+        if (outer) {
+          if (outer.aborted) ac.abort();
+          else outer.addEventListener('abort', onOuterAbort, { once: true });
+        }
+        try {
+          const work = this._createInBrowser(ctx, {
+            ...input,
+            alias: job.alias || null,
+            city: job.city || null,
+            ts: job.ts,
+            id: job.id,
+            handle: job.handle || null,
+            profileDir: job.profileDir || null,
+            locale: job.locale || 'en-US',
+            tz: job.tz || null,
+            onPhase: job.onPhase || null,
+            signal: ac.signal,
+          });
+          work.catch(() => {});
+          return await withTimeout(work, this.cfg.timeouts.browserCreateMs, CODES.TIMEOUT);
+        } finally {
+          ac.abort();
+          if (outer) {
+            try { outer.removeEventListener('abort', onOuterAbort); } catch (e) { /* ignore */ }
+          }
+        }
+      });
     }
     const r = await this._gql(ctx, 'CreateReview', DOC_CREATE, { input }, 'mutation', this.cfg.timeouts.createMs);
     return this._classify(r.res.status, r.res.text, r.html, r.json);
@@ -880,7 +924,8 @@ class YelpAdapter {
     if (!cand || !cand.found) return { ctaClicked: 'missing', opened: false, error: 'cta_missing', ctaCandidate: cand };
     if (cand.kind === 'edit') {
       // A review already exists: never open the editor for a second submission.
-      return { ctaClicked: 'blocked', opened: false, error: 'cta_edit_existing_review', ctaCandidate: cand };
+      // The caller reconciles the author's review list and marks it already.
+      return { ctaClicked: 'blocked', editExisting: true, opened: false, error: 'cta_edit_existing_review', ctaCandidate: cand };
     }
     if (cand.kind !== 'write' && cand.kind !== 'draft') {
       return { ctaClicked: 'unknown', opened: false, error: 'cta_unknown_kind', ctaCandidate: cand };
@@ -1047,7 +1092,7 @@ class YelpAdapter {
     try { cand = JSON.parse(pickRaw || 'null'); } catch (e) { cand = null; }
     if (!cand || !cand.found) return { ok: false, error: 'cta_missing', ctaCandidate: cand };
     if (cand.kind === 'edit') {
-      return { ok: false, error: 'cta_edit_existing_review', ctaCandidate: cand };
+      return { ok: false, error: 'cta_edit_existing_review', editExisting: true, ctaCandidate: cand };
     }
     if (cand.kind !== 'write' && cand.kind !== 'draft') {
       return { ok: false, error: 'cta_unknown_kind', ctaCandidate: cand };
@@ -1234,6 +1279,9 @@ class YelpAdapter {
       submitAttempt.editorAfterLen = have.length;
       return { ok: false, error: 'modal_before_submit', submitAttempt };
     }
+    // Last safe point to claim the target slot. A refusal here aborts before
+    // any submit traffic; the action engine maps it to ACTION_RETRY.
+    if (typeof input.onPhase === 'function') await input.onPhase('submit');
     let tap = null;
     try {
       await B.send('Network.enable', {}, sid);
@@ -1409,6 +1457,17 @@ class YelpAdapter {
     let B = input.handle || null;
     let owned = !B;
     let udd = null;
+    let aborted = false;
+    let submitStarted = false;
+    let abortHandler = null;
+    const externalPhase = input.onPhase;
+    input = {
+      ...input,
+      onPhase: async phase => {
+        if (externalPhase) await externalPhase(phase);
+        if (phase === 'submit') submitStarted = true;
+      },
+    };
     try {
       if (owned) await launchStagger({ cfg: this.cfg, log: this.log });
       const opening = owned ? openBrowser({
@@ -1431,6 +1490,17 @@ class YelpAdapter {
         throw e;
       }
       udd = profileDirOfChild(B.chrome);
+      if (input.signal) {
+        if (input.signal.aborted) {
+          aborted = true;
+          throw new AppError(CODES.NETWORK_TIMEOUT, 'create aborted before navigation', { phase: 'pre-submit', aborted: true });
+        }
+        abortHandler = () => {
+          aborted = true;
+          try { B.close(); } catch (e) { /* already gone */ }
+        };
+        input.signal.addEventListener('abort', abortHandler, { once: true });
+      }
       const attached = await withTimeout(B.send('Target.attachToTarget', { targetId: B.first, flatten: true }), cdpNavMs, CODES.TIMEOUT);
       const sid = attached && attached.result && attached.result.sessionId;
       if (!sid) throw new AppError(CODES.NETWORK_TIMEOUT, 'browser: cannot attach to page');
@@ -1504,6 +1574,13 @@ class YelpAdapter {
         const opened = await this._openReviewForm(B, lane, input).catch(() => ({ opened: false, error: 'exception' }));
         journey.form = { ...(journey.form || {}), ...opened };
         if (!opened.opened) {
+          if (opened.editExisting) {
+            const rec = await this._reconcileEdit(ctx, input.alias);
+            return {
+              status: 200, code: 'CANNOT_CREATE_REVIEW_UPDATE', encid: rec.encid,
+              verdict: 'already', via: 'edit-cta-reconcile', shape: { kind: 'reconcile' }, journey,
+            };
+          }
           const err = new DriftError('browser preview: review form did not open after CTA click', {
             stage: 'action', status: (journey.page && journey.page.status) || 0,
             body: String(lastHtml || '').slice(0, 200000),
@@ -1525,7 +1602,25 @@ class YelpAdapter {
       // failure; only a fully loaded biz page with a missing form is drift.
       const payloadInput = { ...input, reviewOrigin: origin };
       const dom = await this._submitViaDom(B, lane, payloadInput, cdpCreateMs)
-        .catch(e => ({ ok: false, error: 'exception:' + String((e && e.message) || e).slice(0, 80) }));
+        .catch(e => {
+          // Action-engine refusals (target slot, abort) must reach the engine;
+          // they are not selector drift.
+          if (e && e.name === 'AppError') throw e;
+          return { ok: false, error: 'exception:' + String((e && e.message) || e).slice(0, 80) };
+        });
+      if (aborted) {
+        throw new AppError(CODES.NETWORK_TIMEOUT, 'create aborted after submit timeout', {
+          phase: submitStarted ? 'submit' : 'pre-submit', aborted: true,
+        });
+      }
+      if (dom && dom.editExisting) {
+        const rec = await this._reconcileEdit(ctx, input.alias);
+        return {
+          status: 200, code: 'CANNOT_CREATE_REVIEW_UPDATE', encid: rec.encid,
+          verdict: 'already', via: 'edit-cta-reconcile', shape: { kind: 'reconcile' },
+          journey, submitAttempt: (dom && dom.submitAttempt) || null,
+        };
+      }
       if (!dom || !dom.ok) {
         const state = await this._pageState(B, lane);
         const html = await B.ev(lane, 'document.documentElement.outerHTML').catch(() => '');
@@ -1570,12 +1665,20 @@ class YelpAdapter {
       }
       return { ...classified, journey, submitAttempt: (dom && dom.submitAttempt) || null, mode: 'dom' };
     } catch (e) {
+      if (aborted) {
+        throw new AppError(CODES.NETWORK_TIMEOUT, 'create aborted after submit timeout', {
+          phase: submitStarted ? 'submit' : 'pre-submit', aborted: true,
+        });
+      }
       if (isCdpDisconnectError(e)) {
         if (B && B.chrome && B.chrome.pid) killBrowserTree(B.chrome.pid);
         throw new AppError(CODES.NETWORK_TIMEOUT, `CDP disconnected: ${truncate(e.message, 160)}`, { fastFail: true });
       }
       throw e;
     } finally {
+      if (input.signal && abortHandler) {
+        try { input.signal.removeEventListener('abort', abortHandler); } catch (e) { /* ignore */ }
+      }
       if (B && owned) {
         await closeBrowserAndProfile(B, {
           dir: udd,

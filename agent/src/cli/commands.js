@@ -349,7 +349,7 @@ async function runStages(ctx, mode) {
   const topError = Object.keys(outcome.errors || {})[0] || null;
   const code = exit === EXIT.OK ? CODES.OK
     : exit === EXIT.DRIFT ? CODES.SCHEMA_DRIFT
-      : exit === EXIT.RESOURCE ? CODES.PROXY_EXHAUSTED
+      : exit === EXIT.RESOURCE ? selectResourceCode(outcome.errors)
         : exit === EXIT.TRANSIENT
           ? (outcome.timedOut ? CODES.TIMEOUT
             : (outcome.errors.RATE_LIMITED ? CODES.RATE_LIMITED
@@ -401,6 +401,24 @@ function cmdImportDone(ctx) {
 
 function cmdRun(ctx, mode) {
   return runStages(ctx, mode);
+}
+
+// Exit 4 covers several resource failures. Keep the dominant original code
+// instead of flattening every one of them into PROXY_EXHAUSTED.
+const RESOURCE_CODE_ORDER = [
+  'PINNED_PROXY_DEAD',
+  'PROXY_EXHAUSTED',
+  'PROXY_DEAD',
+  'SESSION_EXPIRED',
+  'AUTH_INVALID',
+  'NEEDS_EMAIL',
+];
+
+function selectResourceCode(errors = {}) {
+  for (const code of RESOURCE_CODE_ORDER) {
+    if (Number(errors[code]) > 0) return code;
+  }
+  return 'PROXY_EXHAUSTED';
 }
 
 function cmdRetryDead(ctx) {
@@ -899,4 +917,5 @@ module.exports = {
   REGISTRY, needsLock, statusData, flatStatus,
   cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdRetryDead, cmdClean, cmdSweep, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion,
   cmdIdentity, cmdBaseline, cmdGraph, cmdContent, cmdPostcare, cmdEffort, cmdGate, cmdGuard, cmdObserve,
+  selectResourceCode,
 };

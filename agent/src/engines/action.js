@@ -61,8 +61,8 @@ class ActionEngine {
     const a = this.cfg.action;
     const accountWait = this.bridge.accountCooldownWait(item.account, a.accountCooldownMs, 0);
     if (accountWait > 0) return { skip: true, waitMs: accountWait, reason: CODES.ACCOUNT_COOLDOWN };
-    const target = this.bridge.reserveTarget(item.target, a.targetCooldownMs, 0);
-    if (target.waitMs > 0) return { skip: true, waitMs: target.waitMs, reason: CODES.TARGET_COOLDOWN };
+    const targetWait = this.bridge.targetCooldownWait(item.target, a.targetCooldownMs);
+    if (targetWait > 0) return { skip: true, waitMs: targetWait, reason: CODES.TARGET_COOLDOWN };
     const px = ctx.proxy ? ctx.proxy() : null;
     const proxyKey = px && px.key ? px.key : 'direct';
     const proxy = this.bridge.reserveProxy(proxyKey, a.proxyCooldownMs, a.proxyJitterMs);
@@ -106,6 +106,47 @@ class ActionEngine {
     try { if (h.chrome && h.chrome.pid) process.kill(h.chrome.pid); } catch (e) { /* ignore */ }
   }
 
+  // The author's own review list is the only positive proof that a mutation
+  // landed when the submit response was lost. It never reads another user's
+  // bucket and it is only called for a retry, a timeout, or an edit CTA.
+  async _existingReview(ctx, item) {
+    if (!this.adapter || typeof this.adapter.listMyReviews !== 'function') return null;
+    try {
+      const list = await this.adapter.listMyReviews(ctx);
+      const alias = String(item.target || (item.payload && item.payload.alias) || '');
+      const hit = (Array.isArray(list) ? list : []).find(r => r && String(r.alias || '') === alias);
+      return hit || null;
+    } catch (e) {
+      this.log.warn('action_reconcile_failed', { id: item.id, err: truncate(e.message, 160) });
+      return null;
+    }
+  }
+
+  _completeAlready(item, hit, via, mutated) {
+    const encid = hit && hit.encid ? String(hit.encid) : null;
+    const result = {
+      verdict: 'already',
+      encid,
+      reviewId: encid,
+      status: 200,
+      code: encid ? null : 'CANNOT_CREATE_REVIEW_UPDATE',
+      via,
+      shape: { kind: 'reconcile' },
+    };
+    this.bridge.completeAction(item.id, result, {
+      outbox: !!(this.cfg.legacyOutbox && this.cfg.legacyOutbox.enabled === true),
+    });
+    this.bridge.touchAccountAction(item.account);
+    if (encid) this._scheduleObserver(item, encid);
+    this.log.info('action_already_reconciled', {
+      id: item.id, account: item.account, alias: item.target, encid, via,
+    });
+    return {
+      id: item.id, state: 'ACTION_DONE', code: CODES.OK, verdict: 'already',
+      mutated: !!mutated, via,
+    };
+  }
+
   // Four cohort checks per review, executed later by the anonymous observer.
   _scheduleObserver(item, encid) {
     try {
@@ -127,8 +168,10 @@ class ActionEngine {
     const handle = this._takeHandle(item.account);
     const simulate = !!opts.simulate;
     let mutated = false;
+    let ctx = null;
+    let submitStarted = false;
     try {
-      const ctx = SessionContext.parse(item.session);
+      ctx = SessionContext.parse(item.session);
       if (!ctx || !Array.isArray(ctx.cookies) || !ctx.cookies.length) {
         throw new AppError(CODES.VALIDATION_FAILED, 'item has no SessionContext');
       }
@@ -179,6 +222,12 @@ class ActionEngine {
       }
 
       // 3) Real mutation, hard timeout, then strict shape validation.
+      // A retry may be the last survivor of a submit whose response was lost.
+      // Reconcile the author's own review list BEFORE submitting again.
+      if (Number(item.attempts_action || 1) > 1) {
+        const existing = await this._existingReview(ctx, item);
+        if (existing) return this._completeAlready(item, existing, 'pre-retry-reconcile', false);
+      }
       const payload = item.payload || {};
       const acc = this.bridge.getAccount(item.account) || {};
       const target = this.bridge.getTarget(item.target) || {};
@@ -199,6 +248,20 @@ class ActionEngine {
       };
       if (!job.biz) throw new AppError(CODES.VALIDATION_FAILED, 'item has no business encid');
       if (String(job.text).trim().length < 10) throw new AppError(CODES.NO_TEXT, 'item has no review text');
+
+      // The target slot is reserved at the submit boundary, never before it.
+      // A browser create calls onPhase('submit') immediately before the click;
+      // non-browser transports reserve just before their request.
+      const reserveTargetSlot = () => {
+        const slot = this.bridge.reserveTarget(item.target, this.cfg.action.targetCooldownMs, 0);
+        if (slot.waitMs > 0) {
+          throw new AppError(CODES.TARGET_COOLDOWN, `target cooldown ${slot.waitMs}ms`, {
+            retryAfterMs: slot.waitMs,
+          });
+        }
+        submitStarted = true;
+      };
+      job.onPhase = phase => { if (phase === 'submit') reserveTargetSlot(); };
 
       // 2.5) Preflight gates. Same rules as the seeder, evaluated against the
       // frozen session. A refusal defers the item without burning an attempt.
@@ -257,7 +320,19 @@ class ActionEngine {
       const createMs = this.cfg.adapters.actionTransport === 'browser'
         ? Number(this.cfg.timeouts.browserCreateMs || 90000) + 2000
         : this.cfg.timeouts.createMs + 1000;
-      const res = await withTimeout(this.adapter.create(ctx, job), createMs, CODES.NETWORK_TIMEOUT);
+      if (this.cfg.adapters.actionTransport !== 'browser') reserveTargetSlot();
+      const ac = new AbortController();
+      const abortTimer = setTimeout(() => ac.abort(), createMs);
+      let res;
+      try {
+        res = await withTimeout(
+          this.adapter.create(ctx, { ...job, signal: ac.signal }),
+          createMs + 250,
+          CODES.NETWORK_TIMEOUT,
+        );
+      } finally {
+        clearTimeout(abortTimer);
+      }
       mutated = true;
       assertCreateShape(res);
       this.bridge.touchSession(item.id, ctx.toJSON());
@@ -266,7 +341,7 @@ class ActionEngine {
         if (res.verdict === 'already' && (!res.encid || typeof res.encid !== 'string')) {
           // CANNOT_CREATE_REVIEW_UPDATE: the review already exists but the platform
           // does not return its encid here. Trust the explicit code, not a 200.
-          this.bridge.completeAction(item.id, { verdict: 'already', encid: null, status: res.status, code: res.code || 'CANNOT_CREATE_REVIEW_UPDATE', shape: res.shape }, { outbox: !!(this.cfg.legacyOutbox && this.cfg.legacyOutbox.enabled === true) });
+          this.bridge.completeAction(item.id, { verdict: 'already', encid: null, status: res.status, code: res.code || 'CANNOT_CREATE_REVIEW_UPDATE', via: res.via || null, shape: res.shape }, { outbox: !!(this.cfg.legacyOutbox && this.cfg.legacyOutbox.enabled === true) });
           this.bridge.touchAccountAction(item.account);
           this.log.info('action_already_update', { id: item.id, account: item.account, code: res.code || null });
           return { id: item.id, state: 'ACTION_DONE', code: CODES.OK, verdict: 'already', ms: now() - t0, mutated: false };
@@ -277,7 +352,7 @@ class ActionEngine {
             missing: ['data.createReview.review.encid', 'review_id'],
           });
         }
-        const result = { verdict: res.verdict, encid: res.encid, reviewId: res.encid, status: res.status, code: res.code || null, shape: res.shape };
+        const result = { verdict: res.verdict, encid: res.encid, reviewId: res.encid, status: res.status, code: res.code || null, via: res.via || null, shape: res.shape };
         if (res.journey) result.shape = { ...(result.shape || {}), journey: res.journey };
         this.bridge.completeAction(item.id, result, { outbox: !!(this.cfg.legacyOutbox && this.cfg.legacyOutbox.enabled === true) });
         this._bumpAccount(item, res.verdict === 'created');
@@ -313,6 +388,30 @@ class ActionEngine {
     } catch (e) {
       const info = classifyError(e);
       const attempts = Number(item.attempts_action || 1);
+
+      // The target slot was unavailable at the submit boundary. Release the
+      // item for exactly that window; this is not a drift and does not reserve
+      // the target itself (reserveTarget only writes when the slot is free).
+      if (info.code === CODES.TARGET_COOLDOWN) {
+        const waitMs = Math.max(1000, Number(e.meta && e.meta.retryAfterMs) || 5000);
+        try {
+          this.bridge.retryAction(item.id, {
+            code: info.code,
+            message: info.message,
+            nextRunAt: now() + waitMs,
+          });
+        } catch (e2) { /* lease raced */ }
+        this.log.info('action_target_paced', { id: item.id, waitMs });
+        return { id: item.id, state: 'ACTION_RETRY', code: info.code, ms: now() - t0, mutated };
+      }
+
+      // A timeout may happen after the submit click. Reconcile before any
+      // retry so a landed review becomes ACTION_DONE/already instead of a
+      // second submission that later reads as an edit-CTA drift.
+      if ([CODES.NETWORK_TIMEOUT, CODES.TIMEOUT].includes(info.code) && ctx && (submitStarted || attempts > 1)) {
+        const existing = await this._existingReview(ctx, item);
+        if (existing) return this._completeAlready(item, existing, 'timeout-reconcile', submitStarted);
+      }
 
       // Proxy or auth failure invalidates the frozen session: Recon must refresh it.
       if (info.code === CODES.PROXY_DEAD || info.code === CODES.SESSION_EXPIRED || info.code === CODES.AUTH_INVALID) {
