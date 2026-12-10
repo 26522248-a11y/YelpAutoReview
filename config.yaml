@@ -6,7 +6,7 @@
 
 agent:
   dataDir: agent/data
-  proxiesFile: null                 # null -> root/proxies.txt or autoreview/proxies.txt
+  proxiesFile: _local/pools/proxies.txt   # secrets stay outside the tree (gitignored)
   offline: false
   limits:
     default: 10                     # guardrail: agent without --limit cannot blast
@@ -97,7 +97,7 @@ agent:
     archiveQuarantineDays: 60
     backupKeep: 7
   legacy:
-    dir: null                       # null -> YAR_DATA > autoreview/data > ../YelpAutoReview/data
+    dir: _local/archive/autoreview-data/data   # frozen history moved out of the tree
     syncReview: false
 
   # ---- Antidetection gates. Shadow by default; flip one at a time. ----
@@ -138,7 +138,7 @@ agent:
   profiles:
     dir: null                       # derived: <dataDir>/profiles
   observer:
-    proxyPoolPath: observers.txt    # MUST be a separate pool from the posting accounts
+    proxyPoolPath: _local/pools/observers.txt    # MUST be a separate pool from the posting accounts
     cohortsDays: [1, 3, 7, 30]
   legacyOutbox:
     enabled: false
@@ -179,8 +179,8 @@ runner:
   backoffMaxSec: 1800
   majorMilestone: 25
   maintenanceHour: 3                # housekeeping (logs) after this local hour
-  inboxDir: inbox
-  processedDir: inbox/processed
+  inboxDir: _local/archive/inbox
+  processedDir: _local/archive/inbox/processed
   preflightOffline: false
   autoProxy: true
   proxyMin: 3

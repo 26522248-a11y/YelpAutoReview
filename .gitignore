@@ -27,6 +27,7 @@ closed.txt
 !autoreview/examples/*.csv
 
 # refactor scratch / generated artefacts (kept on disk, never committed)
+_local/
 docs/*.pdf
 /chk.txt
 /g.txt
