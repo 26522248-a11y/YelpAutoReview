@@ -2261,9 +2261,38 @@ test('star rating is clicked with CDP mouse and verified against React state', a
   assert.equal(out.attempt.targetTag, 'label');
   assert.equal(out.attempt.ratingTextBefore, 'Select your rating');
   assert.equal(out.attempt.ratingTextAfter, 'Great');
+  assert.equal(out.attempt.acceptedBy, 'checked+label');
   assert.equal(out.attempt.retries, 0);
   assert.deepEqual(sent.map(e => e.type), ['mouseMoved', 'mousePressed', 'mouseReleased']);
   assert.equal(sent[1].x, 100);
+});
+
+test('a widget without a rating label accepts the checked radio state', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const sent = [];
+  const B = {
+    ev: async (lane, expr) => {
+      const s = String(expr);
+      if (s.includes('candidates')) {
+        return JSON.stringify({
+          matched: true, count: 5, ratingText: '',
+          candidates: [
+            { tag: 'input', x: 364, y: 265, w: 32, h: 32, hitOk: true, hitSummary: 'INPUT.y-css' },
+            { tag: 'li', x: 364, y: 265, w: 32, h: 32, hitOk: true, hitSummary: 'li' },
+          ],
+        });
+      }
+      if (s.includes('aria-checked')) return JSON.stringify({ checked: true, ariaChecked: '', ratingTextAfter: '' });
+      return null;
+    },
+    send: async (m, p) => { if (m === 'Input.dispatchMouseEvent') sent.push(p); return { result: {} }; },
+  };
+  const out = await adapter._selectStar(B, { sid: 'S1' }, 4);
+  assert.equal(out.selected, true);
+  assert.equal(out.attempt.acceptedBy, 'checked');
+  assert.equal(out.attempt.targetTag, 'input', 'a visible on-top input is clicked first');
+  assert.equal(out.attempt.retries, 0);
+  assert.equal(sent.length, 3);
 });
 
 test('a rolled-back star rating fails loud instead of clicking Post', async () => {

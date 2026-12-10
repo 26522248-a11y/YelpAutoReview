@@ -739,42 +739,66 @@ class YelpAdapter {
   async _selectStar(B, lane, rating) {
     const want = Math.max(1, Math.min(5, Number(rating) || 5));
     const sid = lane && lane.sid;
+    // Rating label text lives outside the UL, usually 1-2 containers up.
+    const LABEL_TEXT_FN = `(function (ul) {
+      if (!ul) return '';
+      let scope = ul;
+      for (let i = 0; i < 2 && scope.parentElement; i++) scope = scope.parentElement;
+      const parts = [];
+      const walk = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT, null);
+      let t = walk.nextNode();
+      while (t) {
+        const parent = t.parentElement;
+        if (parent && !ul.contains(parent)) {
+          const v = String(t.nodeValue || '').trim();
+          if (v) parts.push(v);
+        }
+        t = walk.nextNode();
+      }
+      return parts.join(' ').replace(/\\s+/g, ' ').trim().slice(0, 160);
+    })`;
     const probeJs = `(() => {
+      const labelText = ${LABEL_TEXT_FN};
       const inputs = [...document.querySelectorAll('input[type="radio"]')].filter(i => /^rating-/.test(i.name || ''));
       const el = inputs.find(i => Number(i.value) === ${want});
       const ul = document.querySelector('ul[aria-label="Rating"], [aria-label="Rating"]');
-      const scope = ul && (ul.closest('div') || ul.parentElement);
-      const ratingText = ((scope ? (scope.innerText || '') : '') || '').replace(/\\s+/g, ' ').trim().slice(0, 160);
+      const ratingText = labelText(ul);
       if (!el) return JSON.stringify({ matched: false, count: inputs.length, ratingText, candidates: [] });
       const id = el.id || '';
       const label = id ? document.querySelector('label[for="' + id + '"]') : null;
-      const li = el.closest('li');
-      const nodes = [label, el.closest('li'), el].filter(Boolean);
-      const candidates = [];
-      for (const n of nodes) {
+      const boxOf = (n) => {
         const r = n.getBoundingClientRect();
-        if (r.width < 8 || r.height < 8) continue;
+        if (r.width < 8 || r.height < 8) return null;
         const cx = Math.round(r.x + r.width / 2);
         const cy = Math.round(r.y + r.height / 2);
         const hit = document.elementFromPoint(cx, cy);
-        candidates.push({
-          tag: n.tagName.toLowerCase(),
-          x: cx, y: cy, w: Math.round(r.width), h: Math.round(r.height),
+        return {
+          tag: n.tagName.toLowerCase(), x: cx, y: cy, w: Math.round(r.width), h: Math.round(r.height),
+          hitOk: !!(hit && (hit === n || n.contains(hit))),
           hitSummary: hit ? ((hit.tagName || '') + (hit.className && typeof hit.className === 'string' ? '.' + String(hit.className).split(/\\s+/).slice(0, 2).join('.') : '')).slice(0, 100) : 'none',
-        });
+        };
+      };
+      const inputBox = boxOf(el);
+      const candidates = [];
+      // Prefer the input itself only when it is really visible and on top.
+      if (inputBox && inputBox.hitOk) candidates.push(inputBox);
+      for (const n of [label, el.closest('li')]) {
+        if (!n) continue;
+        const c = boxOf(n);
+        if (c) candidates.push(c);
       }
+      if (inputBox && !inputBox.hitOk) candidates.push(inputBox);
       return JSON.stringify({ matched: true, count: inputs.length, ratingText, candidates, value: el.value });
     })()`;
     const verifyJs = `(() => {
+      const labelText = ${LABEL_TEXT_FN};
       const inputs = [...document.querySelectorAll('input[type="radio"]')].filter(i => /^rating-/.test(i.name || ''));
       const el = inputs.find(i => Number(i.value) === ${want});
       const ul = document.querySelector('ul[aria-label="Rating"], [aria-label="Rating"]');
-      const scope = ul && (ul.closest('div') || ul.parentElement);
-      const ratingTextAfter = ((scope ? (scope.innerText || '') : '') || '').replace(/\\s+/g, ' ').trim().slice(0, 160);
       return JSON.stringify({
         checked: !!(el && el.checked),
         ariaChecked: el ? String(el.getAttribute('aria-checked') || '') : '',
-        ratingTextAfter,
+        ratingTextAfter: labelText(ul),
       });
     })()`;
 
@@ -789,7 +813,7 @@ class YelpAdapter {
       targetTag: null, box: null, hitSummary: null,
       checkedAfter: false, ariaChecked: '', ratingTextBefore: (before && before.ratingText) || '',
       ratingTextAfter: (before && before.ratingText) || '', clickedVia: 'cdp-mouse',
-      retries: 0, accepted: false, count: before ? before.count : 0,
+      retries: 0, accepted: false, acceptedBy: null, count: before ? before.count : 0,
     };
     if (!before || !before.matched || !before.candidates || !before.candidates.length) {
       return { matched: attempt.matched, count: attempt.count, value: want, selected: false, attempt };
@@ -817,10 +841,20 @@ class YelpAdapter {
       attempt.checkedAfter = !!(after && after.checked);
       attempt.ariaChecked = (after && after.ariaChecked) || '';
       attempt.ratingTextAfter = (after && after.ratingTextAfter) || '';
-      const labelChanged = !!attempt.ratingTextAfter
-        && attempt.ratingTextAfter !== attempt.ratingTextBefore
-        && !/select your rating/i.test(attempt.ratingTextAfter);
-      attempt.accepted = (attempt.checkedAfter || attempt.ariaChecked === 'true') && labelChanged;
+      const selected = attempt.checkedAfter || attempt.ariaChecked === 'true';
+      if (attempt.ratingTextBefore) {
+        // A label exists: it must change and stop saying "Select your rating".
+        const labelChanged = !!attempt.ratingTextAfter
+          && attempt.ratingTextAfter !== attempt.ratingTextBefore
+          && !/select your rating/i.test(attempt.ratingTextAfter);
+        attempt.accepted = selected && labelChanged;
+        if (attempt.accepted) attempt.acceptedBy = 'checked+label';
+      } else {
+        // No label on this widget: trust the radio state and let the modal gates
+        // (before submit / 3s after submit) catch a React state that did not take.
+        attempt.accepted = selected;
+        if (attempt.accepted) attempt.acceptedBy = 'checked';
+      }
       if (attempt.accepted) break;
     }
     return { matched: true, count: before.count, value: want, selected: attempt.accepted, attempt };
