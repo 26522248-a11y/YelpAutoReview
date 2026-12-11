@@ -206,7 +206,6 @@ async function runCli(argv) {
     const hardMs = hardTimeoutFor(parsed, cfg);
     bridge = new Bridge(cfg.bridge.file, {
       busyTimeoutMs: cfg.timeouts.dbBusyMs,
-      outboxMax: cfg.bridge.outboxMax,
     });
     forensics = new Forensics({
       dir: cfg.snapshot.dir,

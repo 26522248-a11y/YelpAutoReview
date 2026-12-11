@@ -11,6 +11,7 @@
 // (time-dependent) or it is static and quarantines the item.
 
 const { findMetro } = require('./geo');
+const { now } = require('./util');
 
 const MIN_TEXT = 20;
 const BLOCKED_STATE = /dead|banned|closed|removed|sai pass|needs_email/i;
@@ -185,11 +186,117 @@ function preflight({ cfg, account, target, alias, text, nowMs, bridge }) {
   };
 }
 
+// One SQL gate for all three graph rules. The target is skipped when it is a
+// large page (>=100 reviews): sharing a popular restaurant is not a coupling
+// signal. For smaller pages the same query checks overlap (<=2 shared small
+// pages), 72h lockstep and near-biclique density.
+function checkGraph(db, account, target, legacyData = null) {
+  const alias = typeof target === 'string' ? target : (target && (target.alias || target.target));
+  if (!db || !account || !alias) return { ok: false, wouldBlock: false, blockers: ['graph_missing_input'], warnings: [] };
+  const row = typeof target === 'object' && target
+    ? target
+    : db.prepare('SELECT * FROM targets WHERE alias=?').get(String(alias));
+  const reviewCount = Number(row && row.review_count || 0);
+  if (reviewCount >= 100) {
+    return { ok: true, wouldBlock: false, skipped: 'large_target', blockers: [], warnings: [] };
+  }
+  const small = reviewCount < 50;
+  const since = now() - 72 * 3600e3;
+  let counts = { overlap: 0, lockstep: 0, deg: 0, on_alias: 0 };
+  try {
+    counts = db.prepare(`
+      WITH peers AS (
+        SELECT i.account AS peer,
+               COUNT(DISTINCT i.target) AS shared
+        FROM items i
+        WHERE i.account <> ?
+          AND i.state = 'DONE'
+          AND i.target IN (SELECT target FROM items WHERE account = ? AND state = 'DONE')
+          AND i.target <> ?
+        GROUP BY i.account
+      ),
+      lockstep AS (
+        SELECT 1
+        FROM items mine
+        JOIN items peer ON peer.target = mine.target AND peer.account <> mine.account AND peer.state = 'DONE'
+        JOIN items now2 ON now2.account = peer.account AND now2.target = ?
+        WHERE mine.account = ?
+          AND mine.target <> ?
+          AND mine.state = 'DONE'
+          AND now2.state IN ('DONE','RUNNING')
+          AND mine.updated_at >= ?
+          AND peer.updated_at >= ?
+          AND now2.updated_at >= ?
+        LIMIT 1
+      ),
+      density AS (
+        SELECT COUNT(*) AS deg,
+               COUNT(DISTINCT CASE WHEN state IN ('DONE','RUNNING','PENDING') THEN account END) AS on_alias
+        FROM items WHERE target = ?
+      )
+      SELECT
+        COALESCE((SELECT MAX(shared + CASE WHEN EXISTS (
+          SELECT 1 FROM items t
+          WHERE t.account = peers.peer AND t.target = ? AND t.state IN ('DONE','RUNNING')
+        ) THEN 1 ELSE 0 END) FROM peers), 0) AS overlap,
+        (SELECT COUNT(*) FROM lockstep) AS lockstep,
+        (SELECT deg FROM density) AS deg,
+        (SELECT on_alias FROM density) AS on_alias
+    `).get(
+      String(account), String(account), String(alias),
+      String(alias), String(account), String(alias), since, since, since,
+      String(alias), String(alias),
+    ) || counts;
+  } catch (e) {
+    return { ok: false, wouldBlock: false, blockers: [`graph_query_failed:${String(e.message || e).slice(0, 80)}`], warnings: [] };
+  }
+
+  const blockers = [];
+  const warnings = [];
+  let overlap = Number(counts.overlap || 0);
+  // Legacy stage history lives in RAM; merge its shared-target count without a
+  // second database query.
+  const legacyReviews = Array.isArray(legacyData && legacyData.reviews) ? legacyData.reviews : [];
+  if (legacyReviews.length) {
+    const mine = new Set(legacyReviews.filter(r => String(r.email) === String(account)).map(r => String(r.alias)));
+    const byPeer = new Map();
+    for (const r of legacyReviews) {
+      if (!r || String(r.email) === String(account)) continue;
+      const a = String(r.alias);
+      if (!mine.has(a) && a !== String(alias)) continue;
+      byPeer.set(String(r.email), (byPeer.get(String(r.email)) || 0) + 1);
+    }
+    for (const [peer, n] of byPeer) {
+      const onTarget = legacyReviews.some(r => String(r.email) === peer && String(r.alias) === String(alias));
+      overlap = Math.max(overlap, n + (onTarget ? 1 : 0));
+    }
+  }
+  if (small && overlap > 2) blockers.push(`overlap:${overlap}>2:small`);
+  else if (!small && overlap > 2) blockers.push(`overlap:${overlap}>2`);
+  if (Number(counts.lockstep || 0) > 0) blockers.push('lockstep:72h');
+  const deg = Number(counts.deg || 0);
+  const onAlias = Number(counts.on_alias || 0);
+  const density = deg ? onAlias / deg : 0;
+  if (deg >= 3 && onAlias >= 3 && density > 0.5) blockers.push(`density:${Math.round(density * 100) / 100}>0.5`);
+  const wouldBlock = blockers.length > 0;
+  return {
+    ok: !wouldBlock,
+    wouldBlock,
+    alias: String(alias),
+    reviewCount,
+    small,
+    deg,
+    onAlias,
+    blockers,
+    warnings,
+  };
+}
+
 module.exports = {
   MIN_TEXT,
   BLOCKED_STATE,
   hashUnit, jitterHours, accountGapHours, targetGapHours,
   accountCooldownMs, targetCooldownMs, accountCooldownWait, accountWeeklyWait, targetCooldownWait,
-  sameArea, sameState, metroState, parseHours, checkText, preflight,
+  sameArea, sameState, metroState, parseHours, checkText, preflight, checkGraph,
 };
 

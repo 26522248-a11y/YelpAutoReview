@@ -34,9 +34,7 @@ const DEFAULTS = {
     idlePollMs: 250,
     idleExitMs: 30000,
   },
-  bridge: {
-    outboxMax: 1000,
-  },
+  bridge: {},
   recon: { proxyTtlSec: 1800, defaultTz: null, linkMaxAttempts: 2, linkRotateMs: 600000, verifyExitGeoOnRotate: true },
   action: { ratePerSec: 0.8, maxAttempts: 4, retryBaseMs: 1500, retryMaxMs: 120000, proxyCooldownMs: 750, proxyJitterMs: 750, proxyMaxWaitMs: 5000 },
   chrome: {
@@ -60,45 +58,6 @@ const DEFAULTS = {
   retention: { eventsDays: 30, runsDays: 90, vacuumDays: 7, chromeCacheHours: 24, chromeProfileHours: 6, snapshotsDays: 7, archiveDoneDays: 30, archiveQuarantineDays: 60, backupKeep: 7 },
   legacy: {
     dir: null,            // null -> env YAR_DATA > autoreview/data > sibling YelpAutoReview/data
-    syncReview: false,    // agent mode never writes to the legacy Sheet DB by default
-  },
-  // ---- anti-detection tiers (default shadow: measure before blocking) ----
-  identity: {
-    enforce: false,       // shadow by default: measure before blocking
-    maxAsnPerWeek: 2,
-    hiddenRateMax: 0.2,
-    strikesMax: 2,
-    tierForDefault: 1,
-    tierForVip: 2,
-    tierForRisky: 3,
-  },
-  baseline: {
-    enforce: false,
-    ratio: 1.5,           // weekly cap = round(mu_90d * ratio)
-    minGapDays: 3,
-    coldGapDays: 5,       // a page with no review in 90 days gets 1/week
-    coldMax: 1,
-    staleMs: 21600000,
-  },
-  graph: {
-    enforce: false,
-    maxShared: 2,         // shared businesses with the same peer account
-    maxSharedSmall: 2,    // small page (< smallDeg reviews) -> 2 shared peers
-    smallDeg: 50,
-    minGapDays: 3,
-    minRatingDelta: 1,
-    densityMax: 0.5,
-  },
-  content: {
-    enforce: false,
-    maxCosine: 0.78,
-    minWords: 40,
-    maxWords: 320,
-    minBurstiness: 0.22,
-    minDiversity: 0.42,
-    maxChecklist: 2,
-    requireFriction: true,
-    minScore: 70,
   },
   profiles: {
     dir: null,            // derived: <dataDir>/profiles (persistent Chrome profiles)
@@ -123,15 +82,7 @@ const DEFAULTS = {
     targetMediumH: [12, 24],
     targetLargeH: [6, 12],
     targetDefaultH: [24, 48],
-    // Co-review guard: up to 2 shared small businesses; large pages are skipped.
-    maxSharedTargets: 2,
-    smallTargetMax: 50,
-    skipGraphAbove: 100,
-    lockstepDays: 3,
     allowCrossMetro: true,
-  },
-  legacyOutbox: {
-    enabled: false,       // no legacy sync unless explicitly turned on
   },
   adapters: {
     yelpHost: 'www.yelp.com',
@@ -195,7 +146,7 @@ const SCHEMA = {
     createMs: D.num, browserCreateMs: D.num, probeMs: D.num, idlePollMs: D.num,
     idleExitMs: D.num,
   },
-  bridge: { outboxMax: D.num },
+  bridge: {},
   recon: {
     proxyTtlSec: D.num, defaultTz: D.strNull,
     linkMaxAttempts: D.num, linkRotateMs: D.num, verifyExitGeoOnRotate: D.bool,
@@ -219,31 +170,16 @@ const SCHEMA = {
     chromeProfileHours: D.num, snapshotsDays: D.num, archiveDoneDays: D.num,
     archiveQuarantineDays: D.num, backupKeep: D.num,
   },
-  legacy: { dir: D.strNull, syncReview: D.bool },
-  identity: {
-    enforce: D.bool, maxAsnPerWeek: D.num, hiddenRateMax: D.num, strikesMax: D.num,
-    tierForDefault: D.num, tierForVip: D.num, tierForRisky: D.num,
-  },
-  baseline: { enforce: D.bool, ratio: D.num, minGapDays: D.num, coldGapDays: D.num, coldMax: D.num, staleMs: D.num },
-  graph: {
-    enforce: D.bool, maxShared: D.num, maxSharedSmall: D.num, smallDeg: D.num,
-    minGapDays: D.num, minRatingDelta: D.num, densityMax: D.num,
-  },
-  content: {
-    enforce: D.bool, maxCosine: D.num, minWords: D.num, maxWords: D.num,
-    minBurstiness: D.num, minDiversity: D.num, maxChecklist: D.num,
-    requireFriction: D.bool, minScore: D.num,
-  },
+  legacy: { dir: D.strNull },
   profiles: { dir: D.strNull },
   observer: { proxyPoolPath: D.strNull, cohortsDays: D.nums, configTag: D.strNull, fusionApiKeyEnv: D.str, allowSharedGateway: D.bool, batchSize: D.num },
   seed: {
     accountCooldownMinH: D.num, accountCooldownMaxH: D.num, accountWeeklyCap: D.num,
     targetSmallMax: D.num, targetMediumMax: D.num,
     targetSmallH: D.nums, targetMediumH: D.nums, targetLargeH: D.nums, targetDefaultH: D.nums,
-    maxSharedTargets: D.num, smallTargetMax: D.num, skipGraphAbove: D.num, lockstepDays: D.num,
     allowCrossMetro: D.bool,
   },
-  legacyOutbox: { enabled: D.bool },
+
   adapters: {
     yelpHost: D.str, protocol: D.str, fingerprint: D.str, actionTransport: D.str,
     maxBodyBytes: D.num, reviewOrigin: D.str,

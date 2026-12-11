@@ -180,7 +180,7 @@ test('bridge: idempotent seed, exclusive claim, completion, reset', () => {
   const dir = tmpDir('bridge');
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
   try {
-    assert.equal(bridge.schemaVersion(), 7);
+    assert.equal(bridge.schemaVersion(), 8);
     const items = [{ account: 'a@b.c', target: 'biz-1', payload: { text: TEXT } }];
     assert.deepEqual(bridge.seedItems(items), { added: 1, skipped: 0 });
     assert.deepEqual(bridge.seedItems(items), { added: 0, skipped: 1 });
@@ -249,7 +249,7 @@ test('bridge: 8 legacy states migrate to 4 with a VACUUM INTO backup', () => {
     const states = bridge.db.prepare('SELECT state, COUNT(*) n FROM items GROUP BY state ORDER BY state').all();
     const map = Object.fromEntries(states.map(r => [r.state, Number(r.n)]));
     assert.deepEqual(map, { DEAD: 1, DONE: 1, PENDING: 4, RUNNING: 2 });
-    assert.equal(bridge.schemaVersion(), 7);
+    assert.equal(bridge.schemaVersion(), 8);
     const backups = fs.readdirSync(dir).filter(f => /^bridge\.db\.v1-backup-.*\.db$/.test(f));
     assert.equal(backups.length, 1, 'pre-migration snapshot must exist');
     const old = new DatabaseSync(path.join(dir, backups[0]), { readOnly: true });
@@ -288,8 +288,116 @@ test('sqlite perf: composite indexes, batch upsert in one transaction, VACUUM IN
   } finally { bridge.close(); }
 });
 
-test('startup recovery turns RUNNING back into PENDING', () => {
-  const dir = tmpDir('startup-recovery');
+test('v3 migration merges account_identity into accounts and leaves only 4 core tables + kv', () => {
+  const dir = tmpDir('migrate-v3');
+  const file = path.join(dir, 'bridge.db');
+  const { DatabaseSync } = require('node:sqlite');
+  const raw = new DatabaseSync(file);
+  raw.exec(`
+    CREATE TABLE items (id TEXT PRIMARY KEY, account TEXT NOT NULL, target TEXT NOT NULL, state TEXT NOT NULL,
+      idem_key TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, next_run_at INTEGER NOT NULL DEFAULT 0,
+      payload_json TEXT, session_json TEXT, recon_json TEXT, result_json TEXT, drift_json TEXT,
+      error_code TEXT, error_msg TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+      UNIQUE(account,target), UNIQUE(idem_key));
+    CREATE TABLE accounts (email TEXT PRIMARY KEY, pass TEXT, state TEXT, class TEXT, session_json TEXT,
+      cookie_at INTEGER, last_login_at INTEGER, last_ip TEXT, review_count INTEGER NOT NULL DEFAULT 0,
+      last_review_at INTEGER, last_action_at INTEGER, city TEXT, tz TEXT, locale TEXT, sticky_proxy_id TEXT,
+      profile_dir TEXT, age_days INTEGER, hidden_rate REAL, metro TEXT, proxy_session TEXT,
+      link_attempts INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL);
+    CREATE TABLE targets (alias TEXT PRIMARY KEY, biz TEXT, name TEXT, city TEXT, tz TEXT, hours_json TEXT,
+      review_count INTEGER, enriched_at INTEGER, last_action_at INTEGER, updated_at INTEGER NOT NULL);
+    CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE observer_checks (id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL,
+      business_alias TEXT NOT NULL, review_encid TEXT NOT NULL, cohort_day INTEGER NOT NULL,
+      due_at INTEGER NOT NULL, checked_at INTEGER, bucket TEXT, raw_status TEXT, config_tag TEXT,
+      UNIQUE(review_encid, cohort_day));
+    CREATE TABLE account_identity (email TEXT PRIMARY KEY, tier INTEGER NOT NULL DEFAULT 0, age_days INTEGER,
+      home_city TEXT, home_tz TEXT, home_locale TEXT, home_lat REAL, home_lon REAL, home_ip TEXT, home_asn TEXT,
+      device_id TEXT, verified_email INTEGER NOT NULL DEFAULT 0, verified_phone INTEGER NOT NULL DEFAULT 0,
+      hidden_rate REAL, reviews_total INTEGER NOT NULL DEFAULT 0, rating_entropy REAL,
+      social_edges INTEGER NOT NULL DEFAULT 0, strikes INTEGER NOT NULL DEFAULT 0, asn_history TEXT,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+    CREATE TABLE session_ledger (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, email TEXT);
+    CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, type TEXT NOT NULL);
+    CREATE TABLE runs (id INTEGER PRIMARY KEY AUTOINCREMENT, started_at INTEGER NOT NULL);
+    CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, type TEXT NOT NULL);
+    PRAGMA user_version=6;
+  `);
+  raw.prepare('INSERT INTO accounts(email,pass,state,review_count,city,link_attempts,updated_at) VALUES(?,?,?,?,?,?,?)')
+    .run('locked@example.com', 'p', 'needs_email', 0, null, 2, Date.now());
+  raw.prepare(`INSERT INTO account_identity(email,tier,age_days,home_city,home_tz,home_locale,hidden_rate,reviews_total,strikes,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run('locked@example.com', 2, 420, 'Norfolk', 'America/New_York', 'en-US', 0.25, 9, 2, Date.now(), Date.now());
+  raw.close();
+
+  const bridge = new Bridge(file, {});
+  try {
+    const acc = bridge.getAccount('locked@example.com');
+    assert.equal(acc.state, 'needs_email', 'bad state is never overwritten');
+    assert.equal(acc.link_attempts, 2, 'magic-link budget is preserved');
+    assert.equal(acc.city, 'Norfolk');
+    assert.equal(acc.tz, 'America/New_York');
+    assert.equal(acc.age_days, 420);
+    assert.equal(acc.review_count, 9);
+    assert.equal(acc.hidden_rate, 0.25);
+    assert.equal(acc.strikes, 2);
+    const tables = bridge.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(r => r.name);
+    assert.deepEqual(tables, ['accounts', 'items', 'kv', 'observer_checks', 'targets']);
+  } finally { bridge.close(); }
+});
+
+test('events/runs go to append-only JSONL and secrets are masked', () => {
+  const dir = tmpDir('jsonl-log');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.event('item-1', 'execute', 'TEST', 'OK', {
+      password: 'hunter2',
+      proxy: 'http://user:pass@1.2.3.4:8000',
+      session: { cookies: [{ name: 'zss', value: 'SECRET' }] },
+      note: 'cookie: zss=SECRET; ys=abc',
+    });
+    bridge.recordRun({ cmd: 'run', mode: 'execute', processed: 1, exitCode: 0, counters: { done: 1 } });
+    const file = path.join(dir, 'logs', fs.readdirSync(path.join(dir, 'logs')).find(f => /^events-.*\.jsonl$/.test(f)));
+    const lines = fs.readFileSync(file, 'utf8').trim().split('\n').map(JSON.parse);
+    assert.equal(lines.filter(l => l.kind === 'event').length, 1);
+    assert.equal(lines.filter(l => l.kind === 'run').length, 1);
+    const text = JSON.stringify(lines);
+    assert.ok(!text.includes('hunter2'));
+    assert.ok(!text.includes('SECRET'));
+    assert.ok(!text.includes('user:pass@'));
+    assert.ok(text.includes('item-1'));
+    assert.ok(text.includes('"kind":"run"'));
+    assert.ok(lines[1].ts.includes('T'), 'timestamp must not be eaten by redaction');
+  } finally { bridge.close(); }
+});
+
+test('identity import --auto-pin assigns the least-used same-state exit and respects --repin', () => {
+  const dir = tmpDir('auto-pin');
+  const proxies = path.join(dir, 'proxies.txt');
+  fs.writeFileSync(proxies, [
+    '10.0.0.1:8080:user-country-us-state-virginia-asn-1-session-aaa:p',
+    '10.0.0.2:8080:user-country-us-state-virginia-asn-2-session-bbb:p',
+  ].join('\n') + '\n');
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    b.upsertAccount({ email: 'used@example.com', pass: 'p', state: 'valid', city: 'Norfolk', tz: 'America/New_York', stickyProxyId: '10.0.0.1:8080|http|' + require('../src/core/util').sha1('user-country-us-state-virginia-asn-1-session-aaa') });
+    b.upsertAccount({ email: 'new@example.com', pass: 'p', state: 'valid', city: '', tz: '', stickyProxyId: null });
+  } finally { b.close(); }
+  const csv = path.join(dir, 'accounts.csv');
+  fs.writeFileSync(csv, 'email,city,proxy,ageDays,reviews,hiddenRate,social\nnew@example.com,Norfolk,,300,6,0.05,2\n');
+  const res = runCli(['identity', '--action', 'import', '--email', csv, '--auto-pin', '--data', dir, '--proxies', proxies, '--json']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(res.json.data.autoPinned, 1);
+  const check = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const row = check.getAccount('new@example.com');
+    assert.equal(row.city, 'Norfolk');
+    assert.equal(row.tz, 'America/New_York');
+    assert.ok(String(row.sticky_proxy_id).startsWith('10.0.0.2:8080'), `picked ${row.sticky_proxy_id}`);
+    assert.equal(check.getAccount('used@example.com').sticky_proxy_id.startsWith('10.0.0.1:8080'), true);
+  } finally { check.close(); }
+});
+
+test('startup recovery turns RUNNING back into PENDING', () => {  const dir = tmpDir('startup-recovery');
   const file = path.join(dir, 'bridge.db');
   const a = new Bridge(file, {});
   a.seedItems([{ account: 'r@example.com', target: 'biz-r', payload: { text: TEXT } }]);
@@ -1108,9 +1216,8 @@ test('seed and execute read one cooldown policy (no 24h/5min drift)', () => {
   } finally { bridge.close(); }
 });
 
-test('policy thresholds: weekly cap, tiered target gap, graph caps, 72h lockstep', () => {
+test('policy thresholds: weekly cap and tiered target gap', () => {
   const policy = require('../src/core/policy');
-  const { CoReviewGraph } = require('../src/analytics/graph');
   const dir = tmpDir('policy-thresholds');
   const cfg = loadConfig({ dataDir: dir });
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
@@ -1124,9 +1231,53 @@ test('policy thresholds: weekly cap, tiered target gap, graph caps, 72h lockstep
     assert.ok(policy.targetGapHours(seedCfg, 12, 't') >= 24 && policy.targetGapHours(seedCfg, 12, 't') <= 48);
     assert.ok(policy.targetGapHours(seedCfg, 80, 't') >= 12 && policy.targetGapHours(seedCfg, 80, 't') <= 24);
     assert.ok(policy.targetGapHours(seedCfg, 400, 't') >= 6 && policy.targetGapHours(seedCfg, 400, 't') <= 12);
-    assert.equal(cfg.seed.lockstepDays, 3);
-    const graph = new CoReviewGraph({ bridge, cfg, log: { info() {}, warn() {}, debug() {} } });
-    assert.equal(graph.admit('x@y.z', 'biz-big', { reviewCount: 150 }).skipped, 'large_target');
+  } finally { bridge.close(); }
+});
+
+test('policy.checkGraph blocks small-page overlap, 72h lockstep and near-biclique, skips large pages', () => {
+  const policy = require('../src/core/policy');
+  const dir = tmpDir('policy-graph');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const add = (account, alias, state, at = Date.now()) => {
+    bridge.seedItems([{ account, target: alias, payload: { text: TEXT } }]);
+    bridge.db.prepare('UPDATE items SET state=?, updated_at=? WHERE account=? AND target=?').run(state, at, account, alias);
+  };
+  try {
+    bridge.upsertTarget({ alias: 'shared-1', biz: 'B1', reviewCount: 20 });
+    bridge.upsertTarget({ alias: 'shared-2', biz: 'B2', reviewCount: 20 });
+    bridge.upsertTarget({ alias: 'small-target', biz: 'B3', reviewCount: 20 });
+    bridge.upsertTarget({ alias: 'big-target', biz: 'B4', reviewCount: 120 });
+    add('a@x.com', 'shared-1', 'DONE');
+    add('a@x.com', 'shared-2', 'DONE');
+    add('b@x.com', 'shared-1', 'DONE');
+    add('b@x.com', 'shared-2', 'DONE');
+    add('b@x.com', 'small-target', 'DONE');
+    const overlap = policy.checkGraph(bridge.db, 'a@x.com', 'small-target');
+    assert.equal(overlap.wouldBlock, true, JSON.stringify(overlap));
+    assert.ok(overlap.blockers.some(x => x.startsWith('overlap:')));
+    assert.equal(policy.checkGraph(bridge.db, 'a@x.com', 'big-target').skipped, 'large_target');
+
+    // Lockstep: a and b both posted shared-1 inside 72h, b posted lockstep-target.
+    bridge.upsertTarget({ alias: 'lockstep-target', biz: 'B5', reviewCount: 60 });
+    add('b@x.com', 'lockstep-target', 'DONE');
+    add('a@x.com', 'shared-1', 'DONE', Date.now() - 48 * 3600e3);
+    bridge.db.prepare("UPDATE items SET updated_at=? WHERE account='b@x.com' AND target='shared-1'").run(Date.now() - 47 * 3600e3);
+    bridge.db.prepare("UPDATE items SET updated_at=? WHERE account='b@x.com' AND target='lockstep-target'").run(Date.now() - 3600e3);
+    const lock48 = policy.checkGraph(bridge.db, 'a@x.com', 'lockstep-target');
+    assert.ok(lock48.blockers.includes('lockstep:72h'), JSON.stringify(lock48));
+    bridge.db.prepare("UPDATE items SET updated_at=? WHERE account='b@x.com' AND target='shared-1'").run(Date.now() - 96 * 3600e3);
+    bridge.db.prepare("UPDATE items SET updated_at=? WHERE target='shared-2'").run(Date.now() - 96 * 3600e3);
+    bridge.db.prepare("UPDATE items SET updated_at=? WHERE account='a@x.com' AND target='shared-1'").run(Date.now() - 96 * 3600e3);
+    const lock96 = policy.checkGraph(bridge.db, 'a@x.com', 'lockstep-target');
+    assert.ok(!lock96.blockers.includes('lockstep:72h'), '96h outside the 72h window');
+
+    // Near-biclique: three accounts on one target is a density block.
+    bridge.upsertTarget({ alias: 'dense-target', biz: 'B6', reviewCount: 60 });
+    add('c1@x.com', 'dense-target', 'DONE');
+    add('c2@x.com', 'dense-target', 'DONE');
+    add('c3@x.com', 'dense-target', 'DONE');
+    const dense = policy.checkGraph(bridge.db, 'new@x.com', 'dense-target');
+    assert.ok(dense.blockers.some(x => x.startsWith('density:')), JSON.stringify(dense));
   } finally { bridge.close(); }
 });
 

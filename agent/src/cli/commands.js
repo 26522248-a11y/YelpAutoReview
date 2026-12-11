@@ -17,10 +17,7 @@ const { MockAdapter, faultsFromEnv } = require('../adapters/mock');
 const { suggestNext } = require('./output');
 const { usageText } = require('./args');
 const { readLegacy } = require('../state/legacy');
-const { planPosture } = require('../ops/posture');
-const {
-  cmdIdentity, cmdBaseline, cmdGraph, cmdContent, cmdPostcare, cmdEffort, cmdGate, cmdObserve,
-} = require('./planCommands');
+const { cmdIdentity, cmdObserve } = require('./planCommands');
 
 function readPause(cfg) {
   for (const { file, kind } of [{ file: cfg.pausedHumanFile, kind: 'needs_human' }, { file: cfg.pauseFile, kind: 'paused' }]) {
@@ -116,9 +113,6 @@ function statusData(ctx) {
     lock: lock && !isStale(lock) ? { cmd: lock.cmd, pid: lock.pid, owner: lock.owner, expiresAt: new Date(lock.expiresAt).toISOString() } : null,
     db: { bytes: s.dbBytes, human: formatBytes(s.dbBytes) },
     lastRuns: ctx.bridge.recentRuns(3),
-    // Anti-detection posture. Read-only and cheap: every value is a COUNT or a
-    // stored row, never a platform call. This is the G0 dashboard surface.
-    plan: planPosture(ctx),
   };
 }
 
@@ -169,7 +163,7 @@ async function cmdHealth(ctx) {
     const q = live.queueCounts || {};
     return {
       ok: true, code: CODES.OK, exit: EXIT.OK,
-      summary: { daemon: 'up', paused: live.paused ? 'yes' : 'no', slots: '1/1', outbox: q.outbox || 0, queue: q },
+      summary: { daemon: 'up', paused: live.paused ? 'yes' : 'no', slots: '1/1', queue: q },
       data: live,
       next: ['node agent/bin/cli.js status --json'],
     };
@@ -177,7 +171,7 @@ async function cmdHealth(ctx) {
   const st = statusData(ctx);
   return {
     ok: true, code: CODES.OK, exit: EXIT.OK,
-    summary: { daemon: 'down', paused: st.paused.active ? 'yes' : 'no', slots: '0/0', outbox: 0 },
+    summary: { daemon: 'down', paused: st.paused.active ? 'yes' : 'no', slots: '0/0' },
     data: { daemon: 'down', status: st },
     next: ['node agent/bin/daemon.js', 'node agent/bin/cli.js status --json'],
   };
@@ -1009,12 +1003,6 @@ const REGISTRY = {
   inspect: { run: cmdInspect, lock: false },
   seed: { run: cmdSeed, lock: true, lockUnlessDryRun: true },
   identity: { run: cmdIdentity, lock: false },
-  baseline: { run: cmdBaseline, lock: false },
-  graph: { run: cmdGraph, lock: false },
-  content: { run: cmdContent, lock: false },
-  postcare: { run: cmdPostcare, lock: false },
-  effort: { run: cmdEffort, lock: false },
-  gate: { run: cmdGate, lock: false },
   observe: { run: cmdObserve, lock: false },
   'import-done': { run: cmdImportDone, lock: true, lockUnlessDryRun: true },
   proxies: {
@@ -1047,6 +1035,6 @@ function needsLock(parsed) {
 module.exports = {
   REGISTRY, needsLock, statusData, flatStatus,
   cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdPost, cmdBatch, cmdRetryDead, cmdClean, cmdBackup, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion,
-  cmdIdentity, cmdBaseline, cmdGraph, cmdContent, cmdPostcare, cmdEffort, cmdGate, cmdObserve,
+  cmdIdentity, cmdObserve,
   selectResourceCode,
 };

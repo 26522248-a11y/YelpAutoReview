@@ -11,6 +11,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { now, sha256, truncate, atomicWrite } = require('../core/util');
 const { redactDeep } = require('../core/redact');
+const { EventLogger } = require('../core/logger');
 const { AppError, CODES } = require('../core/errors');
 
 let DatabaseSync = null;
@@ -71,7 +72,7 @@ class Bridge {
       });
     }
     this.file = file;
-    this.outboxMax = Math.max(10, Number(opts.outboxMax || 1000));
+    this.eventsLog = new EventLogger({ dir: path.join(path.dirname(file), 'logs') });
     fs.mkdirSync(path.dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
     this.db.exec('PRAGMA journal_mode=WAL');
@@ -83,6 +84,7 @@ class Bridge {
     this.db.exec('PRAGMA foreign_keys=ON');
     this.init();
     this.migrateV2();
+    this.migrateV3();
   }
 
   init() {
@@ -141,6 +143,7 @@ class Bridge {
         metro TEXT,
         proxy_session TEXT,
         link_attempts INTEGER NOT NULL DEFAULT 0,
+        strikes INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS targets (
@@ -170,79 +173,9 @@ class Bridge {
         UNIQUE(review_encid, cohort_day)
       );
       CREATE INDEX IF NOT EXISTS idx_observer_due ON observer_checks(checked_at, due_at);
-      CREATE TABLE IF NOT EXISTS events (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ts INTEGER NOT NULL,
-        item_id TEXT,
-        stage TEXT,
-        type TEXT NOT NULL,
-        code TEXT,
-        data TEXT
-      );
-      CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
-      CREATE INDEX IF NOT EXISTS idx_events_item ON events(item_id, id);
-      CREATE TABLE IF NOT EXISTS runs (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        started_at INTEGER NOT NULL,
-        ended_at INTEGER,
-        cmd TEXT,
-        mode TEXT,
-        processed INTEGER NOT NULL DEFAULT 0,
-        exit_code INTEGER,
-        counters_json TEXT
-      );
-      CREATE INDEX IF NOT EXISTS idx_runs_started ON runs(started_at);
-      CREATE TABLE IF NOT EXISTS outbox (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ts INTEGER NOT NULL,
-        type TEXT NOT NULL,
-        payload TEXT,
-        state TEXT NOT NULL DEFAULT 'pending',
-        attempts INTEGER NOT NULL DEFAULT 0,
-        next_at INTEGER NOT NULL DEFAULT 0,
-        last_error TEXT
-      );
-      CREATE INDEX IF NOT EXISTS idx_outbox_due ON outbox(state, next_at);
     `);
     try { this.db.exec('ALTER TABLE targets ADD COLUMN last_action_at INTEGER'); } catch (e) { /* already migrated */ }
     try { this.db.exec('ALTER TABLE accounts ADD COLUMN last_action_at INTEGER'); } catch (e) { /* already migrated */ }
-    // Temporary compatibility tables: the shadow ledgers are removed in step 3.
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS account_identity (
-        email TEXT PRIMARY KEY, tier INTEGER NOT NULL DEFAULT 0, age_days INTEGER,
-        home_city TEXT, home_tz TEXT, home_locale TEXT, home_lat REAL, home_lon REAL,
-        home_ip TEXT, home_asn TEXT, device_id TEXT, verified_email INTEGER NOT NULL DEFAULT 0,
-        verified_phone INTEGER NOT NULL DEFAULT 0, hidden_rate REAL, reviews_total INTEGER NOT NULL DEFAULT 0,
-        rating_entropy REAL, social_edges INTEGER NOT NULL DEFAULT 0, strikes INTEGER NOT NULL DEFAULT 0,
-        asn_history TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS session_ledger (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, email TEXT, item_id TEXT, ip TEXT,
-        asn TEXT, tz TEXT, locale TEXT, transport TEXT, ja3 TEXT, city TEXT, note TEXT
-      );
-      CREATE TABLE IF NOT EXISTS business_baseline (
-        alias TEXT PRIMARY KEY, mu_90d REAL NOT NULL DEFAULT 0, reviews_90d INTEGER NOT NULL DEFAULT 0,
-        reviews_total INTEGER NOT NULL DEFAULT 0, last_review_at INTEGER, risk_flag INTEGER NOT NULL DEFAULT 0,
-        funnel_proxy REAL, cold INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS activity_plan (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, day INTEGER NOT NULL, hour INTEGER NOT NULL,
-        action TEXT NOT NULL, target TEXT, status TEXT NOT NULL DEFAULT 'pending', note TEXT
-      );
-      CREATE TABLE IF NOT EXISTS content_audit (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, item_id TEXT, account TEXT, target TEXT,
-        verdict TEXT, score REAL, cosine REAL, reasons TEXT
-      );
-      CREATE TABLE IF NOT EXISTS effort_log (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, day TEXT NOT NULL, package_id TEXT NOT NULL,
-        tier INTEGER NOT NULL, pd REAL NOT NULL, owner TEXT, note TEXT
-      );
-      CREATE TABLE IF NOT EXISTS gates (name TEXT PRIMARY KEY, status TEXT NOT NULL, at INTEGER, note TEXT);
-      CREATE TABLE IF NOT EXISTS guard_log (
-        id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, item_id TEXT, account TEXT, target TEXT,
-        stage TEXT, mode TEXT, ok INTEGER NOT NULL, blockers TEXT, warnings TEXT
-      );
-    `);
   }
 
   _hasColumn(table, col) {
@@ -274,10 +207,64 @@ class Bridge {
     if ((version > 0 && version < 7) || oldRows > 0) this.autoBackupBeforeMigration('v1');
     this._addColumn('items', 'attempts', 'INTEGER NOT NULL DEFAULT 0');
     this._addColumn('items', 'mutated', 'INTEGER NOT NULL DEFAULT 0');
+    this._addColumn('accounts', 'city', 'TEXT');
+    this._addColumn('accounts', 'tz', 'TEXT');
+    this._addColumn('accounts', 'locale', "TEXT DEFAULT 'en-US'");
+    this._addColumn('accounts', 'sticky_proxy_id', 'TEXT');
+    this._addColumn('accounts', 'profile_dir', 'TEXT');
+    this._addColumn('accounts', 'age_days', 'INTEGER DEFAULT 0');
+    this._addColumn('accounts', 'hidden_rate', 'REAL DEFAULT 0.0');
+    this._addColumn('accounts', 'metro', 'TEXT');
+    this._addColumn('accounts', 'proxy_session', 'TEXT');
+    this._addColumn('accounts', 'link_attempts', 'INTEGER NOT NULL DEFAULT 0');
+    this._addColumn('targets', 'hours_json', 'TEXT');
+    this._addColumn('targets', 'review_count', 'INTEGER DEFAULT 0');
+    this._addColumn('targets', 'enriched_at', 'INTEGER');
     for (const [from, to] of Object.entries(LEGACY_STATE_MAP)) {
       this.db.prepare('UPDATE items SET state=? WHERE state=?').run(to, from);
     }
     this.db.exec('PRAGMA user_version=7');
+  }
+
+  // v3: one accounts table, four core tables + kv. The identity/session shadow
+  // ledgers, SQLite log tables, outbox and anti-detection side tables are gone.
+  migrateV3() {
+    const version = this.schemaVersion();
+    if (version >= 8) return;
+    if (version > 0) this.autoBackupBeforeMigration('v2');
+    this._addColumn('accounts', 'strikes', 'INTEGER NOT NULL DEFAULT 0');
+    if (this._tableExists('account_identity')) {
+      try {
+        this.db.exec(`
+          UPDATE accounts SET
+            city = CASE WHEN city IS NULL OR city='' THEN (SELECT home_city FROM account_identity ai WHERE ai.email=accounts.email) ELSE city END,
+            tz = CASE WHEN tz IS NULL OR tz='' THEN (SELECT home_tz FROM account_identity ai WHERE ai.email=accounts.email) ELSE tz END,
+            locale = CASE WHEN locale IS NULL OR locale='' THEN (SELECT home_locale FROM account_identity ai WHERE ai.email=accounts.email) ELSE locale END,
+            age_days = CASE WHEN COALESCE(age_days,0)=0 THEN (SELECT age_days FROM account_identity ai WHERE ai.email=accounts.email) ELSE age_days END,
+            review_count = CASE WHEN COALESCE(review_count,0)=0 THEN (SELECT reviews_total FROM account_identity ai WHERE ai.email=accounts.email) ELSE review_count END,
+            hidden_rate = CASE WHEN hidden_rate IS NULL THEN (SELECT hidden_rate FROM account_identity ai WHERE ai.email=accounts.email) ELSE hidden_rate END,
+            strikes = CASE WHEN COALESCE(strikes,0)=0 THEN (SELECT strikes FROM account_identity ai WHERE ai.email=accounts.email) ELSE strikes END
+          WHERE EXISTS (SELECT 1 FROM account_identity ai WHERE ai.email=accounts.email)
+        `);
+      } catch (e) {
+        // A partially migrated v1 DB may have only some columns. The copy is
+        // best effort; state/link_attempts are never touched.
+      }
+    }
+    this.db.exec(`
+      DROP TABLE IF EXISTS account_identity;
+      DROP TABLE IF EXISTS session_ledger;
+      DROP TABLE IF EXISTS events;
+      DROP TABLE IF EXISTS runs;
+      DROP TABLE IF EXISTS outbox;
+      DROP TABLE IF EXISTS business_baseline;
+      DROP TABLE IF EXISTS activity_plan;
+      DROP TABLE IF EXISTS content_audit;
+      DROP TABLE IF EXISTS effort_log;
+      DROP TABLE IF EXISTS gates;
+      DROP TABLE IF EXISTS guard_log;
+      PRAGMA user_version=8;
+    `);
   }
 
   close() {
@@ -314,9 +301,13 @@ class Bridge {
 
   event(itemId, stage, type, code, data) {
     try {
-      const payload = data == null ? null : JSON.stringify(redactDeep(data, { maxString: 400, maxArray: 8, maxDepth: 3 }));
-      this.db.prepare('INSERT INTO events(ts,item_id,stage,type,code,data) VALUES (?,?,?,?,?,?)')
-        .run(now(), nul(itemId), nul(stage), String(type).slice(0, 60), nul(code ? String(code).slice(0, 60) : null), payload && payload.length > 2000 ? payload.slice(0, 2000) : payload);
+      this.eventsLog.append('event', {
+        itemId: itemId == null ? null : String(itemId),
+        stage: stage == null ? null : String(stage),
+        type: String(type || 'EVENT').slice(0, 60),
+        code: code ? String(code).slice(0, 60) : null,
+        data: data == null ? null : redactDeep(data, { maxString: 400, maxArray: 8, maxDepth: 3 }),
+      });
     } catch (e) { /* audit trail is best effort; never fail the item for it */ }
   }
 
@@ -349,15 +340,15 @@ class Bridge {
       strikes: acc.strikes !== undefined ? num(acc.strikes) : num(cur.strikes),
       updated_at: t,
     };
-    this.db.prepare(`INSERT INTO accounts(email,pass,state,class,session_json,cookie_at,last_login_at,last_ip,review_count,last_review_at,city,tz,locale,sticky_proxy_id,profile_dir,age_days,hidden_rate,metro,proxy_session,link_attempts,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    this.db.prepare(`INSERT INTO accounts(email,pass,state,class,session_json,cookie_at,last_login_at,last_ip,review_count,last_review_at,city,tz,locale,sticky_proxy_id,profile_dir,age_days,hidden_rate,metro,proxy_session,link_attempts,strikes,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(email) DO UPDATE SET pass=excluded.pass,state=excluded.state,class=excluded.class,session_json=excluded.session_json,
         cookie_at=excluded.cookie_at,last_login_at=excluded.last_login_at,last_ip=excluded.last_ip,review_count=excluded.review_count,
         last_review_at=excluded.last_review_at,city=excluded.city,tz=excluded.tz,locale=excluded.locale,
         sticky_proxy_id=excluded.sticky_proxy_id,profile_dir=excluded.profile_dir,age_days=excluded.age_days,
         hidden_rate=excluded.hidden_rate,metro=excluded.metro,proxy_session=excluded.proxy_session,
-        link_attempts=excluded.link_attempts,updated_at=excluded.updated_at`)
-      .run(row.email, nul(row.pass), nul(row.state), nul(row.class), nul(row.session_json), nul(row.cookie_at), nul(row.last_login_at), nul(row.last_ip), row.review_count, nul(row.last_review_at), nul(row.city), nul(row.tz), nul(row.locale), nul(row.sticky_proxy_id), nul(row.profile_dir), row.age_days, row.hidden_rate, nul(row.metro), nul(row.proxy_session), row.link_attempts, row.updated_at);
+        link_attempts=excluded.link_attempts,strikes=excluded.strikes,updated_at=excluded.updated_at`)
+      .run(row.email, nul(row.pass), nul(row.state), nul(row.class), nul(row.session_json), nul(row.cookie_at), nul(row.last_login_at), nul(row.last_ip), row.review_count, nul(row.last_review_at), nul(row.city), nul(row.tz), nul(row.locale), nul(row.sticky_proxy_id), nul(row.profile_dir), row.age_days, row.hidden_rate, nul(row.metro), nul(row.proxy_session), row.link_attempts, row.strikes, row.updated_at);
     return this.getAccount(row.email);
   }
 
@@ -379,7 +370,7 @@ class Bridge {
     if (!row) return null;
     let session = null;
     try { session = row.session_json ? JSON.parse(row.session_json) : null; } catch (e) { session = null; }
-    return { ...row, session, review_count: Number(row.review_count || 0), link_attempts: Number(row.link_attempts || 0) };
+    return { ...row, session, review_count: Number(row.review_count || 0), link_attempts: Number(row.link_attempts || 0), strikes: Number(row.strikes || 0) };
   }
 
   accountCounts() {
@@ -761,55 +752,6 @@ class Bridge {
     });
   }
 
-  // ---------- outbox (legacy, disabled by default; removed in v2 storage) ----------
-
-  _outboxInsert(type, payload, max = this.outboxMax) {
-    const t = now();
-    const n = Number(this.db.prepare("SELECT COUNT(*) n FROM outbox WHERE state='pending'").get().n || 0);
-    if (n >= max) {
-      const drop = n - max + 1;
-      this.db.prepare(`DELETE FROM outbox WHERE id IN (SELECT id FROM outbox WHERE state='pending' ORDER BY id ASC LIMIT ?)`).run(drop);
-    }
-    this.db.prepare("INSERT INTO outbox(ts,type,payload,state,attempts,next_at) VALUES(?,?,?,'pending',0,?)")
-      .run(t, String(type), JSON.stringify(payload || {}), t);
-  }
-
-  enqueueOutbox(type, payload) {
-    return this._tx(() => { this._outboxInsert(type, payload); return true; });
-  }
-
-  claimOutbox(limit = 20) {
-    return this._tx(() => {
-      const t = now();
-      const rows = this.db.prepare("SELECT * FROM outbox WHERE state='pending' AND next_at<=? ORDER BY id ASC LIMIT ?").all(t, Math.max(1, Number(limit) || 20));
-      const out = [];
-      for (const r of rows) {
-        const upd = this.db.prepare("UPDATE outbox SET state='processing', attempts=attempts+1 WHERE id=? AND state='pending'").run(r.id);
-        if (upd.changes) out.push({ ...r, payload: jsonOr(r.payload, {}) });
-      }
-      return out;
-    });
-  }
-
-  completeOutbox(id) {
-    try { this.db.prepare("UPDATE outbox SET state='done', last_error=NULL WHERE id=?").run(String(id)); } catch (e) { /* ignore */ }
-  }
-
-  failOutbox(id, error, nextAt) {
-    try {
-      this.db.prepare("UPDATE outbox SET state='pending', last_error=?, next_at=? WHERE id=?")
-        .run(String(error || '').slice(0, 300), Number(nextAt || now() + 10000), String(id));
-    } catch (e) { /* ignore */ }
-  }
-
-  resetOutboxProcessing() {
-    try { this.db.prepare("UPDATE outbox SET state='pending', next_at=? WHERE state='processing'").run(now()); } catch (e) { /* ignore */ }
-  }
-
-  outboxBacklog() {
-    try { return Number(this.db.prepare("SELECT COUNT(*) n FROM outbox WHERE state IN ('pending','processing')").get().n || 0); } catch (e) { return 0; }
-  }
-
   // ---------- reporting ----------
 
   stats() {
@@ -907,59 +849,60 @@ class Bridge {
   detail(id, opts = {}) {
     const row = this.get(id);
     if (!row) return null;
-    const events = this.db.prepare('SELECT ts,stage,type,code,data FROM events WHERE item_id=? ORDER BY id DESC LIMIT ?')
-      .all(String(id), Math.max(0, Math.min(50, Number(opts.events) || 10)))
-      .map(e => {
-        let data = e.data;
-        if (data) { try { data = JSON.parse(data); } catch (x) { data = truncate(e.data, 200); } }
-        return { at: new Date(e.ts).toISOString(), stage: e.stage, type: e.type, code: e.code, data: redactDeep(data, { maxString: 240, maxDepth: 3 }) };
-      });
+    const events = this.eventsLog.query({ kind: 'event', itemId: String(id), limit: Math.max(0, Math.min(50, Number(opts.events) || 10)) })
+      .map(e => ({
+        at: e.ts, stage: e.stage, type: e.type, code: e.code,
+        data: redactDeep(e.data, { maxString: 240, maxDepth: 3 }),
+      }));
     return { ...this.summarize(row), events };
   }
 
   recentRuns(limit = 5) {
-    return this.db.prepare('SELECT * FROM runs ORDER BY id DESC LIMIT ?').all(Math.max(1, Math.min(50, Number(limit) || 5))).map(r => {
-      let counters = null;
-      try { counters = r.counters_json ? JSON.parse(r.counters_json) : null; } catch (e) { counters = null; }
-      return {
-        id: r.id, cmd: r.cmd, mode: r.mode,
-        startedAt: new Date(r.started_at).toISOString(),
-        endedAt: r.ended_at ? new Date(r.ended_at).toISOString() : null,
-        processed: Number(r.processed || 0),
-        exitCode: r.exit_code == null ? null : Number(r.exit_code),
-        counters: counters ? {
-          ok: counters.done || 0, dead: counters.dead || 0,
-          drift: (counters.drift || []).length, ms: counters.ms || 0,
-        } : null,
-      };
-    });
+    return this.eventsLog.query({ kind: 'run', limit: Math.max(1, Math.min(50, Number(limit) || 5)) }).map(r => ({
+      id: r.runId || null,
+      cmd: r.cmd || null,
+      mode: r.mode || null,
+      startedAt: r.startedAt || r.ts,
+      endedAt: r.endedAt || null,
+      processed: Number(r.processed || 0),
+      exitCode: r.exitCode == null ? null : Number(r.exitCode),
+      counters: r.counters ? {
+        ok: r.counters.done || 0, dead: r.counters.dead || 0,
+        drift: (r.counters.drift || []).length, ms: r.counters.ms || 0,
+      } : null,
+    }));
   }
 
   recordRun(o) {
     try {
-      const r = this.db.prepare('INSERT INTO runs(started_at,ended_at,cmd,mode,processed,exit_code,counters_json) VALUES (?,?,?,?,?,?,?)')
-        .run(o.startedAt || now(), o.endedAt || now(), String(o.cmd || ''), String(o.mode || ''), num(o.processed), num(o.exitCode), JSON.stringify(redactDeep(o.counters || {}, { maxDepth: 4 })));
-      return Number(r.lastInsertRowid || 0);
+      const runId = `${Date.now()}-${process.pid}`;
+      this.eventsLog.append('run', {
+        runId,
+        cmd: String(o.cmd || ''),
+        mode: String(o.mode || ''),
+        startedAt: new Date(Number(o.startedAt) || now()).toISOString(),
+        endedAt: new Date(Number(o.endedAt) || now()).toISOString(),
+        processed: num(o.processed),
+        exitCode: num(o.exitCode),
+        counters: redactDeep(o.counters || {}, { maxDepth: 4 }),
+      });
+      return runId;
     } catch (e) {
-      return 0;
+      return null;
     }
   }
 
   events(limit = 50) {
-    return this.db.prepare('SELECT * FROM events ORDER BY id DESC LIMIT ?').all(Math.max(1, Math.min(500, Number(limit) || 50))).map(e => {
-      let data = e.data;
-      if (data) { try { data = JSON.parse(data); } catch (x) { data = truncate(e.data, 200); } }
-      return { at: new Date(e.ts).toISOString(), itemId: e.item_id, stage: e.stage, type: e.type, code: e.code, data: redactDeep(data, { maxString: 200, maxDepth: 3 }) };
-    });
+    return this.eventsLog.query({ kind: 'event', limit: Math.max(1, Math.min(500, Number(limit) || 50)) }).map(e => ({
+      at: e.ts, itemId: e.itemId, stage: e.stage, type: e.type, code: e.code,
+      data: redactDeep(e.data, { maxString: 200, maxDepth: 3 }),
+    }));
   }
 
-  prune(opts = {}) {
-    const eventsDays = Number(opts.eventsDays || 30);
-    const runsDays = Number(opts.runsDays || 90);
-    const t = now();
-    const events = this.db.prepare('DELETE FROM events WHERE ts < ?').run(t - eventsDays * 86400000).changes;
-    const runs = this.db.prepare('DELETE FROM runs WHERE started_at < ?').run(t - runsDays * 86400000).changes;
-    return { events: Number(events || 0), runs: Number(runs || 0) };
+  prune() {
+    // JSONL retention is a file-level job owned by the Runner/hygiene; SQLite no
+    // longer stores logs.
+    return { events: 0, runs: 0 };
   }
 
   archiveItems(opts = {}) {

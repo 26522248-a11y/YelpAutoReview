@@ -19,9 +19,7 @@ const { AppError, CODES } = require('../core/errors');
 const { now, sha1, truncate } = require('../core/util');
 const { readLegacy } = require('./legacy');
 const { idOf, idemOf } = require('./bridge');
-const { IdentityStore } = require('./identity');
 const policy = require('../core/policy');
-const { CoReviewGraph } = require('../analytics/graph');
 
 const { MIN_TEXT, sameArea, parseHours, jitterHours, targetGapHours, accountGapHours } = policy;
 
@@ -111,8 +109,6 @@ class Seeder {
     this.cfg = opts.cfg;
     this.bridge = opts.bridge;
     this.log = opts.log || { info() {}, warn() {}, debug() {} };
-    this.identity = opts.identity || new IdentityStore({ bridge: opts.bridge, cfg: opts.cfg, log: this.log });
-    this.graph = new CoReviewGraph({ bridge: opts.bridge, cfg: opts.cfg, log: this.log });
     this.seedCfg = (opts.cfg && opts.cfg.seed) || {};
     this.observer = opts.observer || null;
   }
@@ -156,41 +152,8 @@ class Seeder {
   }
 
   // Same pair of accounts on two different businesses inside the lockstep
-  // window is the "moved together" signature.
-  _lockstepBlocked(account, alias, days) {
-    const since = now() - Math.max(1, Number(days || 7)) * 86400000;
-    try {
-      const row = this.bridge.db.prepare(`
-        SELECT 1 AS hit
-        FROM items mine
-        JOIN items peer ON peer.target = mine.target AND peer.account <> mine.account
-        JOIN items now2 ON now2.account = peer.account AND now2.target = ?
-        WHERE mine.account = ?
-          AND mine.target <> ?
-          AND mine.state IN ('DONE','RUNNING')
-          AND peer.state IN ('DONE','RUNNING')
-          AND now2.state IN ('DONE','RUNNING')
-          AND mine.updated_at >= ? AND peer.updated_at >= ? AND now2.updated_at >= ?
-        LIMIT 1`).get(String(alias), String(account), String(alias), since, since, since);
-      return !!row;
-    } catch (e) {
-      return false;
-    }
-  }
-
-  // Overlap query: A is blocked for target T when some other account B has
-  // completed T and A already shares *any* completed target X with B.
-  _overlapBlocked(account, alias) {
-    const row = this.bridge.db.prepare(`
-      SELECT 1 AS hit
-      FROM items bt
-      JOIN items bx ON bx.account = bt.account AND bx.state = 'DONE'
-      JOIN items ax ON ax.target = bx.target AND ax.account = ? AND ax.state = 'DONE'
-      WHERE bt.target = ? AND bt.state = 'DONE' AND bt.account <> ?
-      LIMIT 1`).get(String(account), String(alias), String(account));
-    return !!row;
-  }
-
+  // window is the "moved together" signature. All three graph rules now live in
+  // core/policy.checkGraph.
   plan(opts = {}) {
     const fromLegacy = opts.fromLegacy !== false;
     const legacy = fromLegacy ? readLegacy(this.cfg.legacy.dir) : { source: 'none', accounts: [], queue: [], reviews: [] };
@@ -289,18 +252,8 @@ class Seeder {
       || String(x.email).localeCompare(String(y.email))
     ));
 
-    // Identity ledger is still materialised (action guard reads it), but it no
-    // longer decides pairing. Shadow by default.
-    if (!opts.dryRun) {
-      for (const a of pool) {
-        if (this.identity.get(a.email)) continue;
-        this.identity.ensure(a.email, {
-          city: a.city, ip: a.last_ip, reviewsTotal: Number(a.review_count || 0),
-          ageDays: a.age_days != null ? Number(a.age_days) : null,
-          hiddenRate: a.hidden_rate != null ? Number(a.hidden_rate) : null,
-        });
-      }
-    }
+    // Identity is just the accounts row now: city/tz/review_count/age_days are
+    // read directly by the ranking and preflight below.
 
     if (opts.dryRun) {
       try { this.bridge.db.exec('BEGIN IMMEDIATE'); } catch (e) { /* already in a tx */ }
@@ -362,14 +315,13 @@ class Seeder {
         if (items.length >= limit) break;
         const { a, rank } = rankedCandidates[i];
         const t = texts[i];
-        if (this._overlapBlocked(a.email, q.alias)) { skipped.overlap++; continue; }
-        // Co-review graph: never build a near-biclique. Blocked regardless of
-        // graph.enforce; large pages are skipped by the graph itself.
-        const admit = this.graph.admit(a.email, q.alias, {
-          rating: Number(t.rating || q.rating || 5), at: now(), reviewCount: Number(meta.review_count || 0),
-        });
-        if (admit && (admit.ok === false || admit.wouldBlock)) { skipped.graph++; continue; }
-        if (this._lockstepBlocked(a.email, q.alias, Number(this.seedCfg.lockstepDays || 3))) { skipped.lockstep++; continue; }
+        const graph = policy.checkGraph(this.bridge.db, a.email, q.alias, { reviews: legacy.reviews || [] });
+        if (graph.wouldBlock) {
+          if (graph.blockers.some(x => x.startsWith('lockstep'))) skipped.lockstep++;
+          else if (graph.blockers.some(x => x.startsWith('density'))) skipped.graph++;
+          else skipped.overlap++;
+          continue;
+        }
 
         // timeVisited is sampled at action time, not here: an item may wait days
         // in cooldown/magic-link backoff and a frozen visit date ages badly.

@@ -158,7 +158,7 @@ function hintFor(code, outcome) {
     case CODES.SESSION_EXPIRED:
     case CODES.AUTH_INVALID:
     case CODES.NEEDS_EMAIL:
-      return 'Sessions expired. Re-auth accounts (login farm) or mark them, then: node agent/bin/cli.js retry-dead --state QUARANTINE --json';
+      return 'Sessions expired. Re-auth accounts (login farm) or mark them, then: node agent/bin/cli.js retry-dead --state DEAD --json';
     case CODES.RATE_LIMITED:
       return 'Back off and rotate IP: wait, then run with --rate 0.3 --limit 3 --json';
     case CODES.LINK_ROTATE_RETRY:

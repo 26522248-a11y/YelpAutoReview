@@ -125,7 +125,6 @@ class DaemonEngine {
       maxSlots: { ...this.maxSlots },
       counters: this.counters,
       queueCounts: this.bridge.queueCounts(),
-      outbox: this.bridge.outboxBacklog(),
     };
   }
 }

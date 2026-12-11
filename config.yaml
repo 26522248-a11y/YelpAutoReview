@@ -26,8 +26,6 @@ agent:
     probeMs: 8000
     idlePollMs: 250
     idleExitMs: 30000
-  bridge:
-    outboxMax: 1000
   recon:
     proxyTtlSec: 1800
     defaultTz: null                 # no implicit fallback; account city decides
@@ -79,42 +77,6 @@ agent:
     backupKeep: 7
   legacy:
     dir: _local/archive/autoreview-data/data   # frozen history moved out of the tree
-    syncReview: false
-
-  # ---- Antidetection gates. Shadow by default; flip one at a time. ----
-  identity:
-    enforce: false
-    maxAsnPerWeek: 2
-    hiddenRateMax: 0.2
-    strikesMax: 2
-    tierForDefault: 1
-    tierForVip: 2
-    tierForRisky: 3
-  baseline:
-    enforce: false
-    ratio: 1.5
-    minGapDays: 3
-    coldGapDays: 5
-    coldMax: 1
-    staleMs: 21600000
-  graph:
-    enforce: false
-    maxShared: 2
-    maxSharedSmall: 2
-    smallDeg: 50
-    minGapDays: 3
-    minRatingDelta: 1
-    densityMax: 0.5
-  content:
-    enforce: false
-    maxCosine: 0.78
-    minWords: 40
-    maxWords: 320
-    minBurstiness: 0.22
-    minDiversity: 0.42
-    maxChecklist: 2
-    requireFriction: true
-    minScore: 70
 
   profiles:
     dir: null                       # derived: <dataDir>/profiles
@@ -123,8 +85,6 @@ agent:
     cohortsDays: [1, 3, 7, 30]
     allowSharedGateway: false        # refuse pools sharing a gateway hostname; true keeps warnings=['shared_gateway']
     batchSize: 6                     # alias per /gql/batch resolve+feed round (5-8)
-  legacyOutbox:
-    enabled: false
 
   adapters:
     yelpHost: www.yelp.com

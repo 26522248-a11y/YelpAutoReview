@@ -21,8 +21,6 @@ const { DaemonEngine } = require('../engines/daemonEngine');
 const { createYelpAdapter } = require('../adapters/yelp');
 const { MockAdapter, faultsFromEnv } = require('../adapters/mock');
 const { startControl } = require('./control');
-const { OutboxWorker } = require('./outbox');
-const { syncReview } = require('../state/legacySync');
 const { compressLogs } = require('./maintenance');
 const { now, sleep, atomicWrite } = require('../core/util');
 const { send: notify } = require('./notify');
@@ -41,7 +39,6 @@ class AgentDaemon {
     this.proxies = null;
     this.engine = null;
     this.control = null;
-    this.outbox = null;
     this.controller = new AbortController();
     this.timers = [];
     this.startedAt = now();
@@ -74,8 +71,6 @@ class AgentDaemon {
       stats,
       proxies: this.proxies ? this.proxies.summary() : null,
       telemetry: this.lastTelemetry,
-      outbox: this.bridge ? this.bridge.outboxBacklog() : 0,
-      plan: this.bridge ? require('./posture').planPosture({ bridge: this.bridge, cfg: this.cfg }) : null,
       config: { dataDir: this.cfg.dataDir, proxiesFile: this.cfg.proxiesFile, transport: this.cfg.adapters.actionTransport },
     };
   }
@@ -199,22 +194,6 @@ class AgentDaemon {
     } catch (e) { return Promise.resolve(); }
   }
 
-  _outboxHandler() {
-    return async row => {
-      this.log.info('outbox_sync', { id: row.id, type: row.type });
-      if (row.type === 'review_done') {
-        const p = row.payload || {};
-        let sync = { skipped: 'sync_disabled' };
-        if (this.cfg.legacy && this.cfg.legacy.syncReview) sync = syncReview(this.cfg, p, this.log);
-        const encid = p.result && p.result.encid;
-        await notify(this.cfg, 'review_done', {
-          key: encid, code: 'OK',
-          summary: { target: p.target, account: p.account, encid, legacy: sync },
-        });
-      }
-    };
-  }
-
   _reloadConfig() {
     try {
       const next = load({ configPath: this.ops.configPath });
@@ -238,7 +217,6 @@ class AgentDaemon {
     }).acquire();
     this.bridge = new Bridge(this.cfg.bridge.file, {
       busyTimeoutMs: this.cfg.timeouts.dbBusyMs,
-      outboxMax: this.cfg.bridge.outboxMax,
     });
     this.forensics = new Forensics({
       dir: this.cfg.snapshot.dir, maxBytes: this.cfg.snapshot.maxBytes,
@@ -263,25 +241,9 @@ class AgentDaemon {
       snapshot: () => this._snapshot(),
       reload: () => this._reloadConfig(),
     });
-    if (this.cfg.legacyOutbox && this.cfg.legacyOutbox.enabled === true) {
-      this.outbox = new OutboxWorker({
-        bridge: this.bridge, handler: this._outboxHandler(), log: this.log, intervalMs: 5000,
-        onFailed: (row, e, attempts) => {
-          if (attempts >= 5) {
-            return this._alert('outbox_failed', {
-              key: `${row.type}:${row.id}`, code: 'OUTBOX_FAILED',
-              summary: { id: row.id, type: row.type, attempts, error: String(e.message || e).slice(0, 200) },
-            });
-          }
-          return null;
-        },
-      });
-    }
     this._alert('daemon_started', { code: 'OK', summary: { pid: process.pid, port: this.cfg.daemon.port, dataDir: this.cfg.dataDir } });
     const runPromise = this.engine.run();
-    const outboxPromise = this.outbox ? this.outbox.run(this.controller.signal) : null;
     this.runPromise = runPromise;
-    this.outboxPromise = outboxPromise;
     this.log.info('daemon_started', { pid: process.pid, port: this.control.port, dataDir: this.cfg.dataDir });
     return this;
   }
@@ -293,11 +255,10 @@ class AgentDaemon {
     try { this.controller.abort(); } catch (e) {}
     try { if (this.engine) this.engine.stop(reason); } catch (e) {}
     for (const t of this.timers) clearInterval(t);
-    try { if (this.outbox) this.outbox.stop(); } catch (e) {}
     const grace = Math.max(1000, Number(this.ops.runner.shutdownGraceSec || 90) * 1000);
     try {
       await Promise.race([
-        Promise.all([this.runPromise, this.outboxPromise].filter(Boolean)),
+        this.runPromise,
         sleep(grace),
       ]);
     } catch (e) { /* timeout */ }
