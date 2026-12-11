@@ -160,11 +160,14 @@ Snapshot: `agent/data/debug_snapshots/latest_drift.{html,json}`.
 
 - 4 trạng thái: `PENDING`, `RUNNING`, `DONE`, `DEAD`.
 - `claim()` chuyển `PENDING → RUNNING` trong 1 transaction; startup recovery đổi `RUNNING → PENDING`.
-- `mutated = 1` trước khi bấm Post; lần chạy lại bắt buộc `listMyReviews` trước khi mở form.
-- Magic link: `link_attempts` tối đa 2. Chạm trần hoặc không xoay được exit cùng vùng →
+- `mutated = 1` trước khi bấm Post; lần chạy lại bắt buộc `listMyReviews` trước khi mở form (bỏ qua khi tắt guard).
+- Magic link: `link_attempts` tối đa 10. Chạm trần hoặc không xoay được exit cùng vùng →
   `accounts.state = 'needs_email'` + item `DEAD (NEEDS_EMAIL)`. Chỉ `retry-dead` mở khoá.
 - Graph: `policy.checkGraph` chặn overlap small-page >2, lockstep 72h, near-biclique;
   target `review_count >= 100` được bỏ qua.
+- Guard reconcile: mặc định bật (`action.guard: true` / `--guard`). Tắt bằng `--no-guard`
+  (hoặc `--guard=false`) để đi thẳng login -> review -> observe, không gọi `listMyReviews`
+  trước khi submit; chỉ dùng khi chấp nhận rủi ro trùng bài.
 
 ## 9. Model routing
 

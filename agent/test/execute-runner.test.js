@@ -126,6 +126,34 @@ test('mutated/retried item reconciles via listMyReviews and never submits twice'
 });
 
 
+test('guard disabled: login -> review -> observe, no reconcile read', async () => {
+  const dir = tmpDir('guard-off');
+  pinAccount(dir); pinTarget(dir); const id = seedItem(dir);
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const first = bridge.claim({ id });
+  bridge.markMutated(first.id);
+  bridge.retry(first.id, { code: 'NETWORK_TIMEOUT', message: 'lost', nextRunAt: 0 });
+  bridge.close();
+
+  let submissions = 0;
+  let reconciles = 0;
+  const adapter = {
+    openProfile: async () => ({ loggedIn: true, loginRequired: false, browser: fakeBrowser(), session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua' } }),
+    listMyReviews: async () => { reconciles++; return [{ alias: 'biz-1', encid: 'REV-ALREADY' }]; },
+    create: async () => { submissions++; return { status: 200, verdict: 'created', encid: 'NEW', shape: {} }; },
+    close() {},
+  };
+  const { res, row } = await runJobWith(dir, adapter, { cfg: cfg => { cfg.action.guard = false; } });
+  assert.equal(reconciles, 0, 'guard off must not read the author profile');
+  assert.equal(submissions, 1);
+  assert.equal(res.state, 'DONE');
+  assert.equal(row.result.verdict, 'created');
+  const chk = new Bridge(path.join(dir, 'bridge.db'), {});
+  try { assert.equal(chk.db.prepare('SELECT COUNT(*) n FROM observer_checks').get().n, 4, 'observe cohorts scheduled'); }
+  finally { chk.close(); }
+});
+
+
 test('timed-out submit reconciles an already-landed review before retrying', async () => {
   const dir = tmpDir('timeout-reconcile');
   pinAccount(dir); pinTarget(dir); seedItem(dir);

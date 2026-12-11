@@ -39,6 +39,7 @@ class Runner {
     this.timedOut = false;
     this.infraStreak = 0;
     this._signalHandler = null;
+    this.guard = undefined;
     this.counters = this._blankCounters();
   }
 
@@ -83,6 +84,7 @@ class Runner {
       log: this.log,
       offline: this.offline,
       signal: this.signal,
+      guard: this.guard,
     });
     return { adapter, engine };
   }
@@ -122,6 +124,7 @@ class Runner {
     this.stopping = false;
     this.timedOut = false;
     this.infraStreak = 0;
+    this.guard = opts.guard;
     this.counters = this._blankCounters();
     this._installSignals();
 

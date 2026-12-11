@@ -52,6 +52,11 @@ class ExecuteEngine {
     this.exitGeo = opts.exitGeo || createExitGeo({ cfg: this.cfg, log: this.log, offline: this.offline });
     this.active = null;
     this.stopped = false;
+    // Reconcile guard toggle. Default is the config value; `--no-guard` (or
+    // --guard=false) forces a straight login -> review -> observe flow.
+    this.guard = opts.guard !== undefined
+      ? !!opts.guard
+      : !(this.cfg.action && this.cfg.action.guard === false);
   }
 
   abort() {
@@ -259,7 +264,7 @@ class ExecuteEngine {
   }
 
   async _handleMagicLink(acc, proxy) {
-    const max = Math.max(1, Number(this.cfg.recon.linkMaxAttempts) || 2);
+    const max = Math.max(1, Number(this.cfg.recon.linkMaxAttempts) || 10);
     const seen = this.bridge.recordLinkAttempt(acc.email);
     if (seen >= max) {
       this.bridge.upsertAccount({ email: acc.email, state: 'needs_email', session: null });
@@ -471,8 +476,9 @@ class ExecuteEngine {
 
       // Reconcile guard: a retry or a mutated row must prove the review is not
       // already live before it opens the form again. Zero confident hits -> 0
-      // extra submits.
-      if (Number(item.attempts || 1) > 1 || Number(item.mutated || 0) === 1) {
+      // extra submits. With guard disabled the flow goes straight login ->
+      // review -> observe (the caller accepts duplicate risk).
+      if (this.guard && (Number(item.attempts || 1) > 1 || Number(item.mutated || 0) === 1)) {
         const existing = await this._existingReview(ctx, item);
         if (existing) return this._completeAlready(item, existing, 'reconcile-guard', mutated, visitTs);
       }
@@ -612,7 +618,7 @@ class ExecuteEngine {
 
       // A timeout may happen after the submit click. Reconcile before any retry
       // so a landed review becomes DONE/already instead of a second submission.
-      if ([CODES.NETWORK_TIMEOUT, CODES.TIMEOUT].includes(info.code) && ctx && (submitStarted || attempts > 1)) {
+      if (this.guard && [CODES.NETWORK_TIMEOUT, CODES.TIMEOUT].includes(info.code) && ctx && (submitStarted || attempts > 1)) {
         const existing = await this._existingReview(ctx, item);
         if (existing) return this._completeAlready(item, existing, 'timeout-reconcile', mutated, visitTs);
       }

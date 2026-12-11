@@ -68,6 +68,12 @@ node agent/bin/daemon.js
 `--dry-run` là plan-only: 0 Chrome, 0 mạng, 0 ghi DB, 0 lockfile. Mặc định mọi batch là
 `--limit 10`; `--all` phải chỉ định rõ.
 
+## Guard reconcile
+
+Mặc định bật: trước khi retry/mở lại form, `listMyReviews` phải chứng minh bài chưa lên.
+Tắt bằng `--no-guard` (hoặc `--guard=false`, cấu hình `action.guard: false`) để chạy thẳng
+login -> review -> observe; đổi lại là mất lớp chống trùng bài.
+
 ## Dữ liệu & secret
 
 - `agent/data/bridge.db` — nguồn sự thật (4 bảng lõi + `kv`).

@@ -41,6 +41,8 @@ test('args: strict flags, no prompts, safe defaults', () => {
   assert.equal(q.flags.limit, 3);
   assert.equal(q.flags.accountId, 'a@b.c');
   assert.equal(q.flags.dryRun, true);
+  assert.equal(parse(['run', '--no-guard']).flags.noGuard, true);
+  assert.equal(parse(['post', '--alias', 'x', '--guard=false']).flags.guard, false);
   assert.match(usageText(), /Exit codes: 0 ok \| 1 config\/usage \| 2 rate-limit\/timeout \| 3 schema drift \| 4 proxies\/sessions/);
   assert.throws(() => parse(['recon', '--limit', '1']), /unknown command/);
   assert.throws(() => parse(['act', '--limit', '1']), /unknown command/);
@@ -77,9 +79,10 @@ test('HTML sanitizer removes scripts/styles/base64 and keeps structure', () => {
 // ---------- Bridge: 4 states, recovery, migration, backup ----------
 
 
-test('config locks linkMaxAttempts=2, strict unknown keys, no lease fields', () => {
+test('config locks linkMaxAttempts=10 and guard default, strict unknown keys, no lease fields', () => {
   const cfg = loadConfig({ dataDir: tmpDir('cfg-v2') });
-  assert.equal(cfg.recon.linkMaxAttempts, 2);
+  assert.equal(cfg.recon.linkMaxAttempts, 10);
+  assert.equal(cfg.action.guard, true);
   assert.equal(cfg.adapters.actionTransport, 'browser');
   assert.equal(cfg.bridge.leaseReconMs, undefined, 'lease fields are gone');
   const dir = tmpDir('strict-config');

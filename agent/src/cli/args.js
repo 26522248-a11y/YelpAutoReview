@@ -1,4 +1,4 @@
-﻿'use strict';
+'use strict';
 // Strict, spec-driven argv parser. No prompts, no positional guessing beyond a
 // single id. Unknown flags are fatal: silent misparsing is worse than failing.
 
@@ -85,6 +85,8 @@ const COMMANDS = {
       'dry-run': { type: 'bool' },
       limit: { type: 'int', min: 1, max: 10 },
       rate: { type: 'float', min: 0.01, max: 20 },
+      guard: { type: 'bool' },
+      'no-guard': { type: 'bool' },
     },
     positional: 0,
     mutating: true,
@@ -103,13 +105,15 @@ const COMMANDS = {
       all: { type: 'bool' },
       'account-id': { type: 'string' },
       rate: { type: 'float', min: 0.01, max: 20 },
+      guard: { type: 'bool' },
+      'no-guard': { type: 'bool' },
     },
     positional: 0,
     mutating: true,
   },
   run: {
     summary: 'execute PENDING items, bounded by --limit (single engine)',
-    flags: { ...LIMITS, rate: { type: 'float', min: 0.01, max: 20 } },
+    flags: { ...LIMITS, rate: { type: 'float', min: 0.01, max: 20 }, guard: { type: 'bool' }, 'no-guard': { type: 'bool' } },
     positional: 0,
     mutating: true,
   },

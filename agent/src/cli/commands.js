@@ -391,6 +391,8 @@ async function runExecution(ctx, opts = {}) {
   }
   const hardMs = ctx.hardTimeoutMs;
   const limit = opts.all ? Number.MAX_SAFE_INTEGER : (opts.limit || ctx.cfg.limits.default);
+  // Guard toggle: explicit flag wins, otherwise action.guard from config.
+  const guard = (f.noGuard || f.guard === false) ? false : (f.guard === true ? true : undefined);
   if (!ctx.cfg.offline && !dryRun) requireProxies(ctx.proxies);
 
   const { Runner } = require('../engines/runner');
@@ -413,6 +415,7 @@ async function runExecution(ctx, opts = {}) {
     id: opts.id || f.id,
     accountId: opts.accountId || f.accountId,
     rate: f.rate,
+    guard,
     budgetMs: Math.max(1000, hardMs - 750),
   });
   const exit = decideExit(outcome);

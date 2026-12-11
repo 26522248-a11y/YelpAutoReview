@@ -34,8 +34,17 @@ const DEFAULTS = {
     idleExitMs: 30000,
   },
   bridge: {},
-  recon: { proxyTtlSec: 1800, defaultTz: null, linkMaxAttempts: 2, linkRotateMs: 600000, verifyExitGeoOnRotate: true },
-  action: { ratePerSec: 0.8, maxAttempts: 4, retryBaseMs: 1500, retryMaxMs: 120000 },
+  recon: { proxyTtlSec: 1800, defaultTz: null, linkMaxAttempts: 10, linkRotateMs: 600000, verifyExitGeoOnRotate: true },
+  action: {
+    ratePerSec: 0.8,
+    maxAttempts: 4,
+    retryBaseMs: 1500,
+    retryMaxMs: 120000,
+    // Reconcile guard: before a retried/mutated submit, listMyReviews must not
+    // already contain the review. Disable for a straight login -> review ->
+    // observe flow (advanced use: duplicates become possible).
+    guard: true,
+  },
   chrome: {
     launchMinMs: 2000,
     launchMaxMs: 5000,
@@ -150,7 +159,7 @@ const SCHEMA = {
   },
   action: {
     ratePerSec: D.num, maxAttempts: D.num, retryBaseMs: D.num,
-    retryMaxMs: D.num,
+    retryMaxMs: D.num, guard: D.bool,
   },
   chrome: {
     launchMinMs: D.num, launchMaxMs: D.num, launchWindowMs: D.num,

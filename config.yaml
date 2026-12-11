@@ -28,7 +28,7 @@ agent:
   recon:
     proxyTtlSec: 1800
     defaultTz: null                 # no implicit fallback; account city decides
-    linkMaxAttempts: 2              # magic link = dirty exit: rotate twice, then needs_email + DEAD
+    linkMaxAttempts: 10             # magic link = dirty exit: rotate up to 10 times, then needs_email + DEAD
     linkRotateMs: 600000            # 10 min backoff between magic-link exit rotations; never trips breaker:recon
     verifyExitGeoOnRotate: true     # pool without -state- token: geo-IP check before pinning a rotated exit
   action:
@@ -36,6 +36,7 @@ agent:
     maxAttempts: 4
     retryBaseMs: 1500
     retryMaxMs: 120000
+    guard: true                     # reconcile guard (listMyReviews before retry/submit); --no-guard disables
   chrome:
     launchMinMs: 2000
     launchMaxMs: 5000
