@@ -133,14 +133,12 @@ function main() {
     result.mode = 'daemon';
   }
   if (!code && !daemonLive) {
-    for (const name of ['recon', 'act']) {
-      const r = run([name, '--account-id', acct.email, '--limit', '1', '--json']);
-      result.steps.push({ step: name, exit: r.code, summary: r.json && r.json.summary, error: r.json && r.json.error });
-      if (r.code !== 0) { code = r.code; break; }
-    }
+    const r = run(['run', '--account-id', acct.email, '--limit', '1', '--json']);
+    result.steps.push({ step: 'run', exit: r.code, summary: r.json && r.json.summary, error: r.json && r.json.error });
+    if (r.code !== 0) code = r.code;
   }
 
-  // Daemon owns recon/act when it is up: wait for it to finish this item.
+  // Daemon owns execution when it is up: wait for it to finish this item.
   const waitMs = Math.max(60000, Number(flags['wait-ms'] || 900000));
   const deadline = Date.now() + waitMs;
   if (!code && !flags['dry-run']) {
@@ -148,7 +146,7 @@ function main() {
       const row = itemRow(dir, acct.email, spec.alias);
       result.item = row ? { id: row.id, state: row.state, error: row.error_code || null } : null;
       if (!row) break;
-      if (row.state === 'ACTION_DONE' || row.state === 'QUARANTINE' || row.state === 'RECON_FAILED') break;
+      if (row.state === 'DONE' || row.state === 'DEAD') break;
       if (Date.now() > deadline) break;
       sleep(5000);
     }
@@ -156,8 +154,8 @@ function main() {
     result.item = null;
   }
 
-  result.ok = code === 0 && !!result.item && result.item.state === 'ACTION_DONE';
-  if (!code && result.item && /QUARANTINE|RECON_FAILED/.test(result.item.state)) code = 4;
+  result.ok = code === 0 && !!result.item && result.item.state === 'DONE';
+  if (!code && result.item && result.item.state === 'DEAD') code = 4;
   if (!result.ok && !result.error) result.error = `finished with item state ${result.item ? result.item.state : 'absent'}`;
   finish(result, flags, result.ok ? 0 : (code || 4));
 }

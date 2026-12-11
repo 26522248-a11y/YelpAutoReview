@@ -231,7 +231,8 @@ class Bridge {
   migrateV3() {
     const version = this.schemaVersion();
     if (version >= 8) return;
-    if (version > 0) this.autoBackupBeforeMigration('v2');
+    const legacyTables = ['account_identity', 'session_ledger', 'events', 'runs', 'outbox', 'business_baseline', 'activity_plan', 'content_audit', 'effort_log', 'gates', 'guard_log'];
+    if (version > 0 && legacyTables.some(t => this._tableExists(t))) this.autoBackupBeforeMigration('v2');
     this._addColumn('accounts', 'strikes', 'INTEGER NOT NULL DEFAULT 0');
     if (this._tableExists('account_identity')) {
       try {

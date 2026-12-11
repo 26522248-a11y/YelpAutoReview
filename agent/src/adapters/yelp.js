@@ -7,6 +7,7 @@ const { DriftError, AppError, CODES } = require('../core/errors');
 const { now, truncate, sleep, withTimeout, Semaphore } = require('../core/util');
 const { PoolRegistry } = require('../net/pool');
 const { proxyToUrl } = require('../net/proxyUrl');
+const hygiene = require('../ops/hygiene');
 const { launchStagger, closeBrowserAndProfile, isCdpDisconnectError, killBrowserTree, profileDirOfChild } = require('../ops/chrome');
 const { createSeededRng } = require('../core/sample');
 
@@ -1741,6 +1742,7 @@ class YelpAdapter {
     catch (e) {
       throw new AppError(CODES.CONFIG_ERROR, `browser profile unavailable: ${e.message}`);
     }
+    if (profileDir) hygiene.cleanStaleProfileLocks(profileDir, { log: this.log });
     const B = await loginFarmMod.openBrowser({
       proxy, cacheDir: require('path').join(this.cfg.cacheDir, 'farm'), profileDir, assets: true, log: this.log,
     });

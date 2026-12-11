@@ -144,7 +144,7 @@ async function runCli(argv) {
       });
       emit(env, jsonMode);
       cleanup.forceExit(EXIT.TRANSIENT);
-    }, 4000);
+    }, 10000);
     if (sigTimer.unref) sigTimer.unref();
   };
 

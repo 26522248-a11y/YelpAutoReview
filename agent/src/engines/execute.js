@@ -19,6 +19,7 @@ const { citySuffix } = require('../state/proxies');
 const { createExitGeo } = require('../net/exitGeo');
 const { authContext } = require('../net/proxyUrl');
 const { sampleTimeVisited, hoursFromText } = require('../content/timing');
+const hygiene = require('../ops/hygiene');
 const policy = require('../core/policy');
 
 const VALID_VERDICTS = new Set(['created', 'already', 'needs_email', 'create_error', 'blocked']);
@@ -335,17 +336,11 @@ class ExecuteEngine {
     return this._login(acc, proxy, profileDir, null);
   }
 
-  async _closeBrowser(handle) {
+  async _closeBrowser(handle, profileDir = null) {
     if (!handle) return;
     this.active = null;
-    try {
-      await withTimeout(Promise.resolve(typeof handle.close === 'function' ? handle.close() : null), 3000, CODES.TIMEOUT);
-    } catch (e) {
-      try {
-        const pid = handle.chrome && handle.chrome.pid;
-        if (pid) process.kill(pid);
-      } catch (x) { /* process already gone */ }
-    }
+    await hygiene.closeBrowser(handle, { log: this.log });
+    if (profileDir) hygiene.pruneProfileCache(profileDir, { log: this.log });
   }
 
   _reportProxy(ctx, ok, code) {
@@ -411,6 +406,7 @@ class ExecuteEngine {
     let mutated = !!item.mutated;
     let submitStarted = false;
     let visitTs = null;
+    let profileDir = null;
     try {
       const payload = item.payload || {};
       const alias = payload.alias || item.target;
@@ -421,7 +417,7 @@ class ExecuteEngine {
 
       const acc = this._loadAccount(item);
       const proxy = this._proxyFor(acc);
-      const profileDir = this._profileDir(acc);
+      profileDir = this._profileDir(acc);
       const target = this.bridge.getTarget(alias);
       if (!target || !target.biz) {
         throw new AppError(CODES.TARGET_NOT_ENRICHED, `target ${alias} is missing biz`, {
@@ -656,7 +652,7 @@ class ExecuteEngine {
         return { id: item.id, state: 'ERROR', code: info.code, ms: now() - t0, mutated };
       }
     } finally {
-      await this._closeBrowser(browser);
+      await this._closeBrowser(browser, profileDir);
     }
   }
 }

@@ -9,6 +9,7 @@
 const { RunLock } = require('../core/lock');
 const { now, sleep, jitter } = require('../core/util');
 const { buildPlan } = require('../ops/preview');
+const hygiene = require('../ops/hygiene');
 const { ExecuteEngine } = require('./execute');
 
 const INFRA_CODES = new Set([
@@ -138,6 +139,12 @@ class Runner {
         }).acquire();
       }
       this.bridge.recoverRunning();
+      try {
+        const pruned = hygiene.pruneRuntimeFiles(this.cfg, { log: this.log });
+        if (pruned.logs.length || pruned.snapshots.length) this.log.info('retention_pruned', pruned);
+      } catch (e) {
+        this.log.warn('retention_prune_failed', { error: String(e.message || e).slice(0, 160) });
+      }
 
       const { adapter, engine } = this._makeEngine();
       this.engine = engine;

@@ -61,6 +61,7 @@ agent:
     maxBytes: 5242880
     keepFiles: 4
     maxTotalBytes: 209715200
+    retainDays: 14                  # JSONL event logs + drift snapshots
   snapshot:
     maxBytes: 200000
     maxNodes: 600

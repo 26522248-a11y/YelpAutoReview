@@ -24,8 +24,7 @@ const LIMITS = {
   limit: { type: 'int', min: 1, max: 10000 },
   all: { type: 'bool' },
   'account-id': { type: 'string' },
-  concurrency: { type: 'int', min: 1, max: 64 },
-  'idle-ms': { type: 'int', min: 1000, max: 3600000 },
+  id: { type: 'string' },
   'dry-run': { type: 'bool' },
 };
 

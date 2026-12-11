@@ -53,7 +53,7 @@ const DEFAULTS = {
     preSubmitMs: 400,
   },
   worker: { recycleAfter: 40 },
-  log: { level: 'info', maxBytes: 5 * 1024 * 1024, keepFiles: 4, maxTotalBytes: 200 * 1024 * 1024 },
+  log: { level: 'info', maxBytes: 5 * 1024 * 1024, keepFiles: 4, maxTotalBytes: 200 * 1024 * 1024, retainDays: 14 },
   snapshot: { maxBytes: 200000, maxNodes: 600, keep: 40 },
   retention: { eventsDays: 30, runsDays: 90, vacuumDays: 7, chromeCacheHours: 24, chromeProfileHours: 6, snapshotsDays: 7, archiveDoneDays: 30, archiveQuarantineDays: 60, backupKeep: 7 },
   legacy: {
@@ -163,7 +163,7 @@ const SCHEMA = {
     dwellMinMs: D.num, dwellMaxMs: D.num, preSubmitMs: D.num,
   },
   worker: { recycleAfter: D.num },
-  log: { level: D.str, maxBytes: D.num, keepFiles: D.num, maxTotalBytes: D.num },
+  log: { level: D.str, maxBytes: D.num, keepFiles: D.num, maxTotalBytes: D.num, retainDays: D.num },
   snapshot: { maxBytes: D.num, maxNodes: D.num, keep: D.num },
   retention: {
     eventsDays: D.num, runsDays: D.num, vacuumDays: D.num, chromeCacheHours: D.num,

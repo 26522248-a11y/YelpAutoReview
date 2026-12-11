@@ -630,7 +630,7 @@ test('deleted engine files stay deleted and the new engine has no session handof
   ]) assert.equal(fs.existsSync(path.join(ROOT, rel)), false, rel);
   const exec = fs.readFileSync(path.join(ROOT, 'agent', 'src', 'engines', 'execute.js'), 'utf8');
   assert.ok(!/SessionContext/.test(exec));
-  assert.ok(/_closeBrowser\(browser\)/.test(exec));
+  assert.ok(/_closeBrowser\(browser, profileDir\)/.test(exec));
   assert.ok(/markMutated/.test(exec));
   const yelp = fs.readFileSync(path.join(ROOT, 'agent', 'src', 'adapters', 'yelp.js'), 'utf8');
   assert.ok(!/Math\.random\(/.test(yelp));
@@ -1496,6 +1496,95 @@ test('gateway proxies keep distinct full user identities for sticky pins', () =>
   const parts = keyOf(items[0]).split('|');
   const legacy = `${parts[0]}|${parts[1]}|${parts[2].slice(0, 8)}`;
   assert.equal(new ProxyPool({ items }).byId(legacy).u, 'gateway-user-a');
+});
+
+// ---------- Windows/Chrome hygiene + graceful shutdown ----------
+
+test('pruneProfileCache removes caches but never session state', () => {
+  const { pruneProfileCache } = require('../src/ops/hygiene');
+  const dir = tmpDir('profile-cache');
+  for (const rel of ['Default/Cache', 'Default/Code Cache', 'Default/GPUCache', 'GrShaderCache', 'ShaderCache', 'Crashpad', 'Default/Network', 'Default/Local Storage', 'Default/IndexedDB', 'Default/Session Storage']) {
+    fs.mkdirSync(path.join(dir, rel), { recursive: true });
+  }
+  for (const rel of ['Default/Cookies', 'Default/Preferences', 'Local State']) fs.writeFileSync(path.join(dir, rel), 'x');
+  const removed = pruneProfileCache(dir);
+  assert.ok(removed.includes('Default/Cache'));
+  assert.ok(removed.includes('Default/GPUCache'));
+  assert.equal(fs.existsSync(path.join(dir, 'Default/Cookies')), true);
+  assert.equal(fs.existsSync(path.join(dir, 'Default/Network')), true);
+  assert.equal(fs.existsSync(path.join(dir, 'Default/Local Storage')), true);
+  assert.equal(fs.existsSync(path.join(dir, 'Default/IndexedDB')), true);
+  assert.equal(fs.existsSync(path.join(dir, 'Default/Preferences')), true);
+  assert.equal(fs.existsSync(path.join(dir, 'Local State')), true);
+});
+
+test('stale Singleton locks are removed before a launch; retention prunes old files only', () => {
+  const { cleanStaleProfileLocks, pruneOldFiles } = require('../src/ops/hygiene');
+  const dir = tmpDir('singleton');
+  for (const f of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) fs.writeFileSync(path.join(dir, f), 'x');
+  assert.deepEqual(cleanStaleProfileLocks(dir).sort(), ['SingletonCookie', 'SingletonLock', 'SingletonSocket']);
+  assert.equal(fs.existsSync(path.join(dir, 'SingletonLock')), false);
+
+  const logs = tmpDir('retention');
+  const old = new Date(Date.now() - 20 * 86400e3);
+  fs.writeFileSync(path.join(logs, 'events-2020-01-01.jsonl'), '{}');
+  fs.writeFileSync(path.join(logs, 'events-2099-01-01.jsonl'), '{}');
+  fs.utimesSync(path.join(logs, 'events-2020-01-01.jsonl'), old, old);
+  const removed = pruneOldFiles(logs, { retainDays: 14, pattern: /^events-.*\.jsonl$/ });
+  assert.deepEqual(removed, ['events-2020-01-01.jsonl']);
+  assert.equal(fs.existsSync(path.join(logs, 'events-2099-01-01.jsonl')), true);
+});
+
+test('killProcessTree kills a live child process tree', async () => {
+  const { killProcessTree } = require('../src/ops/hygiene');
+  const { spawn } = require('child_process');
+  const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{},60000)'], { stdio: 'ignore', windowsHide: true });
+  await sleep(250);
+  assert.equal(killProcessTree(child.pid), true);
+  await sleep(400);
+  let alive = true;
+  try { process.kill(child.pid, 0); } catch (e) { alive = false; }
+  assert.equal(alive, false);
+});
+
+test('Runner SIGINT closes the browser and leaves the in-flight item PENDING with mutated preserved', async () => {
+  const dir = tmpDir('graceful-stop');
+  pinAccount(dir); pinTarget(dir); const id = seedItem(dir);
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  cfg.action.maxAttempts = 100;
+  cfg.action.retryBaseMs = 1;
+  cfg.action.retryMaxMs = 1;
+  let browserClosed = 0;
+  let seenMutated = false;
+  const browser = { chrome: { pid: 999999 }, close() { browserClosed++; } };
+  const adapter = {
+    openProfile: async () => ({ loggedIn: true, loginRequired: false, browser, session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua' } }),
+    create: async (ctx, job) => {
+      if (job.onPhase) await job.onPhase('submit');
+      seenMutated = true;
+      await new Promise((resolve, reject) => {
+        const t = setInterval(() => {
+          const row = bridge.get(id);
+          if (row && row.state === 'RUNNING' && row.mutated === 1) { clearInterval(t); reject(new AppError(CODES.NETWORK_TIMEOUT, 'aborted')); }
+        }, 20);
+      });
+      return { status: 200, verdict: 'created', encid: 'R', shape: {} };
+    },
+    close() {},
+  };
+  const runner = new Runner({ cfg, bridge, proxies: null, forensics: null, offline: true, log: { debug() {}, info() {}, warn() {}, error() {} }, adapterFactory: () => adapter });
+  const p = runner.run({ limit: 1, lock: false });
+  const until = Date.now() + 3000;
+  while (!seenMutated && Date.now() < until) await sleep(20);
+  runner._signalHandler();
+  await p;
+  const row = bridge.get(id);
+  assert.equal(row.state, 'PENDING');
+  assert.equal(row.mutated, 1);
+  assert.ok(browserClosed >= 1);
+  bridge.close();
 });
 
 // ---------- daemon / ops ----------
