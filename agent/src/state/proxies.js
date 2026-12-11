@@ -71,6 +71,34 @@ function parseProxies(text) {
   return out;
 }
 
+// One canonical city slug: pick() writes it into the gateway credential and
+// recon verifies the rotated exit against it. Never duplicate this regex.
+function citySlug(city) {
+  return String(city || '').replace(/[^a-z0-9_]/gi, '_').toLowerCase();
+}
+
+function citySuffix(city) {
+  const slug = citySlug(city);
+  return slug ? `-city-${slug}` : '';
+}
+
+// Gateway usernames encode geo and the rotating session, e.g.
+// `user-country-us-state-virginia-asn-123-session-abcd-lifetime-10`. Reading it
+// is the only way to prove a static `host:port:user:pass` exit is in-metro.
+function parseProxyGeo(px) {
+  const u = String((px && px.u) || '');
+  if (!u) return null;
+  const country = (u.match(/(?:^|-)country-([a-z]{2})(?=-|$)/i) || [])[1];
+  const state = (u.match(/(?:^|-)state-([a-z][a-z_]*?)(?=-asn-|-session-|-lifetime-|$)/i) || [])[1];
+  const session = (u.match(/(?:^|-)session-([A-Za-z0-9]+)/i) || [])[1];
+  if (!country && !state) return null;
+  return {
+    country: country ? country.toLowerCase() : null,
+    state: state ? state.toLowerCase().replace(/_/g, ' ') : null,
+    session: session || null,
+  };
+}
+
 class ProxyPool {
   constructor(opts = {}) {
     this.file = opts.file || null;
@@ -181,9 +209,26 @@ class ProxyPool {
     const top = ranked.slice(0, Math.max(1, Math.ceil(ranked.length * 0.6)));
     const base = top[this.used++ % top.length];
     const ttl = Number(opts.ttl || 1800);
-    const city = opts.city ? `-city-${String(opts.city).replace(/[^a-z0-9_]/gi, '_').toLowerCase()}` : '';
+    const city = citySuffix(opts.city);
     const suffix = base.explicit ? '' : `${city}-sessid-${crypto.randomBytes(4).toString('hex')}-sesstime-${ttl}`;
     return { ...base, u: base.u ? base.u + suffix : base.u, key: base.key };
+  }
+
+  // Rotate across static exits that provably share the account's state. The
+  // username itself carries `country/state/session`; no suffix is appended
+  // because `host:port:user:pass` entries are explicit.
+  pickSameGeo({ state, country = 'us', excludeKey = null } = {}) {
+    if (!state) return null;
+    const want = String(state).toLowerCase().replace(/_/g, ' ');
+    const pool = this.alive().filter(px => {
+      if (excludeKey && String(px.key) === String(excludeKey)) return false;
+      const geo = parseProxyGeo(px);
+      if (!geo || geo.state !== want) return false;
+      return !country || !geo.country || geo.country === String(country).toLowerCase();
+    });
+    if (!pool.length) return null;
+    const ranked = pool.slice().sort((a, b) => this.score(b) - this.score(a));
+    return { ...ranked[this.used++ % ranked.length] };
   }
 
   report(px, ok, code) {
@@ -250,4 +295,4 @@ function requireProxies(pool) {
   return pool;
 }
 
-module.exports = { ProxyPool, parseProxies, parseProxyLine, requireProxies, keyOf };
+module.exports = { ProxyPool, parseProxies, parseProxyLine, requireProxies, keyOf, citySlug, citySuffix, parseProxyGeo };

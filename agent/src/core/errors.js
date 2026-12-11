@@ -26,6 +26,7 @@ const CODES = Object.freeze({
   AUTH_INVALID: 'AUTH_INVALID',
   SESSION_EXPIRED: 'SESSION_EXPIRED',
   NEEDS_EMAIL: 'NEEDS_EMAIL',
+  LINK_ROTATE_RETRY: 'LINK_ROTATE_RETRY',
   ACCOUNT_BANNED: 'ACCOUNT_BANNED',
   TARGET_CONDITION_NOT_MET: 'TARGET_CONDITION_NOT_MET',
   TARGET_COOLDOWN: 'TARGET_COOLDOWN',
@@ -53,6 +54,7 @@ const RETRYABLE = new Set([
   CODES.CHALLENGE_BLOCKED,
   CODES.PAGE_LOAD_INCOMPLETE,
   CODES.PINNED_PROXY_COOLDOWN,
+  CODES.LINK_ROTATE_RETRY,
 ]);
 
 const PERMANENT = new Set([
@@ -164,6 +166,8 @@ function hintFor(code, outcome) {
       return 'Sessions expired. Re-auth accounts (login farm) or mark them, then: node agent/bin/cli.js retry-dead --state QUARANTINE --json';
     case CODES.RATE_LIMITED:
       return 'Back off and rotate IP: wait, then run with --rate 0.3 --limit 3 --json';
+    case CODES.LINK_ROTATE_RETRY:
+      return 'Magic link hit a dirty exit; the item is parked on the link retry backoff. No action needed unless it repeats after recon.linkMaxAttempts.';
     case CODES.TIMEOUT:
       return 'Command hit its hard timeout. Progress is persisted; run status --json, then rerun with a smaller --limit.';
     default:

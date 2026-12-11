@@ -50,6 +50,26 @@ function norm(s) {
   return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
 }
 
+const STATE_NAMES = {
+  AK: 'alaska', AL: 'alabama', AR: 'arkansas', AZ: 'arizona', CA: 'california',
+  CO: 'colorado', CT: 'connecticut', DC: 'district of columbia', DE: 'delaware',
+  FL: 'florida', GA: 'georgia', HI: 'hawaii', IA: 'iowa', ID: 'idaho',
+  IL: 'illinois', IN: 'indiana', KS: 'kansas', KY: 'kentucky', LA: 'louisiana',
+  MA: 'massachusetts', MD: 'maryland', ME: 'maine', MI: 'michigan', MN: 'minnesota',
+  MO: 'missouri', MS: 'mississippi', MT: 'montana', NC: 'north carolina',
+  ND: 'north dakota', NE: 'nebraska', NH: 'new hampshire', NJ: 'new jersey',
+  NM: 'new mexico', NV: 'nevada', NY: 'new york', OH: 'ohio', OK: 'oklahoma',
+  OR: 'oregon', PA: 'pennsylvania', RI: 'rhode island', SC: 'south carolina',
+  SD: 'south dakota', TN: 'tennessee', TX: 'texas', UT: 'utah', VA: 'virginia',
+  VT: 'vermont', WA: 'washington', WI: 'wisconsin', WV: 'west virginia', WY: 'wyoming',
+};
+
+// Gateway credentials carry full state names (`state-virginia`); metros carry
+// USPS abbreviations. This is the only place that bridges the two.
+function stateName(abbr) {
+  return STATE_NAMES[String(abbr || '').toUpperCase()] || null;
+}
+
 function findMetro(city) {
   const key = norm(city);
   if (!key) return null;
@@ -157,5 +177,5 @@ function travelCheck(prev, next, opts = {}) {
 }
 
 module.exports = {
-  METROS, FALLBACK, metros, findMetro, haversineKm, deriveProfile, consistency, travelCheck, norm,
+  METROS, FALLBACK, metros, findMetro, stateName, haversineKm, deriveProfile, consistency, travelCheck, norm,
 };

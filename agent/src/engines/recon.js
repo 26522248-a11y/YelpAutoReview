@@ -15,7 +15,8 @@ const { assertRecon } = require('../core/schema');
 const { withTimeout, backoffMs, now, truncate, sha1 } = require('../core/util');
 const path = require('path');
 const fs = require('fs');
-const { deriveProfile, findMetro } = require('../core/geo');
+const { deriveProfile, findMetro, stateName } = require('../core/geo');
+const { citySuffix } = require('../state/proxies');
 
 function accountClass(profile) {
   if (!profile) return null;
@@ -99,6 +100,62 @@ class ReconEngine {
     return px;
   }
 
+  _linkRetryDelay() {
+    const base = Math.max(60000, Number(this.cfg.recon.linkRotateMs) || 600000);
+    const spread = Math.min(300000, Math.floor(base * 0.2));
+    return base + Math.floor(Math.random() * spread);
+  }
+
+  // Magic link = dirty exit. Move the account to a different exit and retry,
+  // but only when the new exit is provably in the account's metro/region: a
+  // login that jumps geo is an ATO signature. Two provable forms exist:
+  //   1) pool entries whose username carries `country/state/session` (the
+  //      production gateway format) -> pick another entry in the same state;
+  //   2) a gateway entry that accepts a `-city-<slug>` session suffix.
+  // Anything else (static IP without geo metadata) is refused, never guessed.
+  _rotateLoginExit(acc, current) {
+    if (this.offline || !this.proxies) return null;
+    const city = acc.metro || (acc.city ? (findMetro(acc.city) || {}).city : null);
+    if (!city) return null;
+    if (current && typeof this.proxies.report === 'function') {
+      try { this.proxies.report(current, false, 'LINK'); } catch (e) { /* health is best effort */ }
+    }
+
+    // 1) Geo-tagged static exits (the live pool format).
+    const state = stateName((findMetro(acc.city) || {}).state);
+    if (state && typeof this.proxies.pickSameGeo === 'function') {
+      const px = this.proxies.pickSameGeo({ state, country: 'us', excludeKey: current && current.key });
+      if (px) return this._pinLoginExit(acc, px);
+    }
+
+    // 2) Session-suffix gateways (Oxylabs-style `user:pass`).
+    if (typeof this.proxies.pick !== 'function') return null;
+    const cityToken = citySuffix(city);
+    if (!cityToken) return null;
+    if (current && typeof this.proxies.byId === 'function') {
+      const base = this.proxies.byId(current.key);
+      // A static/explicit entry cannot change geo through a suffix.
+      if (!base || base.explicit) return null;
+    }
+    let px = null;
+    try { px = this.proxies.pick({ ttl: this.cfg.recon.proxyTtlSec, city }); } catch (e) { return null; }
+    if (!px) return null;
+    if (!String(px.u || '').includes(cityToken)) return null;
+    return this._pinLoginExit(acc, px);
+  }
+
+  _pinLoginExit(acc, px) {
+    const sameKey = String(px.key || '') === String(acc.sticky_proxy_id || '');
+    const sameSession = String(px.u || '') === String(acc.proxy_session || '');
+    if (sameKey && sameSession) return null;
+    this.bridge.upsertAccount({
+      email: acc.email, stickyProxyId: px.key, proxySession: px.u || null, session: null,
+    });
+    acc.sticky_proxy_id = px.key;
+    acc.proxy_session = px.u || null;
+    return px;
+  }
+
   async _loadAccount(item) {
     const acc = this.bridge.getAccount(item.account);
     if (!acc) throw new AppError(CODES.ACCOUNT_BANNED, 'account is not in the agent store');
@@ -137,7 +194,7 @@ class ReconEngine {
     return acc;
   }
 
-  async _session(acc) {
+  async _session(acc, item) {
     const proxy = this._proxyFor(acc);
     const profileDir = this._profileDir(acc);
     let preBrowser = null;
@@ -178,6 +235,7 @@ class ReconEngine {
         });
         if (!this.keepBrowser) { try { pre.browser.close(); } catch (e) { /* ignore */ } }
         if (proxy) this.proxies.report(proxy, true, '200');
+        if (typeof this.bridge.clearLinkAttempts === 'function') this.bridge.clearLinkAttempts(acc.email);
         this.log.info('profile_session_reused', { account: acc.email, url: pre.url });
         return { ctx, profile: null, proxy, reused: true, browser: this.keepBrowser ? pre.browser : null };
       }
@@ -215,7 +273,10 @@ class ReconEngine {
       if (sameExit) {
         try {
           const chk = await withTimeout(this.adapter.validateSession(stored), this.cfg.timeouts.profileMs, CODES.NETWORK_TIMEOUT);
-          if (chk && chk.ok) return { ctx: stored, profile: chk.profile, proxy, reused: true, browser: null };
+          if (chk && chk.ok) {
+            if (typeof this.bridge.clearLinkAttempts === 'function') this.bridge.clearLinkAttempts(acc.email);
+            return { ctx: stored, profile: chk.profile, proxy, reused: true, browser: null };
+          }
           this.log.info('session_rejected', { account: acc.email });
         } catch (e) {
           const info = classifyError(e);
@@ -249,17 +310,38 @@ class ReconEngine {
         throw new AppError(CODES.ACCOUNT_BANNED, `login rejected: ${st}`);
       }
       if (st === 'link') {
-        // Magic link means the password path is closed on this exit. Do NOT
-        // rotate to another proxy/city: an account that suddenly logs in from a
-        // new metro after a challenge is an ATO signature. Stop on this exact
-        // IP, mark the account and impose a cooldown.
+        // A magic link is an exit-reputation signal, not an account verdict: the
+        // password path was closed on a dirty IP. Chase a fresh exit in the same
+        // metro and retry. The budget is per account (link_attempts) so a new
+        // item cannot reset it and an item hitting reconMax cannot wedge the
+        // account in `valid`. Only a spent budget marks needs_email.
+        const maxLink = Math.max(1, Number(this.cfg.recon.linkMaxAttempts) || 1);
+        const seen = typeof this.bridge.recordLinkAttempt === 'function'
+          ? this.bridge.recordLinkAttempt(acc.email)
+          : maxLink; // no counter available: keep the conservative stop
+        if (seen < maxLink) {
+          const next = this._rotateLoginExit(acc, proxy);
+          if (next) {
+            this.log.warn('login_link_rotate', {
+              account: acc.email, seen, maxLink,
+              from: proxy && proxy.key, to: next.key,
+            });
+            throw new AppError(CODES.LINK_ROTATE_RETRY, `magic link on a dirty exit; rotated within metro and will retry (${seen}/${maxLink})`, {
+              hint: 'The item parks on the link retry backoff; no action needed unless it repeats.',
+              rotated: true, retryAfterMs: this._linkRetryDelay(),
+            });
+          }
+          this.log.warn('login_link_no_exit', { account: acc.email, seen, maxLink, metro: acc.metro || acc.city || null });
+        }
+        // Budget spent (or no same-metro exit to try): mark the account and stop.
         this.bridge.upsertAccount({ email: acc.email, state: 'needs_email', session: null });
         try { this.bridge.touchAccountAction(acc.email); } catch (e) { /* best effort */ }
         this.log.warn('ato_guard_stop', {
           account: acc.email, reason: 'magic_link', proxy: proxy && proxy.key, noProxyRotation: true,
+          seen, maxLink,
         });
-        throw new AppError(CODES.NEEDS_EMAIL, 'login requires an email magic link; account marked needs_email', {
-          hint: 'Confirm the email manually, then identity pin the account again.',
+        throw new AppError(CODES.NEEDS_EMAIL, 'login requires an email magic link on every exit; account marked needs_email', {
+          hint: 'Confirm the email manually, or raise recon.linkMaxAttempts, then retry-dead --code NEEDS_EMAIL.',
           noProxyRotation: true,
         });
       }
@@ -288,6 +370,7 @@ class ReconEngine {
       profileDir,
     });
     if (proxy) this.proxies.report(proxy, true, '200');
+    if (typeof this.bridge.clearLinkAttempts === 'function') this.bridge.clearLinkAttempts(acc.email);
     return { ctx, profile: row.stats || null, proxy, reused: false, browser: out && out.browser ? out.browser : null };
   }
 
@@ -303,7 +386,7 @@ class ReconEngine {
       if (text.trim().length < 10) throw new AppError(CODES.NO_TEXT, 'item has no review text (seed it first)');
 
       const acc = await this._loadAccount(item);
-      const { ctx, profile, proxy, reused, browser } = await this._session(acc);
+      const { ctx, profile, proxy, reused, browser } = await this._session(acc, item);
 
       // Target must already be enriched by the observer.
       const cached = this.bridge.getTarget(alias);
@@ -353,7 +436,11 @@ class ReconEngine {
     } catch (e) {
       const info = classifyError(e);
       const attempts = Number(item.attempts_recon || 1);
-      const permanent = info.permanent || attempts >= Number(this.cfg.recon.maxAttempts) + 2;
+      // A magic-link rotation is a deliberate wait, not a failing item: it must
+      // never quarantine for attempt count (the account counter owns that) and
+      // must not feed the recon breaker.
+      const linkRetry = info.code === CODES.LINK_ROTATE_RETRY;
+      const permanent = linkRetry ? false : (info.permanent || attempts >= Number(this.cfg.recon.maxAttempts) + 2);
       let drift = null;
 
       if (info.code === CODES.SCHEMA_DRIFT && this.forensics) {
@@ -392,7 +479,7 @@ class ReconEngine {
         if (drift || permanent) {
           this.bridge.failRecon(item.id, { code: info.code, message: info.message, quarantine: true });
         } else {
-          const next = now() + backoffMs(attempts, 800, 30000);
+          const next = now() + (linkRetry ? this._linkRetryDelay() : backoffMs(attempts, 800, 30000));
           this.bridge.failRecon(item.id, { code: info.code, message: info.message, nextRunAt: next });
         }
       } catch (e2) {

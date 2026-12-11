@@ -324,6 +324,9 @@ class Bridge {
     // from a new city) and proxy_session is the exact exit string it was pinned on.
     this._addColumn('accounts', 'metro', 'TEXT');
     this._addColumn('accounts', 'proxy_session', 'TEXT');
+    // v8: per-account magic-link counter (dirty-exit chasing). Item attempts are
+    // a scheduling budget; this one is the account-level ATO guard.
+    this._addColumn('accounts', 'link_attempts', 'INTEGER NOT NULL DEFAULT 0');
     this._addColumn('targets', 'hours_json', 'TEXT');
     this._addColumn('targets', 'review_count', 'INTEGER DEFAULT 0');
     this._addColumn('targets', 'enriched_at', 'INTEGER');
@@ -421,20 +424,36 @@ class Bridge {
       sticky_proxy_id: acc.stickyProxyId !== undefined ? acc.stickyProxyId : (cur.sticky_proxy_id || null),
       metro: acc.metro !== undefined ? acc.metro : (cur.metro || null),
       proxy_session: acc.proxySession !== undefined ? acc.proxySession : (cur.proxy_session || null),
+      link_attempts: acc.linkAttempts !== undefined ? num(acc.linkAttempts) : num(cur.link_attempts),
       profile_dir: acc.profileDir !== undefined ? acc.profileDir : (cur.profile_dir || null),
       age_days: acc.ageDays !== undefined ? num(acc.ageDays) : num(cur.age_days),
       hidden_rate: acc.hiddenRate !== undefined ? Number(acc.hiddenRate) : num(cur.hidden_rate),
       updated_at: t,
     };
-    this.db.prepare(`INSERT INTO accounts(email,pass,state,class,session_json,cookie_at,last_login_at,last_ip,review_count,last_review_at,city,tz,locale,sticky_proxy_id,profile_dir,age_days,hidden_rate,metro,proxy_session,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    this.db.prepare(`INSERT INTO accounts(email,pass,state,class,session_json,cookie_at,last_login_at,last_ip,review_count,last_review_at,city,tz,locale,sticky_proxy_id,profile_dir,age_days,hidden_rate,metro,proxy_session,link_attempts,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(email) DO UPDATE SET pass=excluded.pass,state=excluded.state,class=excluded.class,session_json=excluded.session_json,
         cookie_at=excluded.cookie_at,last_login_at=excluded.last_login_at,last_ip=excluded.last_ip,review_count=excluded.review_count,
         last_review_at=excluded.last_review_at,city=excluded.city,tz=excluded.tz,locale=excluded.locale,
         sticky_proxy_id=excluded.sticky_proxy_id,profile_dir=excluded.profile_dir,age_days=excluded.age_days,
-        hidden_rate=excluded.hidden_rate,metro=excluded.metro,proxy_session=excluded.proxy_session,updated_at=excluded.updated_at`)
-      .run(row.email, nul(row.pass), nul(row.state), nul(row.class), nul(row.session_json), nul(row.cookie_at), nul(row.last_login_at), nul(row.last_ip), row.review_count, nul(row.last_review_at), nul(row.city), nul(row.tz), nul(row.locale), nul(row.sticky_proxy_id), nul(row.profile_dir), row.age_days, row.hidden_rate, nul(row.metro), nul(row.proxy_session), row.updated_at);
+        hidden_rate=excluded.hidden_rate,metro=excluded.metro,proxy_session=excluded.proxy_session,
+        link_attempts=excluded.link_attempts,updated_at=excluded.updated_at`)
+      .run(row.email, nul(row.pass), nul(row.state), nul(row.class), nul(row.session_json), nul(row.cookie_at), nul(row.last_login_at), nul(row.last_ip), row.review_count, nul(row.last_review_at), nul(row.city), nul(row.tz), nul(row.locale), nul(row.sticky_proxy_id), nul(row.profile_dir), row.age_days, row.hidden_rate, nul(row.metro), nul(row.proxy_session), row.link_attempts, row.updated_at);
     return this.getAccount(row.email);
+  }
+
+  // Magic-link budget lives on the account, not the item: a fresh item must not
+  // reset the ATO guard, and an item exhausting reconMax must not wedge the
+  // account in `valid`. Returns the new count.
+  recordLinkAttempt(email) {
+    this.db.prepare('UPDATE accounts SET link_attempts=link_attempts+1, updated_at=? WHERE email=?').run(now(), String(email));
+    const row = this.db.prepare('SELECT link_attempts FROM accounts WHERE email=?').get(String(email));
+    return Number((row && row.link_attempts) || 0);
+  }
+
+  clearLinkAttempts(email) {
+    try { this.db.prepare('UPDATE accounts SET link_attempts=0, updated_at=? WHERE email=?').run(now(), String(email)); }
+    catch (e) { /* best effort */ }
   }
 
   getAccount(email) {
@@ -899,6 +918,16 @@ class Bridge {
         result_json: null, drift_json: null,
       });
       this.event(id, 'manual', 'RESET', null, { from: cur.state });
+      // An explicit retry-dead is the operator saying "this account is cleared".
+      // It resets the magic-link budget and lifts the needs_email block; seeding
+      // alone never does either.
+      try {
+        this.clearLinkAttempts(cur.account);
+        const acc = this.getAccount(cur.account);
+        if (acc && /needs_email/i.test(String(acc.state || ''))) {
+          this.upsertAccount({ email: cur.account, state: 'new', session: null });
+        }
+      } catch (e) { /* best effort */ }
       return r;
     });
   }

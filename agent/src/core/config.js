@@ -40,7 +40,7 @@ const DEFAULTS = {
     sweepMs: 5000,
     outboxMax: 1000,
   },
-  recon: { concurrency: 1, maxAttempts: 3, loginConcurrency: 1, sessionTtlMs: 1800000, proxyTtlSec: 1800, defaultTz: null, actionWatermark: 4, linkMaxAttempts: 1 },
+  recon: { concurrency: 1, maxAttempts: 3, loginConcurrency: 1, sessionTtlMs: 1800000, proxyTtlSec: 1800, defaultTz: null, actionWatermark: 4, linkMaxAttempts: 2, linkRotateMs: 600000 },
   action: { concurrency: 1, ratePerSec: 0.8, maxAttempts: 4, retryBaseMs: 1500, retryMaxMs: 120000, browserConcurrency: 1, targetCooldownMs: 300000, accountCooldownMs: 86400000, proxyCooldownMs: 750, proxyJitterMs: 750, proxyMaxWaitMs: 5000, guardDeferMs: 21600000, maxDefers: 6 },
   chrome: {
     launchMinMs: 2000,
@@ -200,7 +200,7 @@ const SCHEMA = {
   recon: {
     concurrency: D.num, maxAttempts: D.num, loginConcurrency: D.num,
     sessionTtlMs: D.num, proxyTtlSec: D.num, defaultTz: D.strNull,
-    actionWatermark: D.num, linkMaxAttempts: D.num,
+    actionWatermark: D.num, linkMaxAttempts: D.num, linkRotateMs: D.num,
   },
   action: {
     concurrency: D.num, ratePerSec: D.num, maxAttempts: D.num, retryBaseMs: D.num,

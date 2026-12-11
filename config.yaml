@@ -39,7 +39,8 @@ agent:
     proxyTtlSec: 1800
     defaultTz: null                 # no implicit fallback; account city decides
     actionWatermark: 4              # stop recon when action backlog >= this
-    linkMaxAttempts: 1              # magic link = needs_email, never proxy chase
+    linkMaxAttempts: 2              # magic link = dirty exit: rotate IP up to 2 tries, then needs_email
+    linkRotateMs: 600000            # 10 min backoff between magic-link exit rotations; never trips breaker:recon
   action:
     concurrency: 1
     ratePerSec: 0.8

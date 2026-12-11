@@ -218,10 +218,15 @@ class Seeder {
     if (!opts.dryRun) {
       for (const a of accounts.values()) {
         if (!a.pass) continue;
+        const state = String(a.state || '');
         this.bridge.upsertAccount({
           email: a.email,
           pass: a.pass,
-          state: /dead|banned|closed|removed/i.test(String(a.state || '')) ? a.state : (a.state === 'new' ? 'new' : 'valid'),
+          // Seeding is job loading, not an unlock: a blocked account keeps its
+          // block until an explicit retry-dead/identity action clears it.
+          state: /dead|banned|closed|removed/i.test(state) ? state
+            : /needs_email/i.test(state) ? state
+              : (state === 'new' ? 'new' : 'valid'),
           class: a.class || null,
           session: a.session || null,
           lastLoginAt: a.lastLoginAt || null,

@@ -579,6 +579,264 @@ test('same account cannot be claimed by two workers at once', () => {
   }
 });
 
+test('a magic link rotates within the metro on a long backoff, then needs_email', async () => {
+  const { ReconEngine } = require('../src/engines/recon');
+  const { ProxyPool, parseProxies, parseProxyGeo } = require('../src/state/proxies');
+  const dir = tmpDir('link-rotate');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = false;
+  cfg.recon.linkMaxAttempts = 2;
+  cfg.recon.linkRotateMs = 900000;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const profileDir = path.join(dir, 'profiles', 'rotate');
+  const text = 'A review long enough to satisfy the recon contract and describe a real visit.';
+  const seen = [];
+  // Live pool format: geo + rotating session baked into a static credential.
+  const proxies = new ProxyPool({
+    items: parseProxies([
+      'gw.example:7777:user-country-us-state-new_york-asn-1-session-aaa-lifetime-10:p',
+      'gw.example:7777:user-country-us-state-new_york-asn-1-session-bbb-lifetime-10:p',
+      'gw.example:7777:user-country-us-state-texas-asn-2-session-ccc-lifetime-10:p',
+    ].join('\n')),
+  });
+  const pinned0 = proxies.items[0].key;
+  const adapter = {
+    login: async (opts) => {
+      seen.push(opts.proxy && opts.proxy.key);
+      return { row: { state: 'link' }, browser: null };
+    },
+    close() {},
+  };
+  try {
+    bridge.upsertAccount({
+      email: 'rotate@example.com', pass: 'p', state: 'valid',
+      city: 'New York', tz: 'America/New_York', locale: 'en-US',
+      stickyProxyId: pinned0, profileDir,
+    });
+    bridge.upsertTarget({ alias: 'biz-rot', biz: 'BIZ-ROT', name: 'A', city: 'New York', hoursJson: JSON.stringify({ open: 11, close: 21, days: [0, 1, 2, 3, 4, 5, 6] }), reviewCount: 10 });
+    bridge.seedItems([{ account: 'rotate@example.com', target: 'biz-rot', payload: { alias: 'biz-rot', rating: 5, text } }]);
+    const engine = new ReconEngine({
+      cfg, bridge, adapter, proxies, forensics: null,
+      log: { debug() {}, info() {}, warn() {}, error() {} },
+      offline: false, keepBrowser: false, browserSessions: new Map(),
+    });
+    const itemId = bridge.db.prepare('SELECT id FROM items').get().id;
+    const runTick = async () => {
+      const res = await engine.tick('w');
+      const row = bridge.get(itemId);
+      bridge.db.prepare('UPDATE items SET next_run_at=0 WHERE id=?').run(itemId);
+      return { res, row };
+    };
+
+    const first = await runTick();
+    assert.equal(first.res.state, 'RECON_FAILED', 'a dirty exit must not quarantine the item');
+    assert.equal(first.res.code, 'LINK_ROTATE_RETRY');
+    assert.ok(Number(first.row.next_run_at) - Date.now() >= 900000 - 2000, 'link retry must park on the long backoff');
+    const acc1 = bridge.getAccount('rotate@example.com');
+    assert.equal(acc1.state, 'valid', 'account must stay usable while chasing exits');
+    assert.equal(acc1.link_attempts, 1, 'the budget is counted on the account');
+    assert.equal(acc1.sticky_proxy_id, proxies.items[1].key, 'retry must leave through another in-state exit');
+    assert.equal(parseProxyGeo(proxies.byId(acc1.sticky_proxy_id)).state, 'new york', 'the new exit keeps the two-word metro state');
+    assert.equal(parseProxyGeo(proxies.byId(acc1.sticky_proxy_id)).session, 'bbb');
+
+    const second = await runTick();
+    assert.equal(second.res.code, 'NEEDS_EMAIL', 'budget spent -> stop instead of spinning');
+    assert.equal(bridge.getAccount('rotate@example.com').state, 'needs_email');
+    assert.equal(bridge.getAccount('rotate@example.com').link_attempts, 2);
+    assert.deepEqual(seen, [pinned0, proxies.items[1].key], 'each retry logs in on the exit it was pinned to');
+  } finally { bridge.close(); }
+});
+
+test('a new item cannot reset the account magic-link budget', async () => {
+  const { ReconEngine } = require('../src/engines/recon');
+  const dir = tmpDir('link-budget');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = false;
+  cfg.recon.linkMaxAttempts = 2;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const text = 'A review long enough to satisfy the recon contract and describe a real visit.';
+  let minted = 0;
+  const proxies = {
+    byId: id => ({ key: String(id), host: '10.0.0.1', port: 9000, u: `u-${id}`, kind: 'http', explicit: false }),
+    healthFor: () => ({ alive: true, dead: false, missing: false, until: 0 }),
+    report: () => {},
+    pick: ({ city }) => ({ key: `px-${++minted}`, host: '10.0.0.1', port: 9000, kind: 'http', u: `s-${minted}-city-${String(city).toLowerCase()}` }),
+  };
+  const adapter = { login: async () => ({ row: { state: 'link' }, browser: null }), close() {} };
+  try {
+    bridge.upsertAccount({
+      email: 'budget@example.com', pass: 'p', state: 'valid',
+      city: 'Norfolk', tz: 'America/New_York', locale: 'en-US',
+      stickyProxyId: 'px-0', profileDir: path.join(dir, 'profiles', 'budget'),
+    });
+    const hours = JSON.stringify({ open: 11, close: 21, days: [0, 1, 2, 3, 4, 5, 6] });
+    bridge.upsertTarget({ alias: 'biz-a', biz: 'BIZ-A', name: 'A', city: 'Norfolk', hoursJson: hours, reviewCount: 10 });
+    bridge.upsertTarget({ alias: 'biz-b', biz: 'BIZ-B', name: 'B', city: 'Norfolk', hoursJson: hours, reviewCount: 10 });
+    const engine = new ReconEngine({
+      cfg, bridge, adapter, proxies, forensics: null,
+      log: { debug() {}, info() {}, warn() {}, error() {} },
+      offline: false, keepBrowser: false, browserSessions: new Map(),
+    });
+
+    bridge.seedItems([{ account: 'budget@example.com', target: 'biz-a', payload: { alias: 'biz-a', rating: 5, text } }]);
+    const first = await engine.tick('w');
+    assert.equal(first.code, 'LINK_ROTATE_RETRY');
+    assert.equal(bridge.getAccount('budget@example.com').link_attempts, 1);
+
+    bridge.seedItems([{ account: 'budget@example.com', target: 'biz-b', payload: { alias: 'biz-b', rating: 5, text } }]);
+    const second = await engine.tick('w');
+    assert.equal(second.code, 'NEEDS_EMAIL', 'a fresh item must not grant a fresh budget');
+    assert.equal(bridge.get(second.id).state, 'QUARANTINE');
+    assert.equal(bridge.get(first.id).state, 'RECON_FAILED', 'the first item is not sacrificed either');
+    assert.equal(bridge.getAccount('budget@example.com').state, 'needs_email', 'the account can never stay stuck in valid');
+  } finally { bridge.close(); }
+});
+
+test('a magic link stops when no same-metro exit can be proven', async () => {
+  const { ReconEngine } = require('../src/engines/recon');
+  const cases = [
+    { label: 'explicit-static', byId: id => ({ key: String(id), host: '10.0.0.1', port: 9000, kind: 'http', u: 'u', explicit: true }), pick: () => ({ key: 'px-1', host: '10.0.0.1', port: 9000, kind: 'http', u: 's-1-city-norfolk' }) },
+    { label: 'no-city-suffix', byId: id => ({ key: String(id), host: '10.0.0.1', port: 9000, kind: 'http', u: 'u', explicit: false }), pick: () => ({ key: 'px-1', host: '10.0.0.1', port: 9000, kind: 'http', u: 's-1' }) },
+  ];
+  for (const c of cases) {
+    const dir = tmpDir(`link-nometro-${c.label}`);
+    const cfg = loadConfig({ dataDir: dir });
+    cfg.offline = false;
+    cfg.recon.linkMaxAttempts = 2;
+    const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+    const text = 'A review long enough to satisfy the recon contract and describe a real visit.';
+    const proxies = {
+      byId: c.byId, pick: c.pick, report: () => {},
+      healthFor: () => ({ alive: true, dead: false, missing: false, until: 0 }),
+    };
+    const adapter = { login: async () => ({ row: { state: 'link' }, browser: null }), close() {} };
+    try {
+      bridge.upsertAccount({
+        email: 'nometro@example.com', pass: 'p', state: 'valid',
+        city: 'Norfolk', tz: 'America/New_York', locale: 'en-US',
+        stickyProxyId: 'px-0', profileDir: path.join(dir, 'profiles', 'nometro'),
+      });
+      bridge.upsertTarget({ alias: 'biz-nm', biz: 'BIZ-NM', name: 'N', city: 'Norfolk', hoursJson: JSON.stringify({ open: 11, close: 21, days: [0, 1] }), reviewCount: 10 });
+      bridge.seedItems([{ account: 'nometro@example.com', target: 'biz-nm', payload: { alias: 'biz-nm', rating: 5, text } }]);
+      const engine = new ReconEngine({
+        cfg, bridge, adapter, proxies, forensics: null,
+        log: { debug() {}, info() {}, warn() {}, error() {} },
+        offline: false, keepBrowser: false, browserSessions: new Map(),
+      });
+      const res = await engine.tick('w');
+      assert.equal(res.code, 'NEEDS_EMAIL', `${c.label}: never rotate without a metro guarantee`);
+      const acc = bridge.getAccount('nometro@example.com');
+      assert.equal(acc.state, 'needs_email');
+      assert.equal(acc.sticky_proxy_id, 'px-0', `${c.label}: no unverifiable re-pin`);
+    } finally { bridge.close(); }
+  }
+});
+
+test('LINK_ROTATE_RETRY never feeds the recon breaker', () => {
+  const { Orchestrator } = require('../src/engines/orchestrator');
+  const cfg = loadConfig({ dataDir: tmpDir('link-breaker') });
+  const orchestrator = new Orchestrator({
+    cfg,
+    bridge: { kvGet: () => null, kvSet: () => {} },
+    runtime: {},
+    log: { debug() {}, info() {}, warn() {}, error() {} },
+  });
+  for (let i = 0; i < 30; i++) {
+    orchestrator._record('recon', { state: 'RECON_FAILED', code: 'LINK_ROTATE_RETRY' });
+  }
+  const snap = orchestrator.breakers.recon.snapshot();
+  assert.equal(snap.state, 'CLOSED', 'link chasing must not open the shared recon breaker');
+  assert.equal(snap.samples, 0, 'link chasing must not count as an infrastructure sample');
+  assert.equal(snap.trips, 0);
+});
+
+test('"sending a login link" is classified as a magic link, not noise', () => {
+  const { classifyLoginResponse } = require('../src/browser/loginfarm');
+  assert.equal(classifyLoginResponse({ status: 200, text: 'Sending a login link to your email', js: null }), 'link');
+  assert.equal(classifyLoginResponse({ status: 200, text: 'Sending a magic link', js: null }), 'link');
+  assert.equal(classifyLoginResponse({ status: 200, text: '', js: { require_link: true } }), 'link');
+  assert.equal(classifyLoginResponse({ status: 200, text: 'Unable to log you in', js: null }), 'unable');
+});
+
+test('the magic-link counter lives on the account and survives upserts', () => {
+  const dir = tmpDir('link-counter');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.upsertAccount({ email: 'count@example.com', pass: 'p', state: 'valid', city: 'Norfolk' });
+    assert.equal(bridge.recordLinkAttempt('count@example.com'), 1);
+    assert.equal(bridge.recordLinkAttempt('count@example.com'), 2);
+    bridge.upsertAccount({ email: 'count@example.com', stickyProxyId: 'px-9' });
+    assert.equal(bridge.getAccount('count@example.com').link_attempts, 2, 'routine upserts keep the budget');
+    bridge.clearLinkAttempts('count@example.com');
+    assert.equal(bridge.getAccount('count@example.com').link_attempts, 0);
+  } finally { bridge.close(); }
+});
+
+test('the gateway city slug is shared by pick and the rotation verifier', () => {
+  const { ProxyPool, citySlug, citySuffix, parseProxies, parseProxyGeo } = require('../src/state/proxies');
+  assert.equal(citySlug('New York'), 'new_york');
+  assert.equal(citySuffix('New York'), '-city-new_york');
+  assert.equal(citySuffix('Virginia Beach'), '-city-virginia_beach');
+  assert.equal(citySuffix('Norfolk'), '-city-norfolk');
+  assert.equal(citySuffix(''), '');
+  const pool = new ProxyPool({
+    items: [{ host: 'gw.example', port: 7777, u: 'user', p: 'p', kind: 'http', explicit: false, key: 'gw|http|abc' }],
+  });
+  const px = pool.pick({ city: 'New York', ttl: 60 });
+  assert.ok(px.u.includes('-city-new_york'), 'pick must embed the same slug the verifier checks');
+
+  // Live pool format: geo/session are baked into the static credential.
+  const live = new ProxyPool({
+    items: parseProxies([
+      'gw.example:7777:user-country-us-state-new_york-asn-1-session-aaa-lifetime-10:p',
+      'gw.example:7777:user-country-us-state-new_york-asn-1-session-bbb-lifetime-10:p',
+      'gw.example:7777:user-country-us-state-virginia-asn-1-session-ccc-lifetime-10:p',
+    ].join('\n')),
+  });
+  assert.deepEqual(parseProxyGeo(live.items[0]), { country: 'us', state: 'new york', session: 'aaa' });
+  const next = live.pickSameGeo({ state: 'new york', country: 'us', excludeKey: live.items[0].key });
+  assert.equal(next.key, live.items[1].key, 'same-state rotation must skip the pinned exit and other states');
+  assert.equal(live.pickSameGeo({ state: 'new york', country: 'us', excludeKey: live.items[1].key }).key, live.items[0].key);
+  assert.equal(live.pickSameGeo({ state: 'virginia', country: 'us', excludeKey: live.items[2].key }), null);
+  assert.equal(live.pickSameGeo({ state: null }), null);
+});
+
+test('a normal seed never unlocks a needs_email account', () => {
+  const dir = tmpDir('seed-lock');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.upsertAccount({ email: 'locked@example.com', pass: 'p', state: 'needs_email', city: 'Norfolk', linkAttempts: 2 });
+  } finally { bridge.close(); }
+  const accFile = path.join(dir, 'accounts.txt');
+  fs.writeFileSync(accFile, 'locked@example.com:p\n');
+  const run = runCli(['seed', '--accounts', accFile, '--accounts-only', '--no-legacy', '--limit', '1', '--data', dir, '--json']);
+  assert.equal(run.status, 0, JSON.stringify(run.json && run.json.error));
+  const check = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const acc = check.getAccount('locked@example.com');
+    assert.equal(acc.state, 'needs_email', 'job loading must not bypass the block');
+    assert.equal(acc.link_attempts, 2, 'the magic-link budget survives a normal seed');
+  } finally { check.close(); }
+});
+
+test('retry-dead is the explicit unlock for a needs_email account', () => {
+  const dir = tmpDir('unlock');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.upsertAccount({ email: 'unlock@example.com', pass: 'p', state: 'needs_email', linkAttempts: 2 });
+    bridge.upsertTarget({ alias: 'biz-u', biz: 'BIZ-U', name: 'U', city: 'Norfolk', hoursJson: JSON.stringify({ open: 11, close: 21, days: [0, 1] }), reviewCount: 1 });
+    bridge.seedItems([{ account: 'unlock@example.com', target: 'biz-u', payload: { alias: 'biz-u', rating: 5, text: 'A review long enough to satisfy the recon contract.' } }]);
+    const item = bridge.db.prepare('SELECT id FROM items').get();
+    bridge.claim('recon', 'w');
+    bridge.failRecon(item.id, { code: 'NEEDS_EMAIL', message: 'link', quarantine: true });
+    bridge.reset(item.id);
+    const acc = bridge.getAccount('unlock@example.com');
+    assert.equal(acc.state, 'new', 'explicit retry-dead lifts the block');
+    assert.equal(acc.link_attempts, 0, 'and starts a fresh magic-link budget');
+    assert.equal(bridge.get(item.id).state, 'NEW');
+  } finally { bridge.close(); }
+});
+
 test('magic links mark the account needs_email and quarantine the item', async () => {
   const dir = tmpDir('linkcap');
   seed(dir, 1);
@@ -2809,7 +3067,7 @@ test('a review_share redirect with a foreign biz still fails loud', () => {
   assert.equal(err.meta.submitAttempt.navigatedTo, submitAttempt.navigatedTo);
 });
 
-test('magic-link and challenge logins stop on the pinned exit instead of rotating proxies', async () => {
+test('magic-link stops on the pinned exit when no alternate exit exists', async () => {
   const { ReconEngine } = require('../src/engines/recon');
   const dir = tmpDir('ato-guard');
   const cfg = loadConfig({ dataDir: dir });

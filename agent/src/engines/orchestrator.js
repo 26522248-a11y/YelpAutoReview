@@ -71,7 +71,7 @@ class Orchestrator {
       || (kind === 'action' && ((res.state === 'ACTION_DONE' && (!res.code || res.code === 'OK')) || (res.simulated && !res.code)));
     // Session/auth lifecycle events are not infrastructure failures; they must
     // not accumulate toward an OPEN breaker.
-    if (!['SESSION_EXPIRED', 'AUTH_INVALID', 'NEEDS_EMAIL', 'CHALLENGE_BLOCKED', 'PAGE_LOAD_INCOMPLETE'].includes(String(res.code || ''))) {
+    if (!['SESSION_EXPIRED', 'AUTH_INVALID', 'NEEDS_EMAIL', 'CHALLENGE_BLOCKED', 'PAGE_LOAD_INCOMPLETE', 'LINK_ROTATE_RETRY'].includes(String(res.code || ''))) {
       this.breakers[kind].record(ok, res.code || (ok ? 'OK' : 'UNKNOWN_ERROR'));
       this._persistBreakers();
     }

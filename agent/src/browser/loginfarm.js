@@ -385,6 +385,20 @@ async function checkProfileSession(B, o = {}) {
   }
 }
 
+// Pure response classification so the "sending a login link" screen is testable
+// and always maps to `link` (a dirty-exit signal), never to ignorable noise.
+function classifyLoginResponse({ status, text, js }) {
+  if (status === 429) return 'r429';
+  if (status === 403 || status === 407) return 'block';
+  if (js && js.success === true) return 'ok';
+  if (/has been closed/i.test(text)) return 'closed';
+  if (js && js.error_fields && js.error_fields.indexOf('password') >= 0 && /incorrect/i.test(text)) return 'badpass';
+  if (/unable to log you in/i.test(text)) return 'unable';
+  if (/sending a (login|magic) link/i.test(text)) return 'link';
+  if ((js && (js.require_link || js.magic_link)) || /login link|magic link/i.test(text)) return 'link';
+  return 'fail';
+}
+
 async function parseLogin(B, lane, cred, o) {
   const csrf = o.csrf;
   const t0 = Date.now();
@@ -408,15 +422,7 @@ async function parseLogin(B, lane, cred, o) {
   let js = null; try { js = JSON.parse(r.body || 'null'); } catch (e) {}
   const text = (js && (js.errors || []).join(' ')) || (r.body || '');
   const out = { status: r.status, body: text.slice(0, 180), tokLen: tok.length, tokMs, postMs };
-  if (r.status === 429) return { ...out, state: 'r429' };
-  if (r.status === 403 || r.status === 407) return { ...out, state: 'block' };
-  if (js && js.success === true) return { ...out, state: 'ok' };
-  if (/has been closed/i.test(text)) return { ...out, state: 'closed' };
-  if (js && js.error_fields && js.error_fields.indexOf('password') >= 0 && /incorrect/i.test(text)) return { ...out, state: 'badpass' };
-  if (/unable to log you in/i.test(text)) return { ...out, state: 'unable' };
-  if (/sending a (login|magic) link/i.test(text)) return { ...out, state: 'noise' };
-  if ((js && (js.require_link || js.magic_link)) || /login link|magic link/i.test(text)) return { ...out, state: 'link' };
-  return { ...out, state: 'fail' };
+  return { ...out, state: classifyLoginResponse({ status: r.status, text, js }) };
 }
 
 // accounts: [{email,pass}] — gọi tuần tự trên từng lane, song song giữa các lane.
@@ -550,4 +556,4 @@ async function createInPage(B, lane, payload) {
   return { status: o.s || 0, text: String(o.b || '') };
 }
 
-module.exports = { loginFarm, openBrowser, createInPage, captureSession, setupTab, hydrate, arm, mint, csrfOf, checkProfileSession, PROFILE_IN_PAGE, DEFAULT_POST };
+module.exports = { loginFarm, openBrowser, createInPage, captureSession, setupTab, hydrate, arm, mint, csrfOf, checkProfileSession, classifyLoginResponse, PROFILE_IN_PAGE, DEFAULT_POST };
