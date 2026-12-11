@@ -233,7 +233,7 @@ test('run --dry-run plans from the DB and never touches the adapter', () => {
   assert.equal(dry.json.data.action.simulated, 0, 'a plan run must not run the action engine');
   assert.equal(dry.json.data.plan.length, 1, 'the NEW item is planned for recon');
   assert.deepEqual(Object.keys(dry.json.data.plan[0]).sort(),
-    ['account', 'alias', 'blockReason', 'itemId', 'metro', 'pinnedProxy', 'policyPass', 'rating', 'stage', 'textLen'].sort());
+    ['account', 'alias', 'blockReason', 'itemId', 'metro', 'pinnedProxy', 'policyPass', 'rating', 'softWarnings', 'stage', 'textLen'].sort());
   assert.equal(dry.json.data.plan[0].policyPass, true);
   const mid = runCli(['status', '--data', dir, '--json']);
   assert.equal(mid.json.data.counts.NEW, 1, 'a plan run must not claim or mutate the item');
@@ -1524,11 +1524,13 @@ test('seed refuses un-enriched targets and unpinned accounts', () => {
   assert.ok(res.json.data.skipped.geoUnpinned >= 1, 'account without city/tz/sticky proxy must be skipped');
 });
 
-test('seed pairs only same-area accounts and samples inside target hours', () => {
+test('seed prefers same metro, allows one cross-metro pair, and keeps the account geo', () => {
   const dir = tmpDir('seed-pair');
-  const files = fixture(dir, 3);
-  pinDir(dir, 3);
-  // One target in a different metro: it must not receive a San Francisco account.
+  const files = fixture(dir, 4);
+  pinDir(dir, 4);
+  // Three same-metro jobs plus one New York job; the 4th account is free for it.
+  fs.writeFileSync(files.targets, [1, 2, 3].map(i => `biz-${i}|1|5|This is a unique review number ${i} with enough words to pass the minimum length check easily.`).join('\n') + '\n');
+  // One target in a different metro: allowed as a soft cross-metro pairing.
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
   try {
     bridge.upsertTarget({
@@ -1540,19 +1542,22 @@ test('seed pairs only same-area accounts and samples inside target hours', () =>
 
   const res = runCli(['seed', '--accounts', files.accounts, '--targets', files.targets, '--no-legacy', '--no-auto-enrich', '--all', '--data', dir, '--json']);
   assert.equal(res.status, 0, res.stdout + res.stderr);
-  assert.equal(res.json.data.items, 3, 'only the three SF pairs are possible');
+  assert.equal(res.json.data.items, 4, 'three same-metro pairs plus one cross-metro pair');
 
   const b2 = new Bridge(path.join(dir, 'bridge.db'), {});
   try {
     const rows = b2.db.prepare("SELECT target, account, payload_json FROM items WHERE state='NEW'").all();
-    assert.equal(rows.length, 3);
-    assert.ok(rows.every(r => r.target !== 'biz-ny'), 'cross-metro pairing must be refused');
-    for (const r of rows) {
-      const p = JSON.parse(r.payload_json);
-      assert.equal(p.tz, 'America/Los_Angeles');
-      assert.equal(p.city, 'San Francisco');
-      assert.equal(p.timeVisited, undefined, 'timeVisited is sampled at action time, not seed time');
-    }
+    assert.equal(rows.length, 4);
+    const cross = rows.filter(r => r.target === 'biz-ny');
+    assert.equal(cross.length, 1, 'a cross-metro target is allowed once');
+    const p = JSON.parse(cross[0].payload_json);
+    assert.ok(p.softWarnings.includes('cross_metro'));
+    assert.equal(p.city, 'San Francisco', 'the account keeps its home city');
+    assert.equal(p.tz, 'America/Los_Angeles', 'the account keeps its home timezone');
+    assert.equal(b2.getAccount(cross[0].account).sticky_proxy_id, '127.0.0.1:9000', 'the pinned exit never follows the business city');
+    const same = rows.filter(r => r.target !== 'biz-ny');
+    assert.ok(same.every(r => JSON.parse(r.payload_json).city === 'San Francisco'));
+    assert.ok(same.every(r => !JSON.parse(r.payload_json).softWarnings.includes('cross_metro')));
   } finally { b2.close(); }
 });
 
@@ -1640,18 +1645,18 @@ test('seed and action read one cooldown policy (no 24h/5min drift)', async () =>
     bridge.upsertAccount({
       email: 'p@example.com', pass: 'x', state: 'valid', city: 'San Francisco',
       tz: 'America/Los_Angeles', stickyProxyId: '127.0.0.1:9000',
-      lastReviewAt: Date.now() - 30 * 3600e3,
+      lastReviewAt: Date.now() - 10 * 3600e3,
     });
     bridge.upsertTarget({
       alias: 'biz-p', biz: 'BIZ', name: 'P', city: 'San Francisco',
       hoursJson: JSON.stringify({ open: 11, close: 21, days: [0, 1, 2, 3, 4, 5, 6] }), reviewCount: 80,
     });
-    bridge.db.prepare('UPDATE targets SET last_action_at=? WHERE alias=?').run(Date.now() - 20 * 3600e3, 'biz-p');
+    bridge.db.prepare('UPDATE targets SET last_action_at=? WHERE alias=?').run(Date.now() - 8 * 3600e3, 'biz-p');
 
     const accWait = policy.accountCooldownWait({ cfg, account: bridge.getAccount('p@example.com') });
-    assert.ok(accWait > 0, 'a 30h-old account is still inside the 48-96h policy window');
+    assert.ok(accWait > 0, 'a 10h-old account is still inside the 18-36h policy window');
     const tWait = policy.targetCooldownWait({ cfg, target: bridge.getTarget('biz-p'), alias: 'biz-p' });
-    assert.ok(tWait > 0, 'a 20h-old medium target is still inside the 24-36h tier');
+    assert.ok(tWait > 0, 'an 8h-old medium target is still inside the 12-24h tier');
 
     const seeded = new Seeder({ cfg, bridge, log: noop }).plan({
       fromLegacy: false, onlyTargets: true, inlineTargets: [inlineTarget('biz-p', text)], limit: 1,
@@ -1666,6 +1671,69 @@ test('seed and action read one cooldown policy (no 24h/5min drift)', async () =>
     assert.equal(pace.skip, true, 'action must refuse the same window seed refused');
     assert.ok(['ACCOUNT_COOLDOWN', 'TARGET_COOLDOWN'].includes(pace.reason), 'unexpected reason ' + pace.reason);
   } finally { bridge.close(); }
+});
+
+test('policy thresholds: weekly cap, tiered target gap, graph caps, 72h lockstep', () => {
+  const policy = require('../src/core/policy');
+  const { CoReviewGraph } = require('../src/analytics/graph');
+  const dir = tmpDir('policy-thresholds');
+  const cfg = loadConfig({ dataDir: dir });
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const noop = { debug() {}, info() {}, warn() {}, error() {} };
+  try {
+    // 3 ACTION_DONE in the last 7 days block the account until the oldest ages out.
+    bridge.upsertAccount({ email: 'w@example.com', pass: 'x', state: 'valid' });
+    for (let i = 0; i < 3; i++) {
+      bridge.seedItems([{ account: 'w@example.com', target: `biz-w${i}`, payload: { text: 'x'.repeat(40) } }]);
+    }
+    for (const r of bridge.db.prepare('SELECT id FROM items').all()) {
+      bridge.db.prepare("UPDATE items SET state='ACTION_DONE', updated_at=? WHERE id=?").run(Date.now() - 3600e3, r.id);
+    }
+    assert.ok(policy.accountWeeklyWait({ bridge, email: 'w@example.com', cap: 3 }) > 6 * 86400e3);
+    assert.equal(policy.accountWeeklyWait({ bridge, email: 'w@example.com', cap: 4 }), 0);
+
+    const seedCfg = cfg.seed;
+    const range = (rc) => [policy.targetGapHours(seedCfg, rc, `t:${rc}`)];
+    assert.ok(range(12)[0] >= 24 && range(12)[0] <= 48);
+    assert.ok(range(80)[0] >= 12 && range(80)[0] <= 24);
+    assert.ok(range(400)[0] >= 6 && range(400)[0] <= 12);
+
+    assert.equal(cfg.seed.lockstepDays, 3, 'lockstep window is 72h');
+    assert.equal(cfg.graph.maxSharedSmall, 2);
+    const graph = new CoReviewGraph({ bridge, cfg, log: noop });
+    assert.equal(graph.admit('x@y.z', 'biz-big', { reviewCount: 150 }).skipped, 'large_target');
+    assert.equal(graph.admit('x@y.z', 'biz-small', { reviewCount: 20 }).wouldBlock, false);
+
+    // Same account pair moving together inside 72h is blocked; outside is allowed.
+    bridge.upsertTarget({ alias: 'lt-1', biz: 'B1', name: '1' });
+    bridge.upsertTarget({ alias: 'lt-2', biz: 'B2', name: '2' });
+    bridge.seedItems([
+      { account: 'a@x.com', target: 'lt-1', payload: { text: 'x'.repeat(40) } },
+      { account: 'b@x.com', target: 'lt-1', payload: { text: 'y'.repeat(40) } },
+      { account: 'b@x.com', target: 'lt-2', payload: { text: 'z'.repeat(40) } },
+    ]);
+    bridge.db.prepare("UPDATE items SET state='ACTION_DONE', updated_at=? WHERE target='lt-2'").run(Date.now() - 48 * 3600e3);
+    bridge.db.prepare("UPDATE items SET state='ACTION_DONE', updated_at=? WHERE account='a@x.com' AND target='lt-1'").run(Date.now() - 3600e3);
+    bridge.db.prepare("UPDATE items SET state='ACTION_DONE', updated_at=? WHERE account='b@x.com' AND target='lt-1'").run(Date.now() - 1800e3);
+    const { Seeder } = require('../src/state/seed');
+    const seeder = new Seeder({ cfg, bridge, log: noop });
+    assert.equal(seeder._lockstepBlocked('a@x.com', 'lt-2', cfg.seed.lockstepDays), true);
+    assert.equal(seeder._lockstepBlocked('a@x.com', 'lt-2', 1), false, '96h apart is outside a 72h window');
+  } finally { bridge.close(); }
+});
+
+test('cross-metro is a warning, not an action blocker', () => {
+  const policy = require('../src/core/policy');
+  const cfg = loadConfig({ dataDir: tmpDir('cross-preflight') });
+  const v = policy.preflight({
+    cfg,
+    account: { email: 'c@x.com', state: 'valid', city: 'San Francisco', tz: 'America/Los_Angeles', sticky_proxy_id: 'p:1' },
+    target: { biz: 'B', city: 'New York', hours_json: null },
+    alias: 'biz-ny', text: 'x'.repeat(40), nowMs: Date.now(),
+  });
+  assert.equal(v.ok, true, 'action must not re-block an item the seeder allowed');
+  assert.ok(v.warnings.includes('cross_metro'));
+  assert.ok(v.warnings.includes('missing_hours'));
 });
 
 test('the shadow guard and the defer loop are gone', () => {
@@ -1939,7 +2007,7 @@ test('browser session handle is closed when the action is paced or blocked', asy
     assert.equal(closed, 1, 'pace skip must close the pre-opened browser');
     assert.equal(sessions.size, 0, 'registry must not retain a closed handle');
 
-    engine._pace = realPace;
+    engine._pace = async () => ({ skip: false, blocked: { code: 'NO_ACCOUNT', message: 'static block' } });
     const blocked = mk('blocked');
     sessions.set(blocked.account, { close() { closed++; } });
     const r2 = await engine.tick('w');
@@ -1969,6 +2037,184 @@ test('seed --alias/--text runs a one-line job without a targets file', () => {
     assert.equal(row.target, 'biz-one');
     assert.equal(row.state, 'NEW');
   } finally { check.close(); }
+});
+
+test('seed accepts a biz-only target and flags the missing hours', () => {
+  const { Seeder, inlineTarget } = require('../src/state/seed');
+  const dir = tmpDir('seed-soft-hours');
+  const cfg = loadConfig({ dataDir: dir });
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const noop = { debug() {}, info() {}, warn() {}, error() {} };
+  const text = 'This review is long enough to pass the minimum length requirement and describe a real visit.';
+  try {
+    bridge.upsertAccount({ email: 'h@example.com', pass: 'x', state: 'valid', city: 'Norfolk', tz: 'America/New_York', stickyProxyId: '1.2.3.4:1' });
+    bridge.upsertTarget({ alias: 'biz-h', biz: 'BIZ-H', name: 'H', city: 'Norfolk', reviewCount: 10 });
+    const plan = new Seeder({ cfg, bridge, log: noop }).plan({ fromLegacy: false, onlyTargets: true, inlineTargets: [inlineTarget('biz-h', text)], limit: 1 });
+    assert.equal(plan.items, 1, 'hours_json is no longer a hard requirement');
+    const payload = JSON.parse(bridge.db.prepare('SELECT payload_json FROM items').get().payload_json);
+    assert.ok(payload.softWarnings.includes('missing_hours'));
+  } finally { bridge.close(); }
+});
+
+test('enrich falls back to the public GQL when /biz is blocked and Fusion is off', async () => {
+  const { Observer } = require('../src/engines/observer');
+  const dir = tmpDir('enrich-gql');
+  const cfg = loadConfig({ dataDir: dir });
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const noop = { debug() {}, info() {}, warn() {}, error() {} };
+  try {
+    const obs = new Observer({ cfg, bridge, log: noop, adapter: {}, proxies: null });
+    obs._ctx = () => ({ proxy_url: 'direct://', cookies: [], proxy: () => null });
+    obs._html = async () => ({ status: 403, text: 'captcha-delivery' });
+    obs._fusionBusiness = async () => null;
+    obs._gqlBusiness = async () => ({ biz: 'BIZ-GQL', name: 'G', city: 'Norfolk', reviewCount: 42, source: 'gql' });
+    const row = await obs.enrichTarget('biz-gql');
+    assert.equal(row.city, 'Norfolk');
+    assert.equal(row.biz, 'BIZ-GQL');
+    assert.equal(row.reviewCount, 42);
+    assert.equal(row.complete, true, 'hours are optional at enrich time');
+    assert.equal(bridge.getTarget('biz-gql').city, 'Norfolk');
+  } finally { bridge.close(); }
+});
+
+test('action backfills hours from the business page and keeps the visit inside them', async () => {
+  const { ActionEngine } = require('../src/engines/action');
+  const dir = tmpDir('visit-dom-hours');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 60000, leaseActionMs: 60000 });
+  const noop = { debug() {}, info() {}, warn() {}, error() {} };
+  const text = 'This review is long enough to pass the minimum length requirement and describe a real visit.';
+  try {
+    bridge.upsertAccount({ email: 'dom@example.com', pass: 'x', state: 'valid', city: 'Norfolk', tz: 'America/New_York', stickyProxyId: '1.2.3.4:1' });
+    bridge.upsertTarget({ alias: 'biz-dom', biz: 'BIZ-DOM', name: 'D', city: 'Norfolk', reviewCount: 5 });
+    bridge.seedItems([{ account: 'dom@example.com', target: 'biz-dom', payload: { alias: 'biz-dom', rating: 5, text } }]);
+    const it = bridge.claim('recon', 'setup');
+    bridge.passRecon(it.id, {
+      session: { proxy_url: 'direct://', user_agent: 'ua', cookies: [{ name: 'zss', value: 'x' }], created_at: Date.now(), expires_at: Date.now() + 600000, tz: 'America/New_York' },
+      facts: { alias: 'biz-dom', biz: 'BIZ-DOM', rating: 5, text },
+    });
+    const engine = new ActionEngine({
+      cfg, bridge, proxies: null, forensics: null, log: noop, offline: true,
+      adapter: {
+        create: async (ctx, job) => {
+          if (job.resolveVisit) job.resolveVisit('10 AM - 2 PM');
+          return { status: 200, verdict: 'created', encid: 'ENC-DOM', shape: {}, journey: { hours: '10 AM - 2 PM' } };
+        },
+        close() {},
+      },
+    });
+    const res = await engine.tick('w');
+    assert.equal(res.state, 'ACTION_DONE');
+    const saved = JSON.parse(bridge.get(it.id).result_json);
+    const hour = new Date(Number(saved.timeVisited) * 1000).getUTCHours();
+    assert.ok(hour >= 10 && hour <= 13, `visit hour ${hour} outside the DOM window 10-14`);
+    const backfilled = JSON.parse(bridge.getTarget('biz-dom').hours_json);
+    assert.equal(backfilled.open, 10);
+    assert.equal(backfilled.close, 14);
+    const actionSrc = fs.readFileSync(path.join(ROOT, 'agent', 'src', 'engines', 'action.js'), 'utf8');
+    assert.ok(!/\.readHours\s*\(/.test(actionSrc), 'no separate browser/hours probe may exist');
+  } finally { bridge.close(); }
+});
+
+test('action falls back to 11:00-20:00 when hours are unknown everywhere', async () => {
+  const { ActionEngine } = require('../src/engines/action');
+  const dir = tmpDir('visit-default-hours');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 60000, leaseActionMs: 60000 });
+  const noop = { debug() {}, info() {}, warn() {}, error() {} };
+  const text = 'This review is long enough to pass the minimum length requirement and describe a real visit.';
+  try {
+    bridge.upsertAccount({ email: 'def@example.com', pass: 'x', state: 'valid', city: 'Norfolk', tz: 'America/New_York', stickyProxyId: '1.2.3.4:1' });
+    bridge.upsertTarget({ alias: 'biz-def', biz: 'BIZ-DEF', name: 'D', city: 'Norfolk', reviewCount: 5 });
+    bridge.seedItems([{ account: 'def@example.com', target: 'biz-def', payload: { alias: 'biz-def', rating: 5, text } }]);
+    const it = bridge.claim('recon', 'setup');
+    bridge.passRecon(it.id, {
+      session: { proxy_url: 'direct://', user_agent: 'ua', cookies: [{ name: 'zss', value: 'x' }], created_at: Date.now(), expires_at: Date.now() + 600000, tz: 'America/New_York' },
+      facts: { alias: 'biz-def', biz: 'BIZ-DEF', rating: 5, text },
+    });
+    const engine = new ActionEngine({
+      cfg, bridge, proxies: null, forensics: null, log: noop, offline: true,
+      adapter: { create: async () => ({ status: 200, verdict: 'created', encid: 'ENC-DEF', shape: {} }), close() {} },
+    });
+    const res = await engine.tick('w');
+    assert.equal(res.state, 'ACTION_DONE');
+    const hour = new Date(Number(JSON.parse(bridge.get(it.id).result_json).timeVisited) * 1000).getUTCHours();
+    assert.ok(hour >= 11 && hour <= 19, `visit hour ${hour} outside the 11-20 fallback`);
+  } finally { bridge.close(); }
+});
+
+test('exit geo refuses a different region even when the timezone matches', async () => {
+  const { createExitGeo } = require('../src/net/exitGeo');
+  const cfg = loadConfig({ dataDir: tmpDir('exitgeo-unit') });
+  const noop = { debug() {}, info() {}, warn() {}, error() {} };
+  const florida = createExitGeo({
+    cfg, offline: false, log: noop,
+    lookup: async () => ({ country: 'US', region: 'Florida', timezone: 'America/New_York' }),
+  });
+  try {
+    assert.equal(await florida.verify({ key: 'px-fl' }, { state: 'VA', tz: 'America/New_York' }), false,
+      'Matching tz must not let a Florida exit pass as Virginia');
+  } finally { florida.close(); }
+  const noRegion = createExitGeo({
+    cfg, offline: false, log: noop,
+    lookup: async () => ({ country: 'US', region: null, timezone: 'America/New_York' }),
+  });
+  try {
+    assert.equal(await noRegion.verify({ key: 'px-nr' }, { state: 'VA', tz: 'America/New_York' }), true,
+      'tz is the fallback only when region is missing');
+  } finally { noRegion.close(); }
+});
+
+test('magic-link rotation verifies exit geo for a country-only pool', async () => {
+  const { ReconEngine } = require('../src/engines/recon');
+  const text = 'A review long enough to satisfy the recon contract and describe a real visit.';
+  const run = async (geoOk) => {
+    const dir = tmpDir(`link-geo-${geoOk ? 'ok' : 'bad'}`);
+    const cfg = loadConfig({ dataDir: dir });
+    cfg.offline = false;
+    cfg.recon.linkMaxAttempts = 2;
+    const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+    const current = { key: 'px0', host: '10.0.0.1', port: 9000, kind: 'http', u: 'user-country-us-session-a', explicit: true };
+    const candidate = { key: 'px1', host: '10.0.0.1', port: 9000, kind: 'http', u: 'user-country-us-session-b', explicit: true };
+    let verified = 0;
+    const proxies = {
+      byId: id => (String(id) === 'px0' ? current : candidate),
+      healthFor: () => ({ alive: true, dead: false, missing: false, until: 0 }),
+      report: () => {},
+      pickByCountry: () => candidate,
+      pickSameGeo: () => null,
+      pick: () => null,
+    };
+    const exitGeo = { verify: async (px, want) => { verified++; assert.equal(want.state, 'VA'); return geoOk; } };
+    const adapter = { login: async () => ({ row: { state: 'link' }, browser: null }), close() {} };
+    try {
+      bridge.upsertAccount({ email: 'geo@example.com', pass: 'p', state: 'valid', city: 'Norfolk', tz: 'America/New_York', locale: 'en-US', stickyProxyId: 'px0' });
+      bridge.upsertTarget({ alias: 'biz-geo', biz: 'BIZ-GEO', name: 'G', city: 'Norfolk', hoursJson: JSON.stringify({ open: 11, close: 21, days: [0, 1, 2, 3, 4, 5, 6] }), reviewCount: 10 });
+      bridge.seedItems([{ account: 'geo@example.com', target: 'biz-geo', payload: { alias: 'biz-geo', rating: 5, text } }]);
+      const engine = new ReconEngine({
+        cfg, bridge, adapter, proxies, forensics: null, exitGeo,
+        log: { debug() {}, info() {}, warn() {}, error() {} },
+        offline: false, keepBrowser: false, browserSessions: new Map(),
+      });
+      const res = await engine.tick('w');
+      const acc = bridge.getAccount('geo@example.com');
+      if (geoOk) {
+        assert.equal(res.code, 'LINK_ROTATE_RETRY');
+        assert.equal(verified, 1);
+        assert.equal(acc.sticky_proxy_id, 'px1', 'verified exit is pinned');
+        assert.equal(acc.state, 'valid');
+      } else {
+        assert.equal(res.code, 'NEEDS_EMAIL');
+        assert.equal(verified, 1);
+        assert.equal(acc.sticky_proxy_id, 'px0', 'unverified exit is never pinned');
+        assert.equal(acc.state, 'needs_email');
+      }
+    } finally { bridge.close(); }
+  };
+  await run(true);
+  await run(false);
 });
 
 test('timeVisited is sampled at action time and saved in result_json', async () => {
@@ -3235,24 +3481,24 @@ test('metro drives timezone/locale and a metro change is refused as geo-jumping'
   } finally { bridge.close(); }
 });
 
-test('account ranking prefers real history and cooldowns are 48-96h with jitter', () => {
+test('account ranking prefers real history and cooldowns are 18-36h with jitter', () => {
   const { jitterHours, accountGapHours, targetGapHours } = require('../src/state/seed');
-  const cfg = { accountCooldownMinH: 48, accountCooldownMaxH: 96 };
+  const cfg = { accountCooldownMinH: 18, accountCooldownMaxH: 36 };
   for (const email of ['a@x.com', 'b@x.com', 'c@x.com']) {
     const h = accountGapHours(cfg, email);
-    assert.ok(h >= 48 && h <= 96, `cooldown ${h} outside 48-96h`);
+    assert.ok(h >= 18 && h <= 36, `cooldown ${h} outside 18-36h`);
   }
-  assert.equal(jitterHours([48, 72], 'same'), jitterHours([48, 72], 'same'));
-  assert.notEqual(jitterHours([48, 72], 'a'), jitterHours([48, 72], 'b'));
+  assert.equal(jitterHours([24, 48], 'same'), jitterHours([24, 48], 'same'));
+  assert.notEqual(jitterHours([24, 48], 'a'), jitterHours([24, 48], 'b'));
 
   const seedCfg = {
     targetSmallMax: 30, targetMediumMax: 150,
-    targetSmallH: [48, 72], targetMediumH: [24, 36], targetLargeH: [12, 24], targetDefaultH: [48, 72],
+    targetSmallH: [24, 48], targetMediumH: [12, 24], targetLargeH: [6, 12], targetDefaultH: [24, 48],
   };
-  assert.ok(targetGapHours(seedCfg, 12, 't1') >= 48 && targetGapHours(seedCfg, 12, 't1') <= 72);
-  assert.ok(targetGapHours(seedCfg, 80, 't2') >= 24 && targetGapHours(seedCfg, 80, 't2') <= 36);
-  assert.ok(targetGapHours(seedCfg, 400, 't3') >= 12 && targetGapHours(seedCfg, 400, 't3') <= 24);
-  assert.ok(targetGapHours(seedCfg, null, 't4') >= 48, 'unknown size falls back to the safe 48h+ tier');
+  assert.ok(targetGapHours(seedCfg, 12, 't1') >= 24 && targetGapHours(seedCfg, 12, 't1') <= 48);
+  assert.ok(targetGapHours(seedCfg, 80, 't2') >= 12 && targetGapHours(seedCfg, 80, 't2') <= 24);
+  assert.ok(targetGapHours(seedCfg, 400, 't3') >= 6 && targetGapHours(seedCfg, 400, 't3') <= 12);
+  assert.ok(targetGapHours(seedCfg, null, 't4') >= 24, 'unknown size falls back to the 24h+ tier');
 });
 
 test('seed blocks a co-review near-biclique and a lockstep pair', async () => {

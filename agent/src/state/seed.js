@@ -141,6 +141,20 @@ class Seeder {
     return result;
   }
 
+  // Cross-metro budget: one completed out-of-metro review per account. Unknown
+  // account state counts as used so an unprovable geo can never go cross.
+  _crossMetroDone(email) {
+    const acc = this.bridge.getAccount(email);
+    const home = policy.metroState(acc && acc.city);
+    if (!home) return 1;
+    try {
+      const rows = this.bridge.db.prepare(
+        "SELECT t.city AS city FROM items i JOIN targets t ON t.alias=i.target WHERE i.account=? AND i.state='ACTION_DONE'",
+      ).all(String(email));
+      return rows.filter(r => { const st = policy.metroState(r.city); return st && st !== home; }).length;
+    } catch (e) { return 1; }
+  }
+
   // Same pair of accounts on two different businesses inside the lockstep
   // window is the "moved together" signature.
   _lockstepBlocked(account, alias, days) {
@@ -259,7 +273,7 @@ class Seeder {
       if (!a.email || !a.pass) continue;
       if (policy.BLOCKED_STATE.test(String(a.state || ''))) continue;
       // Same cooldown function the action engine calls; no second threshold.
-      if (policy.accountCooldownWait({ cfg: this.cfg, account: a, nowMs: now() }) > 0) { skipped.cooldown++; continue; }
+      if (policy.accountCooldownWait({ cfg: this.cfg, account: a, nowMs: now(), bridge: this.bridge }) > 0) { skipped.cooldown++; continue; }
       if (!a.city || !a.tz || !a.sticky_proxy_id) { skipped.geoUnpinned++; continue; }
       pool.push(a);
     }
@@ -299,10 +313,13 @@ class Seeder {
     const assignedTexts = new Set();
     let textPool = 0;
 
+    const allowCross = this.seedCfg.allowCrossMetro !== false;
+    const crossDone = new Map();
+    for (const a of pool) crossDone.set(a.email, this._crossMetroDone(a.email));
+
     for (const q of live) {
       const meta = targets.get(q.alias) || null;
-      const hours = meta ? parseHours(meta.hours_json) : null;
-      if (!meta || !meta.biz || !meta.city || !hours) { skipped.notEnriched += Math.max(1, Number(q.need || 1)); continue; }
+      if (!meta || !meta.biz) { skipped.notEnriched += Math.max(1, Number(q.need || 1)); continue; }
 
       const done = Math.max(Number(q.done) || 0, bridgeDone.get(q.alias) || 0);
       const left = Math.max(0, Number(q.need || 1) - done);
@@ -318,34 +335,48 @@ class Seeder {
       textPool += texts.length;
       if (!texts.length) { skipped.noText += left; continue; }
 
-      const candidates = pool.filter(a => (
-        !assignedAccounts.has(a.email)
-        && !usedAccounts.has(`${q.alias}\u0000${a.email}`)
-        && !reviewed.has(`${q.alias}\u0000${a.email}`)
-        && sameArea(a.city, meta.city)
-      ));
-      if (!candidates.length) {
-        const geo = pool.filter(a => !sameArea(a.city, meta.city)).length;
-        skipped.cityMismatch += geo ? 1 : 0;
+      // Geo is a preference, not a wall: metro first, then same state, then
+      // cross-metro. Cross-metro is allowed once per account when enabled; the
+      // account keeps its own pinned IP/timezone, never the business city.
+      const rankedCandidates = pool
+        .filter(a => (
+          !assignedAccounts.has(a.email)
+          && !usedAccounts.has(`${q.alias}\u0000${a.email}`)
+          && !reviewed.has(`${q.alias}\u0000${a.email}`)
+        ))
+        .map(a => {
+          const rank = !meta.city ? 2 : (sameArea(a.city, meta.city) ? 0 : (policy.sameState(a.city, meta.city) ? 1 : 2));
+          return { a, rank };
+        })
+        .filter(({ a, rank }) => rank < 2 || (allowCross && !assignedAccounts.has(a.email) && (crossDone.get(a.email) || 0) < 1))
+        .sort((x, y) => x.rank - y.rank);
+      if (!rankedCandidates.length) {
+        if (!allowCross && pool.length) skipped.cityMismatch += 1;
         skipped.noAccount += left;
         continue;
       }
       touchedTargets.add(q.alias);
 
-      const take = Math.min(left, texts.length, candidates.length);
+      const take = Math.min(left, texts.length, rankedCandidates.length);
       for (let i = 0; i < take; i++) {
         if (items.length >= limit) break;
-        const a = candidates[i];
+        const { a, rank } = rankedCandidates[i];
         const t = texts[i];
         if (this._overlapBlocked(a.email, q.alias)) { skipped.overlap++; continue; }
         // Co-review graph: never build a near-biclique. Blocked regardless of
-        // graph.enforce; the seeder is the last guard before a real post.
-        const admit = this.graph.admit(a.email, q.alias, { rating: Number(t.rating || q.rating || 5), at: now() });
+        // graph.enforce; large pages are skipped by the graph itself.
+        const admit = this.graph.admit(a.email, q.alias, {
+          rating: Number(t.rating || q.rating || 5), at: now(), reviewCount: Number(meta.review_count || 0),
+        });
         if (admit && (admit.ok === false || admit.wouldBlock)) { skipped.graph++; continue; }
-        if (this._lockstepBlocked(a.email, q.alias, Number(this.seedCfg.lockstepDays || 7))) { skipped.lockstep++; continue; }
+        if (this._lockstepBlocked(a.email, q.alias, Number(this.seedCfg.lockstepDays || 3))) { skipped.lockstep++; continue; }
 
         // timeVisited is sampled at action time, not here: an item may wait days
         // in cooldown/magic-link backoff and a frozen visit date ages badly.
+        const softWarnings = [];
+        if (rank === 2) softWarnings.push('cross_metro');
+        if (!meta.city) softWarnings.push('missing_city');
+        if (!parseHours(meta.hours_json)) softWarnings.push('missing_hours');
         const payload = {
           alias: q.alias,
           name: meta.name || q.name || '',
@@ -355,6 +386,7 @@ class Seeder {
           accountClass: a.class || null,
           tz: a.tz,
           city: a.city,
+          softWarnings,
           accountTier: Number(a.age_days || 0) >= 365 ? 3 : Number(a.age_days || 0) >= 180 ? 2 : Number(a.age_days || 0) >= 90 ? 1 : 0,
         };
         const id = idOf(a.email, q.alias);

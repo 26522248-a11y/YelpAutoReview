@@ -11,23 +11,24 @@ const ACTION_READY = ['RECON_PASSED'];
 
 function planItem(bridge, cfg, item, stage, nowMs) {
   const payload = item.payload || {};
-  const account = bridge.getAccount(item.account) || { email: item.account };
+  const acc = bridge.getAccount(item.account) || { email: item.account };
   const target = bridge.getTarget(item.target) || {};
   const verdict = policy.preflight({
-    cfg, account, target, alias: item.target,
+    cfg, account: acc, target, alias: item.target,
     text: payload.text != null ? payload.text : null,
-    nowMs,
+    nowMs, bridge,
   });
   return {
     itemId: item.id,
     stage,
     account: item.account,
-    metro: account.metro || account.city || null,
-    pinnedProxy: account.sticky_proxy_id ? String(account.sticky_proxy_id).split('|')[0] : null,
+    metro: acc.metro || acc.city || null,
+    pinnedProxy: acc.sticky_proxy_id ? String(acc.sticky_proxy_id).split('|')[0] : null,
     alias: item.target,
     rating: Number(payload.rating || 5),
     textLen: String(payload.text || '').length,
     policyPass: verdict.ok,
+    softWarnings: [...new Set([...(Array.isArray(payload.softWarnings) ? payload.softWarnings : []), ...(verdict.warnings || [])])],
     blockReason: verdict.ok ? null : verdict.blockers.map(b => b.code).join(','),
   };
 }

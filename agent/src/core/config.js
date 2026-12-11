@@ -40,7 +40,7 @@ const DEFAULTS = {
     sweepMs: 5000,
     outboxMax: 1000,
   },
-  recon: { concurrency: 1, maxAttempts: 3, loginConcurrency: 1, sessionTtlMs: 1800000, proxyTtlSec: 1800, defaultTz: null, actionWatermark: 4, linkMaxAttempts: 10, linkRotateMs: 600000 },
+  recon: { concurrency: 1, maxAttempts: 3, loginConcurrency: 1, sessionTtlMs: 1800000, proxyTtlSec: 1800, defaultTz: null, actionWatermark: 4, linkMaxAttempts: 2, linkRotateMs: 600000, verifyExitGeoOnRotate: true },
   action: { concurrency: 1, ratePerSec: 0.8, maxAttempts: 4, retryBaseMs: 1500, retryMaxMs: 120000, browserConcurrency: 1, proxyCooldownMs: 750, proxyJitterMs: 750, proxyMaxWaitMs: 5000 },
   chrome: {
     launchMinMs: 2000,
@@ -88,9 +88,9 @@ const DEFAULTS = {
   graph: {
     enforce: false,
     maxShared: 2,         // shared businesses with the same peer account
-    maxSharedSmall: 1,    // small page (< smallDeg reviews) -> 1
+    maxSharedSmall: 2,    // small page (< smallDeg reviews) -> 2 shared peers
     smallDeg: 50,
-    minGapDays: 7,
+    minGapDays: 3,
     minRatingDelta: 1,
     densityMax: 0.5,
   },
@@ -116,20 +116,23 @@ const DEFAULTS = {
     warmBrowser: false,
   },
   seed: {
-    // Account cooldown: fat accounts wait longer between posts (48-96h).
-    accountCooldownMinH: 48,
-    accountCooldownMaxH: 96,
+    // Account pacing: 18-36h between posts AND a rolling cap of 3/week.
+    accountCooldownMinH: 18,
+    accountCooldownMaxH: 36,
+    accountWeeklyCap: 3,
     // Target cooldown tiers by the business's review_count.
     targetSmallMax: 30,
     targetMediumMax: 150,
-    targetSmallH: [48, 72],
-    targetMediumH: [24, 36],
-    targetLargeH: [12, 24],
-    targetDefaultH: [48, 72],
-    // Co-review guard: one shared small business is already too many.
-    maxSharedTargets: 1,
-    smallTargetMax: 100,
-    lockstepDays: 7,
+    targetSmallH: [24, 48],
+    targetMediumH: [12, 24],
+    targetLargeH: [6, 12],
+    targetDefaultH: [24, 48],
+    // Co-review guard: up to 2 shared small businesses; large pages are skipped.
+    maxSharedTargets: 2,
+    smallTargetMax: 50,
+    skipGraphAbove: 100,
+    lockstepDays: 3,
+    allowCrossMetro: true,
   },
   legacyOutbox: {
     enabled: false,       // no legacy sync unless explicitly turned on
@@ -200,7 +203,7 @@ const SCHEMA = {
   recon: {
     concurrency: D.num, maxAttempts: D.num, loginConcurrency: D.num,
     sessionTtlMs: D.num, proxyTtlSec: D.num, defaultTz: D.strNull,
-    actionWatermark: D.num, linkMaxAttempts: D.num, linkRotateMs: D.num,
+    actionWatermark: D.num, linkMaxAttempts: D.num, linkRotateMs: D.num, verifyExitGeoOnRotate: D.bool,
   },
   action: {
     concurrency: D.num, ratePerSec: D.num, maxAttempts: D.num, retryBaseMs: D.num,
@@ -240,10 +243,11 @@ const SCHEMA = {
   profiles: { dir: D.strNull },
   observer: { proxyPoolPath: D.strNull, cohortsDays: D.nums, configTag: D.strNull, fusionApiKeyEnv: D.str, warmBrowser: D.bool },
   seed: {
-    accountCooldownMinH: D.num, accountCooldownMaxH: D.num,
+    accountCooldownMinH: D.num, accountCooldownMaxH: D.num, accountWeeklyCap: D.num,
     targetSmallMax: D.num, targetMediumMax: D.num,
     targetSmallH: D.nums, targetMediumH: D.nums, targetLargeH: D.nums, targetDefaultH: D.nums,
-    maxSharedTargets: D.num, smallTargetMax: D.num, lockstepDays: D.num,
+    maxSharedTargets: D.num, smallTargetMax: D.num, skipGraphAbove: D.num, lockstepDays: D.num,
+    allowCrossMetro: D.bool,
   },
   legacyOutbox: { enabled: D.bool },
   adapters: {

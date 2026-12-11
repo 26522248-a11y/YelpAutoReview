@@ -17,6 +17,7 @@ const path = require('path');
 const fs = require('fs');
 const { deriveProfile, findMetro, stateName } = require('../core/geo');
 const { citySuffix } = require('../state/proxies');
+const { createExitGeo } = require('../net/exitGeo');
 
 function accountClass(profile) {
   if (!profile) return null;
@@ -40,6 +41,7 @@ class ReconEngine {
     this.signal = opts.signal || null;
     this.keepBrowser = !!opts.keepBrowser;
     this.browserSessions = opts.browserSessions || null;
+    this.exitGeo = opts.exitGeo || createExitGeo({ cfg: this.cfg, log: this.log, offline: !!opts.offline });
   }
 
   _profileDir(acc) {
@@ -113,7 +115,7 @@ class ReconEngine {
   //      production gateway format) -> pick another entry in the same state;
   //   2) a gateway entry that accepts a `-city-<slug>` session suffix.
   // Anything else (static IP without geo metadata) is refused, never guessed.
-  _rotateLoginExit(acc, current) {
+  async _rotateLoginExit(acc, current) {
     if (this.offline || !this.proxies) return null;
     const city = acc.metro || (acc.city ? (findMetro(acc.city) || {}).city : null);
     if (!city) return null;
@@ -122,13 +124,26 @@ class ReconEngine {
     }
 
     // 1) Geo-tagged static exits (the live pool format).
-    const state = stateName((findMetro(acc.city) || {}).state);
+    const metro = findMetro(acc.city) || {};
+    const state = stateName(metro.state);
     if (state && typeof this.proxies.pickSameGeo === 'function') {
       const px = this.proxies.pickSameGeo({ state, country: 'us', excludeKey: current && current.key });
       if (px) return this._pinLoginExit(acc, px);
     }
 
-    // 2) Session-suffix gateways (Oxylabs-style `user:pass`).
+    // 2) Country-only pool: the credential cannot prove the state, so verify the
+    // candidate exit's geo-IP (cached) before pinning. Unverifiable -> stop.
+    if (metro.state && this.cfg.recon.verifyExitGeoOnRotate !== false
+      && typeof this.proxies.pickByCountry === 'function') {
+      const px = this.proxies.pickByCountry({ country: 'us', excludeKey: current && current.key });
+      if (px) {
+        const ok = this.exitGeo ? await this.exitGeo.verify(px, { state: metro.state, tz: acc.tz }) : false;
+        this.log.info('login_link_exit_geo', { account: acc.email, exit: px.key, ok });
+        return ok ? this._pinLoginExit(acc, px) : null;
+      }
+    }
+
+    // 3) Session-suffix gateways (Oxylabs-style `user:pass`).
     if (typeof this.proxies.pick !== 'function') return null;
     const cityToken = citySuffix(city);
     if (!cityToken) return null;
@@ -320,7 +335,7 @@ class ReconEngine {
           ? this.bridge.recordLinkAttempt(acc.email)
           : maxLink; // no counter available: keep the conservative stop
         if (seen < maxLink) {
-          const next = this._rotateLoginExit(acc, proxy);
+          const next = await this._rotateLoginExit(acc, proxy);
           if (next) {
             this.log.warn('login_link_rotate', {
               account: acc.email, seen, maxLink,

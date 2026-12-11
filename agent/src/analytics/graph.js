@@ -76,9 +76,9 @@ class CoReviewGraph {
     const g = (this.cfg && this.cfg.graph) || {};
     this.enforce = !!g.enforce;
     this.maxShared = Number(g.maxShared || 2);
-    this.maxSharedSmall = Number(g.maxSharedSmall || 1);
+    this.maxSharedSmall = Number(g.maxSharedSmall || 2);
     this.smallDeg = Number(g.smallDeg || 50);
-    this.minGapDays = Number(g.minGapDays || 7);
+    this.minGapDays = Number(g.minGapDays || 3);
     this.minRatingDelta = Number(g.minRatingDelta || 1);
     this.densityMax = Number(g.densityMax || 0.5);
   }
@@ -103,7 +103,12 @@ class CoReviewGraph {
     const at = Number(opts.at || now());
     const onAlias = (idx.byAlias.get(String(alias)) || []).filter(e => e.account !== account);
     const deg = (idx.byAlias.get(String(alias)) || []).length;
-    const small = deg < this.smallDeg;
+    const reviewCount = opts.reviewCount == null ? null : Number(opts.reviewCount);
+    // Large pages are not evidence of coupling: skip them instead of blocking.
+    if (reviewCount != null && reviewCount >= Number((this.cfg.seed && this.cfg.seed.skipGraphAbove) || 100)) {
+      return { ok: true, wouldBlock: false, enforced: this.enforce, alias: String(alias), deg, skipped: 'large_target', blockers: [], warnings: [] };
+    }
+    const small = reviewCount != null ? reviewCount < this.smallDeg : deg < this.smallDeg;
     const maxShared = small ? this.maxSharedSmall : this.maxShared;
     const blockers = [];
     const warnings = [];

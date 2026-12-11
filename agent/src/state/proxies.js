@@ -231,6 +231,20 @@ class ProxyPool {
     return { ...ranked[this.used++ % ranked.length] };
   }
 
+  // Country-only entries (no `-state-` token): the caller must geo-verify the
+  // exit before pinning. Keeps the health score order and skips the current pin.
+  pickByCountry({ country = 'us', excludeKey = null } = {}) {
+    const want = String(country || 'us').toLowerCase();
+    const pool = this.alive().filter(px => {
+      if (excludeKey && String(px.key) === String(excludeKey)) return false;
+      const geo = parseProxyGeo(px);
+      return !!geo && geo.country === want && !geo.state;
+    });
+    if (!pool.length) return null;
+    const ranked = pool.slice().sort((a, b) => this.score(b) - this.score(a));
+    return { ...ranked[this.used++ % ranked.length] };
+  }
+
   report(px, ok, code) {
     if (!px || !px.key) return;
     const h = this.health[px.key] || { ok: 0, fail: 0, quota: 0 };

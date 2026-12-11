@@ -1543,6 +1543,18 @@ class YelpAdapter {
         journey = bj.journey || journey;
         lastHtml = bj.html || '';
         if (journey.origin) origin = journey.origin;
+        // The /biz page already carries the hours text. Recompute timeVisited
+        // from it before the form is filled, so a missing hours_json does not
+        // force an extra browser or a second navigation.
+        if (typeof input.resolveVisit === 'function' && journey.hours) {
+          try {
+            const ts = input.resolveVisit(journey.hours);
+            if (Number(ts)) {
+              input.ts = Number(ts);
+              input.timeVisited = timeVisitedFor(Number(ts), journey.tz || input.tz, input.id);
+            }
+          } catch (e) { /* hours are soft: keep the sampled fallback */ }
+        }
         if (journey.tz && !input.timeVisited) input.timeVisited = timeVisitedFor(input.ts, journey.tz, input.id);
       }
 

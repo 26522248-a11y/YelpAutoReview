@@ -9,7 +9,7 @@ const { validateCreate } = require('../core/schema');
 const { withTimeout, backoffMs, now, truncate, sleep } = require('../core/util');
 const { IdentityStore } = require('../state/identity');
 const policy = require('../core/policy');
-const { sampleTimeVisited } = require('../content/timing');
+const { sampleTimeVisited, hoursFromText } = require('../content/timing');
 
 const VALID_VERDICTS = new Set(['created', 'already', 'needs_email', 'create_error', 'blocked']);
 
@@ -55,7 +55,7 @@ class ActionEngine {
     const verdict = policy.preflight({
       cfg: this.cfg, account, target, alias: item.target,
       text: (item.payload && item.payload.text) != null ? item.payload.text : null,
-      nowMs: now(),
+      nowMs: now(), bridge: this.bridge,
     });
     const wait = verdict.blockers.find(b => Number(b.waitMs) > 0);
     if (wait) return { skip: true, waitMs: Number(wait.waitMs), reason: wait.code };
@@ -194,18 +194,36 @@ class ActionEngine {
       const payload = item.payload || {};
       const acc = this.bridge.getAccount(item.account) || {};
       const target = this.bridge.getTarget(item.target) || {};
-      // timeVisited is sampled here, at execution time, from the target's real
-      // opening hours. Items that waited days in cooldown therefore still claim
-      // a plausible visit. Legacy items keep their frozen value.
-      const visitTsValue = Number(payload.timeVisited || payload.ts || 0)
+      // timeVisited is sampled here, at execution time. Hours come from the DB,
+      // then from the /biz page already opened by the journey, then 11:00-20:00.
+      // There is deliberately no separate browser/readHours probe: the action
+      // must keep one Chrome (distinctPids=1) and the natural search->biz->CTA path.
+      const hours = policy.parseHours(target.hours_json);
+      const defaultHours = { open: 11, close: 20, days: [0, 1, 2, 3, 4, 5, 6] };
+      let visitTsValue = Number(payload.timeVisited || payload.ts || 0)
         || sampleTimeVisited({
           now: Date.now(),
           seed: `action:${item.id}:${item.attempts_action || 1}`,
-          hours: policy.parseHours(target.hours_json) || undefined,
+          hours: hours || defaultHours,
           minDays: 1,
           maxDays: 21,
         }).ts;
       visitTs = visitTsValue;
+      // The browser reports the hours it read on /biz; recompute the visit before
+      // submit and repair the target row for the next item.
+      const resolveVisit = hoursText => {
+        const parsed = policy.parseHours(hoursText) || hoursFromText(String(hoursText || ''));
+        if (!parsed) return null;
+        this.bridge.upsertTarget({ alias: item.target, hoursJson: JSON.stringify(parsed) });
+        this.log.info('target_hours_backfill', { id: item.id, alias: item.target, source: 'journey' });
+        const ts = sampleTimeVisited({
+          now: Date.now(), seed: `action:${item.id}:${item.attempts_action || 1}`,
+          hours: parsed, minDays: 1, maxDays: 21,
+        }).ts;
+        visitTs = ts;
+        visitTsValue = ts;
+        return ts;
+      };
       if (Number(item.attempts_action || 1) > 1) {
         const existing = await this._existingReview(ctx, item);
         if (existing) return this._completeAlready(item, existing, 'pre-retry-reconcile', false, visitTs);
@@ -222,7 +240,8 @@ class ActionEngine {
         alias: item.target,
         id: item.id,
         reviewOrigin: payload.reviewOrigin || null,
-        timeVisited: visitTs,
+        timeVisited: visitTsValue,
+        resolveVisit: hours ? undefined : resolveVisit,
         handle,
       };
       if (!job.biz) throw new AppError(CODES.VALIDATION_FAILED, 'item has no business encid');
@@ -283,6 +302,13 @@ class ActionEngine {
       }
       mutated = true;
       assertCreateShape(res);
+      if (!hours && res && res.journey && res.journey.hours) {
+        const parsed = hoursFromText(res.journey.hours);
+        if (parsed) {
+          this.bridge.upsertTarget({ alias: item.target, hoursJson: JSON.stringify(parsed) });
+          this.log.info('target_hours_backfill', { id: item.id, alias: item.target, source: 'journey' });
+        }
+      }
       this.bridge.touchSession(item.id, ctx.toJSON());
 
       if (res.verdict === 'created' || res.verdict === 'already') {

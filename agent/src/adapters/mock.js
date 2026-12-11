@@ -121,11 +121,11 @@ class MockAdapter {
     return (encids || []).map(encid => ({ encid, state: 'filtered' }));
   }
 
-  async listMyReviews() {
-    await this._delay();
+  async listMyReviews() {    await this._delay();
     return this.faults.existing.map(x => ({ alias: x.alias, encid: x.encid }));
   }
 
+  // No DOM in the mock; the action engine then uses the local 11-20 fallback.
   async create(ctx, job) {
     await this._delay();
     if (this.faults.missingReview) {

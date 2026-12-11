@@ -224,6 +224,31 @@ class Observer {
   // Resolve + enrich one target. The business page fetch is anonymous; the
   // resolve call is the same GQL query the old recon used, moved here so the
   // author path never touches NotRecommendedReviewsPageData.
+  // Last-resort public read: the same cookie-free GQL the site uses. It gives
+  // biz/city/review_count but never hours, which are now soft at seed time.
+  async _gqlBusiness(alias) {
+    const ctx = this._ctx();
+    const basic = await this.adapter.resolve(alias, ctx.proxy_url);
+    const biz = basic && basic.biz;
+    if (!biz) return null;
+    const r = await this.adapter._gql(
+      ctx, 'GetBusinessReviewFeed', DOC_REVIEW_FEED,
+      this._feedVariables(biz, null, 'DATE_DESC'), 'query', this.cfg.timeouts.resolveMs,
+    );
+    const node = r.json && r.json[0] && r.json[0].data && r.json[0].data.business;
+    if (!node) return null;
+    const city = node.city
+      || (node.location && (node.location.city || node.location.name))
+      || null;
+    return {
+      biz,
+      name: node.name || (basic && basic.name) || null,
+      city: city ? String(city) : null,
+      reviewCount: Number(node.reviewCount || node.review_count || 0) || 0,
+      hours: null,
+    };
+  }
+
   async enrichTarget(alias) {
     this.init();
     const ctx = this._ctx();
@@ -256,6 +281,13 @@ class Observer {
         parsed = { ...parsed, ...fusion, source: 'fusion' };
         failure = null;
       } else {
+        const gql = await this._gqlBusiness(alias).catch(() => null);
+        if (gql && gql.city) {
+          parsed = { ...parsed, ...gql, source: 'gql' };
+          failure = null;
+        }
+      }
+      if (!parsed.city) {
         const html = await this._warmBrowser(alias).catch(() => null);
         if (html) {
           const fromBrowser = this.parseBusiness(html, alias);
@@ -266,6 +298,8 @@ class Observer {
         }
       }
     }
+    if (!biz && parsed.biz) biz = parsed.biz;
+    if (!name && parsed.name) name = parsed.name;
     if (!parsed.city) {
       this.log.warn('observer_enrich_blocked', {
         alias, status: pageStatus, reason: failure || 'city_not_parsed',
@@ -289,7 +323,7 @@ class Observer {
       city: row.city,
       reviewCount: Number(row.review_count || 0),
       hours: row.hours_json ? JSON.parse(row.hours_json) : null,
-      complete: !!(row.biz && row.city && row.hours_json),
+      complete: !!(row.biz && row.city),
       source: parsed.source || 'http',
       pageStatus,
       error: row.city ? null : (failure || 'city_not_parsed'),
