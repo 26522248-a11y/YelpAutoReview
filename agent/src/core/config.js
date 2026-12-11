@@ -40,8 +40,8 @@ const DEFAULTS = {
     sweepMs: 5000,
     outboxMax: 1000,
   },
-  recon: { concurrency: 1, maxAttempts: 3, loginConcurrency: 1, sessionTtlMs: 1800000, proxyTtlSec: 1800, defaultTz: null, actionWatermark: 4, linkMaxAttempts: 2, linkRotateMs: 600000 },
-  action: { concurrency: 1, ratePerSec: 0.8, maxAttempts: 4, retryBaseMs: 1500, retryMaxMs: 120000, browserConcurrency: 1, targetCooldownMs: 300000, accountCooldownMs: 86400000, proxyCooldownMs: 750, proxyJitterMs: 750, proxyMaxWaitMs: 5000, guardDeferMs: 21600000, maxDefers: 6 },
+  recon: { concurrency: 1, maxAttempts: 3, loginConcurrency: 1, sessionTtlMs: 1800000, proxyTtlSec: 1800, defaultTz: null, actionWatermark: 4, linkMaxAttempts: 10, linkRotateMs: 600000 },
+  action: { concurrency: 1, ratePerSec: 0.8, maxAttempts: 4, retryBaseMs: 1500, retryMaxMs: 120000, browserConcurrency: 1, proxyCooldownMs: 750, proxyJitterMs: 750, proxyMaxWaitMs: 5000 },
   chrome: {
     launchMinMs: 2000,
     launchMaxMs: 5000,
@@ -204,9 +204,8 @@ const SCHEMA = {
   },
   action: {
     concurrency: D.num, ratePerSec: D.num, maxAttempts: D.num, retryBaseMs: D.num,
-    retryMaxMs: D.num, browserConcurrency: D.num, targetCooldownMs: D.num,
-    accountCooldownMs: D.num, proxyCooldownMs: D.num, proxyJitterMs: D.num,
-    proxyMaxWaitMs: D.num, guardDeferMs: D.num, maxDefers: D.num,
+    retryMaxMs: D.num, browserConcurrency: D.num,
+    proxyCooldownMs: D.num, proxyJitterMs: D.num, proxyMaxWaitMs: D.num,
   },
   chrome: {
     launchMinMs: D.num, launchMaxMs: D.num, launchWindowMs: D.num,
@@ -444,7 +443,6 @@ function validate(cfg) {
   if (Number(cfg.action.concurrency) > 16) errors.push('action.concurrency too high (>16)');
   if (!(Number(cfg.chrome.launchMinMs) > 0) || !(Number(cfg.chrome.launchMaxMs) > 0)) errors.push('chrome.launchMinMs/launchMaxMs must be > 0');
   if (Number(cfg.chrome.launchMinMs) > Number(cfg.chrome.launchMaxMs)) errors.push('chrome.launchMinMs > chrome.launchMaxMs');
-  if (!(Number(cfg.action.targetCooldownMs) >= 0)) errors.push('action.targetCooldownMs must be >= 0');
   if (Number(cfg.limits.default) > Number(cfg.limits.reconMax)) errors.push('limits.default > limits.reconMax');
   if (!['auto', 'h1', 'h2'].includes(String(cfg.adapters.protocol))) errors.push('adapters.protocol must be auto|h1|h2');
   if (!['chrome', 'node'].includes(String(cfg.adapters.fingerprint))) errors.push('adapters.fingerprint must be chrome|node');

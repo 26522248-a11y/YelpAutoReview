@@ -5,6 +5,7 @@
 const { CircuitBreaker } = require('../core/breaker');
 const { RateLimiter, Semaphore, sleep, jitter, now, ownerId } = require('../core/util');
 const { createRuntime, effectiveActionWatermark } = require('./runtimeFactory');
+const { buildPlan } = require('../ops/preview');
 
 class Orchestrator {
   constructor(opts) {
@@ -273,6 +274,20 @@ class Orchestrator {
     this.stopReason = null;
     this.timedOut = false;
     this.limiter = new RateLimiter(Math.max(0.01, Number(opts.rate || this.cfg.action.ratePerSec)), 1);
+
+    if (simulate) {
+      // Plan-only: no claim, no adapter, no browser, no network.
+      const plan = buildPlan({ cfg: this.cfg, bridge: this.bridge, mode, limit, accountId: opts.accountId });
+      return {
+        mode, simulate: true, planOnly: true, plan, ms: 0, processed: 0,
+        recon: { passed: 0, fail: 0, quarantined: 0, drift: 0 },
+        action: { done: 0, already: 0, retry: 0, quarantined: 0, simulated: 0, mutated: 0, sessionExpired: 0, proxyDead: 0, rateLimited: 0, drift: 0 },
+        errors: {}, drift: [], proxyDead: 0, rateLimited: 0,
+        breakers: [this.breakers.recon.snapshot(), this.breakers.action.snapshot()],
+        stopped: 'plan_only', timedOut: false,
+        limits: { limit: unlimited ? null : limit, all: unlimited, concurrency: reconConcurrency, actionConcurrency },
+      };
+    }
 
     const sweep = setInterval(() => {
       try {

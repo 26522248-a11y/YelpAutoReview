@@ -90,7 +90,7 @@ function pinDir(dir, n = 3) {
 function seed(dir, n = 3) {
   const files = fixture(dir, n);
   pinDir(dir, n);
-  const res = runCli(['seed', '--accounts', files.accounts, '--targets', files.targets, '--no-legacy', '--all', '--data', dir, '--json']);
+  const res = runCli(['seed', '--accounts', files.accounts, '--targets', files.targets, '--no-legacy', '--no-auto-enrich', '--all', '--data', dir, '--json']);
   assert.equal(res.status, 0, `seed failed: ${res.stdout} ${res.stderr}`);
   return res.json;
 }
@@ -223,15 +223,20 @@ test('run --offline: seed -> recon -> action, one JSON object, idempotent rerun'
   assert.equal(status.json.data.counts.ACTION_DONE, 3);
 });
 
-test('dry-run keeps items ready so the immediate real run hits the adapter', () => {
+test('run --dry-run plans from the DB and never touches the adapter', () => {
   const dir = tmpDir('dryreal');
   seed(dir, 1);
   const dry = runCli(['run', '--offline', '--limit', '1', '--rate', '20', '--dry-run', '--data', dir, '--json']);
   assert.equal(dry.status, 0, dry.stdout + dry.stderr);
+  assert.equal(dry.json.data.planOnly, true);
   assert.equal(dry.json.data.action.mutated, 0);
-  assert.equal(dry.json.data.action.simulated, 1);
+  assert.equal(dry.json.data.action.simulated, 0, 'a plan run must not run the action engine');
+  assert.equal(dry.json.data.plan.length, 1, 'the NEW item is planned for recon');
+  assert.deepEqual(Object.keys(dry.json.data.plan[0]).sort(),
+    ['account', 'alias', 'blockReason', 'itemId', 'metro', 'pinnedProxy', 'policyPass', 'rating', 'stage', 'textLen'].sort());
+  assert.equal(dry.json.data.plan[0].policyPass, true);
   const mid = runCli(['status', '--data', dir, '--json']);
-  assert.equal(mid.json.data.ready.action, 1);
+  assert.equal(mid.json.data.counts.NEW, 1, 'a plan run must not claim or mutate the item');
   assert.equal(mid.json.data.counts.ACTION_DONE, 0);
   const real = runCli(['run', '--offline', '--limit', '1', '--rate', '20', '--data', dir, '--json']);
   assert.equal(real.status, 0, real.stdout + real.stderr);
@@ -1008,7 +1013,8 @@ test('single worker processes queued actions sequentially', async () => {
   });
   try {
     for (let i = 0; i < 2; i++) {
-      bridge.upsertTarget({ alias: `biz-slot-${i}`, biz: `BIZ${i}`, name: 'Slot' });
+      bridge.upsertTarget({ alias: `biz-slot-${i}`, biz: `BIZ${i}`, name: 'Slot', city: 'San Francisco', hoursJson: JSON.stringify({ open: 11, close: 21, days: [0, 1, 2, 3, 4, 5, 6] }) });
+      bridge.upsertAccount({ email: `slot${i}@example.com`, pass: 'x', state: 'valid', city: 'San Francisco', tz: 'America/Los_Angeles', stickyProxyId: '127.0.0.1:9000' });
       bridge.seedItems([{ account: `slot${i}@example.com`, target: `biz-slot-${i}`, payload: { text: `valid review text number ${i}` } }]);
       const it = bridge.claim('recon', 'setup');
       bridge.passRecon(it.id, {
@@ -1511,7 +1517,7 @@ test('effort ledger keeps the M1:M2:M3 ratio honest and gates rollout', () => {
 test('seed refuses un-enriched targets and unpinned accounts', () => {
   const dir = tmpDir('seed-strict');
   const files = fixture(dir, 2);
-  const res = runCli(['seed', '--accounts', files.accounts, '--targets', files.targets, '--no-legacy', '--all', '--data', dir, '--json']);
+  const res = runCli(['seed', '--accounts', files.accounts, '--targets', files.targets, '--no-legacy', '--no-auto-enrich', '--all', '--data', dir, '--json']);
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.equal(res.json.data.items, 0);
   assert.ok(res.json.data.skipped.notEnriched >= 1, 'target without biz/city/hours must be skipped');
@@ -1532,7 +1538,7 @@ test('seed pairs only same-area accounts and samples inside target hours', () =>
   } finally { bridge.close(); }
   fs.appendFileSync(files.targets, 'biz-ny|1|5|This is a New York review text with enough words to pass the minimum length check easily.\n');
 
-  const res = runCli(['seed', '--accounts', files.accounts, '--targets', files.targets, '--no-legacy', '--all', '--data', dir, '--json']);
+  const res = runCli(['seed', '--accounts', files.accounts, '--targets', files.targets, '--no-legacy', '--no-auto-enrich', '--all', '--data', dir, '--json']);
   assert.equal(res.status, 0, res.stdout + res.stderr);
   assert.equal(res.json.data.items, 3, 'only the three SF pairs are possible');
 
@@ -1545,9 +1551,7 @@ test('seed pairs only same-area accounts and samples inside target hours', () =>
       const p = JSON.parse(r.payload_json);
       assert.equal(p.tz, 'America/Los_Angeles');
       assert.equal(p.city, 'San Francisco');
-      assert.ok(p.daysAgo === undefined || (p.daysAgo >= 1 && p.daysAgo <= 21));
-      const h = Number(p.visitIso.slice(11, 13));
-      assert.ok(h >= 11 && h <= 20, `visit hour ${h} outside 11-21`);
+      assert.equal(p.timeVisited, undefined, 'timeVisited is sampled at action time, not seed time');
     }
   } finally { b2.close(); }
 });
@@ -1571,7 +1575,7 @@ test('seed blocks an account that overlaps a reviewer of the target', () => {
     done('user2@example.com', 'biz-1');
     done('user2@example.com', 'biz-2');
 
-    const res = runCli(['seed', '--accounts', files.accounts, '--targets', files.targets, '--no-legacy', '--all', '--data', dir, '--json']);
+    const res = runCli(['seed', '--accounts', files.accounts, '--targets', files.targets, '--no-legacy', '--no-auto-enrich', '--all', '--data', dir, '--json']);
     assert.equal(res.status, 0, res.stdout + res.stderr);
     assert.ok(res.json.data.skipped.overlap >= 1, 'overlap guard must fire');
     const pair = bridge.db.prepare("SELECT 1 FROM items WHERE account='user1@example.com' AND target='biz-2'").get();
@@ -1622,96 +1626,65 @@ test('adapter honours per-item reviewOrigin and timezone', () => {
   assert.notEqual(pacific.timeVisited, eastern.timeVisited);
 });
 
-test('guard splits static and transient blockers so nothing defers forever', () => {
-  const { PreflightGuard } = require('../src/content/guard');
-  const cfg = { action: { guardDeferMs: 6 * 3600e3 } };
+test('seed and action read one cooldown policy (no 24h/5min drift)', async () => {
+  const { ActionEngine } = require('../src/engines/action');
+  const { Seeder, inlineTarget } = require('../src/state/seed');
+  const policy = require('../src/core/policy');
+  const dir = tmpDir('policy-parity');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 60000, leaseActionMs: 60000 });
+  const noop = { debug() {}, info() {}, warn() {}, error() {} };
+  const text = 'This review is long enough to pass the minimum length requirement and describe a real visit.';
+  try {
+    bridge.upsertAccount({
+      email: 'p@example.com', pass: 'x', state: 'valid', city: 'San Francisco',
+      tz: 'America/Los_Angeles', stickyProxyId: '127.0.0.1:9000',
+      lastReviewAt: Date.now() - 30 * 3600e3,
+    });
+    bridge.upsertTarget({
+      alias: 'biz-p', biz: 'BIZ', name: 'P', city: 'San Francisco',
+      hoursJson: JSON.stringify({ open: 11, close: 21, days: [0, 1, 2, 3, 4, 5, 6] }), reviewCount: 80,
+    });
+    bridge.db.prepare('UPDATE targets SET last_action_at=? WHERE alias=?').run(Date.now() - 20 * 3600e3, 'biz-p');
 
-  // Static content failure + transient pacing failure in the same pass.
-  const mixed = new PreflightGuard({
-    cfg,
-    bridge: null,
-    identity: {
-      admit: () => ({ ok: false, wouldBlock: true, enforced: true, blockers: ['hidden_rate:0.4'], warnings: [] }),
-    },
-    baseline: {
-      admit: () => ({ ok: false, wouldBlock: true, enforced: true, blockers: ['weekly_cap:1/1'], warnings: [] }),
-    },
-    content: {
-      history: () => [],
-      audit: () => ({ verdict: 'block', wouldBlock: true, enforced: true, blockers: ['too_short:39<40'], reasons: [] }),
-      record: () => true,
-    },
-  });
-  const v = mixed.run({ account: 'a@b.c', alias: 'biz-1', text: 'short', rating: 5 });
-  assert.equal(v.ok, false);
-  assert.ok(v.staticBlockers.some(x => x.startsWith('identity:hidden_rate')), 'hidden_rate never heals by waiting');
-  assert.ok(v.staticBlockers.some(x => x.startsWith('content:too_short')), 'short text never becomes long');
-  assert.ok(v.transientBlockers.some(x => x.startsWith('pacing:weekly_cap')));
-  assert.equal(v.deferMs, 6 * 3600e3);
+    const accWait = policy.accountCooldownWait({ cfg, account: bridge.getAccount('p@example.com') });
+    assert.ok(accWait > 0, 'a 30h-old account is still inside the 48-96h policy window');
+    const tWait = policy.targetCooldownWait({ cfg, target: bridge.getTarget('biz-p'), alias: 'biz-p' });
+    assert.ok(tWait > 0, 'a 20h-old medium target is still inside the 24-36h tier');
 
-  // Tier failure is static: the item must be re-planned, not retried on a timer.
-  const tier = new PreflightGuard({
-    cfg,
-    bridge: null,
-    identity: { admit: () => ({ ok: false, wouldBlock: true, enforced: true, blockers: ['tier:T0<T1'], warnings: [] }) },
-  });
-  const t = tier.run({ account: 'a@b.c', alias: 'biz-1' });
-  assert.deepEqual(t.staticBlockers, ['identity:tier:T0<T1']);
-  assert.equal(t.transientBlockers.length, 0);
+    const seeded = new Seeder({ cfg, bridge, log: noop }).plan({
+      fromLegacy: false, onlyTargets: true, inlineTargets: [inlineTarget('biz-p', text)], limit: 1,
+    });
+    assert.equal(seeded.items, 0);
+    assert.ok(seeded.skipped.cooldown >= 1 || seeded.skipped.targetCooldown >= 1, 'seed must refuse the same window');
 
-  // Monthly cap resets on a calendar scale: defer, but with a long delay.
-  const cap = new PreflightGuard({
-    cfg,
-    bridge: null,
-    identity: { admit: () => ({ ok: false, wouldBlock: true, enforced: true, blockers: ['monthly_cap:3/3'], warnings: [] }) },
-  });
-  const c = cap.run({ account: 'a@b.c', alias: 'biz-1' });
-  assert.deepEqual(c.transientBlockers, ['identity:monthly_cap:3/3']);
-  assert.equal(c.deferMs, 72 * 3600e3, 'monthly cap must not spin every six hours');
-
-  // Lockstep gap is time-dependent: waiting genuinely helps.
-  const gap = new PreflightGuard({
-    cfg,
-    bridge: null,
-    graph: { admit: () => ({ ok: false, wouldBlock: true, enforced: true, blockers: ['lockstep_gap:peer:2d<7d'], warnings: [] }) },
-  });
-  assert.equal(gap.run({ account: 'a@b.c', alias: 'biz-1' }).transientBlockers.length, 1);
+    bridge.seedItems([{ account: 'p@example.com', target: 'biz-p', payload: { alias: 'biz-p', rating: 5, text } }]);
+    const item = bridge.db.prepare('SELECT * FROM items LIMIT 1').get();
+    const engine = new ActionEngine({ cfg, bridge, adapter: { close() {} }, proxies: null, forensics: null, log: noop, offline: true });
+    const pace = await engine._pace(item, { proxy: () => null });
+    assert.equal(pace.skip, true, 'action must refuse the same window seed refused');
+    assert.ok(['ACCOUNT_COOLDOWN', 'TARGET_COOLDOWN'].includes(pace.reason), 'unexpected reason ' + pace.reason);
+  } finally { bridge.close(); }
 });
 
-test('deferAction enforces a hard budget and quarantines at the limit', () => {
-  const { Bridge } = require('../src/state/bridge');
-  const dir = tmpDir('defer-budget');
-  const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 60000, leaseActionMs: 60000 });
-  try {
-    bridge.upsertTarget({ alias: 'biz-d', biz: 'BIZ', name: 'D' });
-    bridge.seedItems([{ account: 'd@example.com', target: 'biz-d', payload: { text: 'x'.repeat(40) } }]);
-    const item = bridge.claim('recon', 'w');
-    bridge.passRecon(item.id, {
-      session: { proxy_url: 'direct://', user_agent: 'ua', cookies: [{ name: 'zss', value: 'x' }], created_at: Date.now(), expires_at: Date.now() + 600000 },
-      facts: { alias: 'biz-d', biz: 'BIZ', rating: 5, text: 'x'.repeat(40) },
-    });
-
-    for (let i = 1; i <= 2; i++) {
-      const act = bridge.claim('action', 'w');
-      assert.equal(Number(act.defer_count), i - 1);
-      const r = bridge.deferAction(act.id, 'w', { delayMs: 60000, reason: 'pacing:weekly_cap:1/1', maxDefers: 3 });
-      assert.equal(r.deferred, true);
-      assert.equal(r.deferCount, i);
-      assert.equal(bridge.get(act.id).state, 'RECON_PASSED');
-      assert.equal(Number(bridge.get(act.id).attempts_action), i, 'defer never increments attempts beyond the claim');
-      bridge.db.prepare('UPDATE items SET next_run_at=0 WHERE id=?').run(act.id);
-    }
-
-    const third = bridge.claim('action', 'w');
-    const q = bridge.deferAction(third.id, 'w', { delayMs: 60000, reason: 'pacing:weekly_cap:1/1', maxDefers: 3 });
-    assert.equal(q.quarantined, true);
-    assert.equal(q.deferCount, 3);
-    const row = bridge.get(third.id);
-    assert.equal(row.state, 'QUARANTINE');
-    assert.equal(row.error_code, 'MAX_DEFERS_EXCEEDED');
-    assert.equal(row.last_defer_reason, 'pacing:weekly_cap:1/1');
-    assert.equal(bridge.claim('action', 'w'), null, 'quarantined item is not claimable');
-  } finally { bridge.close(); }
+test('the shadow guard and the defer loop are gone', () => {
+  assert.equal(fs.existsSync(path.join(ROOT, 'agent', 'src', 'content', 'guard.js')), false, 'shadow guard module must be deleted');
+  const bridgeSrc = fs.readFileSync(path.join(ROOT, 'agent', 'src', 'state', 'bridge.js'), 'utf8');
+  const actionSrc = fs.readFileSync(path.join(ROOT, 'agent', 'src', 'engines', 'action.js'), 'utf8');
+  assert.ok(!/deferAction/.test(bridgeSrc), 'no defer budget path may remain');
+  assert.ok(!/MAX_DEFERS_EXCEEDED/.test(bridgeSrc + actionSrc), 'no defer quarantine code may remain');
+  assert.ok(!/PreflightGuard/.test(actionSrc), 'action must use the single policy preflight');
+  const policy = require('../src/core/policy');
+  const v = policy.preflight({
+    cfg: loadConfig({ dataDir: tmpDir('policy-text') }),
+    account: { email: 'a@b.c', state: 'valid', city: 'Norfolk', tz: 'America/New_York', sticky_proxy_id: 'p:1' },
+    target: { biz: 'B', city: 'Norfolk', hours_json: JSON.stringify({ open: 11, close: 21, days: [0] }) },
+    alias: 'biz-x', text: 'short', nowMs: Date.now(),
+  });
+  assert.equal(v.ok, false);
+  assert.deepEqual(v.blockers.map(b => b.code), ['NO_TEXT']);
+  assert.equal(v.blockers[0].waitMs, 0, 'content is static: quarantine, never defer');
 });
 
 test('config rejects unknown keys and wrong types at boot', () => {
@@ -1722,8 +1695,8 @@ test('config rejects unknown keys and wrong types at boot', () => {
   const unknown = write('unknown.yaml', 'agent:\n  recon:\n    defaultTz: null\n  action:\n    maxDefer: 3\n');
   assert.throws(() => load({ configPath: unknown }), (e) => e instanceof ConfigValidationError && /unknown key: agent\.action\.maxDefer/.test(e.message));
 
-  const wrong = write('wrong.yaml', 'agent:\n  action:\n    maxDefers: "six"\n');
-  assert.throws(() => load({ configPath: wrong }), (e) => e instanceof ConfigValidationError && /action\.maxDefers must be number/.test(e.message));
+  const wrong = write('wrong.yaml', 'agent:\n  action:\n    retryBaseMs: "six"\n');
+  assert.throws(() => load({ configPath: wrong }), (e) => e instanceof ConfigValidationError && /action\.retryBaseMs must be number/.test(e.message));
 
   const legacyKey = write('legacy.yaml', 'agent:\n  postcare:\n    enabled: true\n');
   assert.throws(() => load({ configPath: legacyKey }), /unknown key: agent\.postcare/);
@@ -1731,10 +1704,10 @@ test('config rejects unknown keys and wrong types at boot', () => {
   const watchdogSection = write('watchdog.yaml', 'agent:\n  offline: false\nwatchdog:\n  staleAfterSec: 180\n');
   assert.throws(() => load({ configPath: watchdogSection }), /unknown config section: watchdog/);
 
-  const good = write('good.yaml', 'agent:\n  action:\n    guardDeferMs: 3600000\n    maxDefers: 2\n  observer:\n    cohortsDays: [1, 3]\n');
+  const good = write('good.yaml', 'agent:\n  action:\n    retryBaseMs: 3600000\n    retryMaxMs: 7200000\n  observer:\n    cohortsDays: [1, 3]\n');
   const cfg = load({ configPath: good });
-  assert.equal(cfg.action.guardDeferMs, 3600000);
-  assert.equal(cfg.action.maxDefers, 2);
+  assert.equal(cfg.action.retryBaseMs, 3600000);
+  assert.equal(cfg.action.retryMaxMs, 7200000);
   assert.deepEqual(cfg.observer.cohortsDays, [1, 3]);
   assert.ok(cfg.profiles.dir.endsWith('profiles'));
 });
@@ -1754,10 +1727,10 @@ test('orchestrator and daemonEngine share one runtime factory', () => {
   cfg.offline = true;
   const rt = createRuntime(cfg, { log: { debug() {}, info() {}, warn() {}, error() {} } });
   try {
-    assert.ok(rt.guard && rt.bridge && rt.identity, 'runtime wires guard, bridge and identity');
+    assert.ok(rt.bridge && rt.identity && !rt.guard, 'runtime wires bridge/identity and no shadow guard');
     const action = rt.actionEngine({ close() {} });
     const recon = rt.reconEngine({ close() {} });
-    assert.equal(action.guard, rt.guard, 'action engine must receive the shared guard instance');
+    assert.equal(action.bridge, rt.bridge, 'action engine must use the shared bridge');
     assert.equal(recon.bridge, rt.bridge, 'recon engine must use the shared bridge');
   } finally { rt.bridge.close(); }
 });
@@ -1929,7 +1902,7 @@ test('author engines contain no NotRecommended read and no Math.random journey',
   assert.ok(!/Math\.random\(/.test(yelp), 'browser journey/timing must use createSeededRng');
   assert.ok(/createSeededRng/.test(yelp), 'seeded RNG must be used');
 });
-test('browser session handle is closed when action defers or paces', async () => {
+test('browser session handle is closed when the action is paced or blocked', async () => {
   const { ActionEngine } = require('../src/engines/action');
   const dir = tmpDir('session-leak');
   const cfg = loadConfig({ dataDir: dir });
@@ -1956,6 +1929,7 @@ test('browser session handle is closed when action defers or paces', async () =>
     adapter: { create: async () => { throw new Error('must not mutate'); }, close() {} },
     proxies: null, forensics: null, log: noop, offline: true,
   });
+  const realPace = engine._pace.bind(engine);
   engine._pace = async () => ({ skip: true, waitMs: 1000, reason: 'ACCOUNT_COOLDOWN' });
   try {
     const paced = mk('pace');
@@ -1965,15 +1939,134 @@ test('browser session handle is closed when action defers or paces', async () =>
     assert.equal(closed, 1, 'pace skip must close the pre-opened browser');
     assert.equal(sessions.size, 0, 'registry must not retain a closed handle');
 
-    engine.guard = {
-      run: () => ({ ok: false, wouldBlock: true, staticBlockers: [], blockers: ['pacing:weekly_cap:1/1'], deferMs: 1000, warnings: [], details: {} }),
-    };
-    const deferred = mk('defer');
-    sessions.set(deferred.account, { close() { closed++; } });
+    engine._pace = realPace;
+    const blocked = mk('blocked');
+    sessions.set(blocked.account, { close() { closed++; } });
     const r2 = await engine.tick('w');
-    assert.equal(r2.state, 'RECON_PASSED');
-    assert.equal(closed, 2, 'defer must close the pre-opened browser');
+    assert.equal(r2.state, 'QUARANTINE', 'a static policy blocker quarantines instead of deferring');
+    assert.equal(closed, 2, 'a blocked action must close the pre-opened browser');
     assert.equal(sessions.size, 0);
+  } finally { bridge.close(); }
+});
+
+test('seed --alias/--text runs a one-line job without a targets file', () => {
+  const dir = tmpDir('seed-one-line');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const text = 'This review is long enough to pass the minimum length requirement and describe a real visit.';
+  try {
+    bridge.upsertAccount({ email: 'one@example.com', pass: 'x', state: 'valid', city: 'Norfolk', tz: 'America/New_York', stickyProxyId: '1.2.3.4:1' });
+    bridge.upsertTarget({ alias: 'biz-one', biz: 'BIZ-ONE', name: 'One', city: 'Norfolk', hoursJson: JSON.stringify({ open: 11, close: 21, days: [0, 1, 2, 3, 4, 5, 6] }), reviewCount: 5 });
+  } finally { bridge.close(); }
+  const res = runCli(['seed', '--alias', 'biz-one', '--text', text, '--rating', '4', '--no-auto-enrich', '--no-legacy', '--limit', '1', '--data', dir, '--json']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(res.json.data.items, 1);
+  assert.equal(res.json.data.sample[0].rating, 4);
+  assert.equal(res.json.data.sample[0].textChars, text.length);
+  const check = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const row = check.db.prepare('SELECT account, target, state FROM items').get();
+    assert.equal(row.account, 'one@example.com');
+    assert.equal(row.target, 'biz-one');
+    assert.equal(row.state, 'NEW');
+  } finally { check.close(); }
+});
+
+test('timeVisited is sampled at action time and saved in result_json', async () => {
+  const { ActionEngine } = require('../src/engines/action');
+  const dir = tmpDir('visit-action');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), { leaseReconMs: 60000, leaseActionMs: 60000 });
+  const noop = { debug() {}, info() {}, warn() {}, error() {} };
+  const text = 'This review is long enough to pass the minimum length requirement and describe a real visit.';
+  const session = () => ({ proxy_url: 'direct://', user_agent: 'ua', cookies: [{ name: 'zss', value: 'x' }], created_at: Date.now(), expires_at: Date.now() + 600000, tz: 'America/New_York' });
+  const add = (email, alias, payload) => {
+    bridge.upsertAccount({ email, pass: 'x', state: 'valid', city: 'Norfolk', tz: 'America/New_York', stickyProxyId: '1.2.3.4:1' });
+    bridge.upsertTarget({ alias, biz: 'BIZ-' + alias, name: alias, city: 'Norfolk', hoursJson: JSON.stringify({ open: 20, close: 23, days: [0, 1, 2, 3, 4, 5, 6] }), reviewCount: 5 });
+    bridge.seedItems([{ account: email, target: alias, payload }]);
+    const it = bridge.claim('recon', 'setup');
+    bridge.passRecon(it.id, { session: session(), facts: { alias, biz: 'BIZ-' + alias, rating: 5, text } });
+    return it.id;
+  };
+  try {
+    const fresh = add('v1@example.com', 'biz-v1', { alias: 'biz-v1', rating: 5, text });
+    const legacy = add('v2@example.com', 'biz-v2', { alias: 'biz-v2', rating: 5, text, timeVisited: 1700000000 });
+    const engine = new ActionEngine({
+      cfg, bridge, proxies: null, forensics: null, log: noop, offline: true,
+      adapter: { create: async () => ({ status: 200, verdict: 'created', encid: 'ENC', shape: {} }), close() {} },
+    });
+    const before = Math.floor(Date.now() / 1000);
+    const r1 = await engine.tick('w');
+    assert.equal(r1.state, 'ACTION_DONE');
+    const saved1 = JSON.parse(bridge.get(fresh).result_json);
+    assert.ok(Number(saved1.timeVisited) >= before - 22 * 86400, 'visit must be sampled around the action clock');
+    const hour = new Date(Number(saved1.timeVisited) * 1000).getUTCHours();
+    assert.ok(hour >= 20 && hour <= 22, `visit hour ${hour} outside the target window 20-23`);
+
+    const r2 = await engine.tick('w');
+    assert.equal(r2.state, 'ACTION_DONE');
+    const saved2 = JSON.parse(bridge.get(legacy).result_json);
+    assert.equal(Number(saved2.timeVisited), 1700000000, 'legacy frozen timeVisited is preserved');
+  } finally { bridge.close(); }
+});
+
+test('seed --alias/--text creates one clean item and auto-enriches a missing target', async () => {
+  const { Seeder, inlineTarget } = require('../src/state/seed');
+  const dir = tmpDir('seed-inline');
+  const cfg = loadConfig({ dataDir: dir });
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const noop = { debug() {}, info() {}, warn() {}, error() {} };
+  const text = 'This review is long enough to pass the minimum length requirement and describe a real visit.';
+  const calls = [];
+  try {
+    bridge.upsertAccount({ email: 'i@example.com', pass: 'x', state: 'valid', city: 'Norfolk', tz: 'America/New_York', stickyProxyId: '1.2.3.4:1' });
+    const observer = {
+      enrichTarget: async alias => {
+        calls.push(alias);
+        bridge.upsertTarget({ alias, biz: 'BIZ-NEW', name: 'New', city: 'Norfolk', hoursJson: JSON.stringify({ open: 11, close: 21, days: [0, 1, 2, 3, 4, 5, 6] }), reviewCount: 5 });
+        return { alias, complete: true, source: 'mock' };
+      },
+    };
+    const seeder = new Seeder({ cfg, bridge, log: noop, observer });
+    const enrich = await seeder.autoEnrich({ aliases: ['biz-new'], offline: false });
+    assert.equal(enrich.enriched, 1);
+    assert.deepEqual(calls, ['biz-new']);
+    const plan = seeder.plan({ fromLegacy: false, onlyTargets: true, inlineTargets: [inlineTarget('biz-new', text, 4)], limit: 1 });
+    assert.equal(plan.items, 1);
+    assert.equal(plan.sample[0].target, 'biz-new');
+    assert.equal(plan.sample[0].rating, 4);
+    const row = bridge.db.prepare('SELECT payload_json FROM items').get();
+    const payload = JSON.parse(row.payload_json);
+    assert.equal(payload.text, text);
+    assert.equal(payload.timeVisited, undefined);
+    assert.equal(bridge.getAccount('i@example.com').link_attempts, 0);
+  } finally { bridge.close(); }
+});
+
+test('run --dry-run builds a plan without any adapter or browser call', async () => {
+  const { Orchestrator } = require('../src/engines/orchestrator');
+  const dir = tmpDir('dry-plan');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const noop = { debug() {}, info() {}, warn() {}, error() {} };
+  const text = 'This review is long enough to pass the minimum length requirement and describe a real visit.';
+  let adapterCalls = 0;
+  try {
+    bridge.upsertAccount({ email: 'd@example.com', pass: 'x', state: 'valid', city: 'Norfolk', tz: 'America/New_York', stickyProxyId: '1.2.3.4:1' });
+    bridge.upsertTarget({ alias: 'biz-d', biz: 'BIZ', name: 'D', city: 'Norfolk', hoursJson: JSON.stringify({ open: 11, close: 21, days: [0, 1, 2, 3, 4, 5, 6] }), reviewCount: 5 });
+    bridge.seedItems([{ account: 'd@example.com', target: 'biz-d', payload: { alias: 'biz-d', rating: 5, text } }]);
+    const orchestrator = new Orchestrator({
+      cfg, bridge, log: noop, runtime: {},
+      adapterFactory: () => { adapterCalls++; return { close() {} }; },
+    });
+    const res = await orchestrator.run({ mode: 'both', simulate: true, limit: 2 });
+    assert.equal(res.planOnly, true);
+    assert.equal(res.plan.length, 1);
+    assert.equal(res.plan[0].stage, 'recon');
+    assert.equal(res.plan[0].alias, 'biz-d');
+    assert.equal(adapterCalls, 0, 'a plan run must never build an adapter');
+    assert.equal(bridge.db.prepare('SELECT state FROM items').get().state, 'NEW', 'a plan run must not claim');
   } finally { bridge.close(); }
 });
 

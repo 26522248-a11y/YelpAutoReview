@@ -38,7 +38,7 @@ agent/bin/cli.js run --limit 1
   → src/engines/orchestrator.js   chạy loop recon + loop action song song
       → src/engines/recon.js      openProfile / login → freeze SessionContext
                                   (accounts.metro, sticky proxy, tz/locale)
-      → src/engines/action.js     claim item RECON_PASSED → guard → create()
+      → src/engines/action.js     claim item RECON_PASSED → policy preflight → create()
           → src/adapters/yelp.js  _createInBrowser: search → /biz → form
                                   → _selectStar (CDP mouse) → gõ text → Post
                                   → _networkTap bắt CreateReview / redirect

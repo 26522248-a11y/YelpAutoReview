@@ -15,8 +15,6 @@ const { IdentityStore } = require('../state/identity');
 const { BaselineStore } = require('../state/baseline');
 const { CoReviewGraph } = require('../analytics/graph');
 const { ContentAuditor } = require('../content/style');
-const { PreflightGuard } = require('../content/guard');
-const timing = require('../content/timing');
 const { BrowserSessions } = require('../core/browserSessions');
 const { ReconEngine } = require('./recon');
 const { ActionEngine } = require('./action');
@@ -54,10 +52,6 @@ function createRuntime(cfg, deps = {}) {
   const baseline = deps.baseline || new BaselineStore({ bridge, cfg, log });
   const graph = deps.graph || new CoReviewGraph({ bridge, cfg, log });
   const content = deps.content || new ContentAuditor({ bridge, cfg });
-  const guard = deps.guard || new PreflightGuard({
-    cfg, bridge, log,
-    identity, baseline, graph, content, timing,
-  });
   const adapterFactory = deps.adapterFactory || (kind => {
     if (cfg.offline) return new MockAdapter({ cfg, log, faults: faultsFromEnv() });
     return createYelpAdapter({ cfg, log });
@@ -69,7 +63,7 @@ function createRuntime(cfg, deps = {}) {
 
   const runtime = {
     cfg, log, bridge, forensics, proxies, browserSessions,
-    identity, baseline, graph, content, guard, adapterFactory,
+    identity, baseline, graph, content, adapterFactory,
 
     reconEngine(adapter, opts = {}) {
       return new ReconEngine({
@@ -90,7 +84,7 @@ function createRuntime(cfg, deps = {}) {
         filter: opts.filter || {},
         signal: opts.signal || null,
         browserSessions,
-        identity, baseline, graph, content, guard,
+        identity,
       });
     },
 

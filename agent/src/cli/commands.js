@@ -9,7 +9,7 @@ const { now, clampInt, formatBytes, truncate, atomicWrite, parseJson } = require
 const { readLock, isStale } = require('../core/lock');
 const { ProxyPool, requireProxies } = require('../state/proxies');
 const { killOrphanChromes, pruneProfiles } = require('../ops/chrome');
-const { Seeder } = require('../state/seed');
+const { Seeder, inlineTarget, parseTargetsFile } = require('../state/seed');
 const { planImport } = require('../state/importDone');
 const { ensure: ensureProxies, account: socksAccount, keyHint, readKey } = require('../state/proxiesApi');
 const { Orchestrator } = require('../engines/orchestrator');
@@ -20,7 +20,7 @@ const { usageText } = require('./args');
 const { readLegacy } = require('../state/legacy');
 const { planPosture } = require('../ops/posture');
 const {
-  cmdIdentity, cmdBaseline, cmdGraph, cmdContent, cmdPostcare, cmdEffort, cmdGate, cmdGuard, cmdObserve,
+  cmdIdentity, cmdBaseline, cmdGraph, cmdContent, cmdPostcare, cmdEffort, cmdGate, cmdObserve,
 } = require('./planCommands');
 
 function readPause(cfg) {
@@ -227,13 +227,29 @@ async function cmdInspect(ctx) {
   };
 }
 
-function cmdSeed(ctx) {
+async function cmdSeed(ctx) {
   const f = ctx.args.flags;
   const fromLegacy = f.noLegacy ? false : (f.fromLegacy !== false);
-  const seeder = new Seeder({ cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log });
+  const autoEnrich = !f.noAutoEnrich && !f.dryRun && !ctx.cfg.offline;
+  const inlineTargets = f.alias ? [inlineTarget(f.alias, f.text, f.rating)] : [];
+  const aliasSet = new Set(inlineTargets.map(t => t.alias));
+  try {
+    for (const q of parseTargetsFile(f.targets, f.text, f.rating)) aliasSet.add(q.alias);
+  } catch (e) { /* parseTargetsFile throws the same config error below */ }
+  let observer = null;
+  if (autoEnrich) {
+    const { Observer } = require('../engines/observer');
+    observer = new Observer({ cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log });
+  }
+  const seeder = new Seeder({ cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log, observer });
+  const enrich = await seeder.autoEnrich({
+    aliases: [...aliasSet], targets: inlineTargets, offline: !!ctx.cfg.offline,
+    autoEnrich: autoEnrich,
+  });
   const plan = seeder.plan({
     accountsFile: f.accounts,
     targetsFile: f.targets,
+    inlineTargets,
     fromLegacy,
     accountsOnly: !!f.accountsOnly,
     onlyTargets: !!f.targetsOnly,
@@ -243,6 +259,8 @@ function cmdSeed(ctx) {
     all: !!f.all,
     dryRun: !!f.dryRun,
   });
+  plan.enrich = enrich;
+  const failedEnrich = enrich.rows.filter(r => !r.complete);
   const ok = plan.items > 0 || plan.dryRun;
   return {
     ok,
@@ -254,13 +272,18 @@ function cmdSeed(ctx) {
       skippedExists: plan.skipped.exists,
       skippedNoText: plan.skipped.noText,
       skippedNoAccount: plan.skipped.noAccount,
+      notEnriched: plan.skipped.notEnriched,
+      enriched: enrich.enriched,
+      enrichFailed: failedEnrich.length,
       source: plan.source,
       limitHit: plan.limitHit ? 'yes' : 'no',
     },
     data: plan,
     next: plan.items > 0
-      ? ['node agent/bin/cli.js recon --limit 5 --json', 'node agent/bin/cli.js status --json']
-      : ['node agent/bin/cli.js status --json', 'node agent/bin/cli.js doctor --json'],
+      ? ['node agent/bin/cli.js run --limit 1 --json', 'node agent/bin/cli.js status --json']
+      : (failedEnrich.length
+        ? ['node agent/bin/cli.js observe --enrich --alias ' + failedEnrich[0].alias + ' --json']
+        : ['node agent/bin/cli.js status --json']),
   };
 }
 
@@ -290,7 +313,8 @@ async function runStages(ctx, mode) {
   }
   const hardMs = ctx.hardTimeoutMs;
   const limit = f.all ? Number.MAX_SAFE_INTEGER : (f.limit || ctx.cfg.limits.default);
-  if (!ctx.cfg.offline) requireProxies(ctx.proxies);
+  const dryRun = !!f.dryRun;
+  if (!ctx.cfg.offline && !dryRun) requireProxies(ctx.proxies);
   if (f.resetBreaker) {
     for (const name of ['recon', 'action']) {
       try { ctx.bridge.kvSet(`breaker:${name}`, JSON.stringify({ state: 'CLOSED', trips: 0, openedAt: 0, openUntil: 0, probes: 0, lastCode: null, buf: [] })); } catch (e) { /* best effort */ }
@@ -311,7 +335,7 @@ async function runStages(ctx, mode) {
     mode,
     limit,
     all: !!f.all,
-    simulate: !!f.dryRun && (mode === 'action' || mode === 'both'),
+    simulate: dryRun,
     concurrency: f.concurrency,
     accountId: f.accountId,
     rate: f.rate,
@@ -320,19 +344,23 @@ async function runStages(ctx, mode) {
     budgetMs: Math.max(1000, hardMs - 750),
   });
   const exit = decideExit(outcome);
-  ctx.bridge.recordRun({
-    startedAt: now() - outcome.ms,
-    endedAt: now(),
-    cmd: ctx.args.cmd,
-    mode,
-    processed: outcome.processed,
-    exitCode: exit,
-    counters: outcome,
-  });
+  // A plan run is read-only: no run row, no state transition.
+  if (!dryRun) {
+    ctx.bridge.recordRun({
+      startedAt: now() - outcome.ms,
+      endedAt: now(),
+      cmd: ctx.args.cmd,
+      mode,
+      processed: outcome.processed,
+      exitCode: exit,
+      counters: outcome,
+    });
+  }
   const st = statusData(ctx);
   const summary = {
     mode,
     ...(f.dryRun ? { dryRun: 1 } : {}),
+    planned: Array.isArray(outcome.plan) ? outcome.plan.length : 0,
     processed: outcome.processed,
     reconPassed: outcome.recon.passed,
     done: outcome.action.done,
@@ -361,7 +389,9 @@ async function runStages(ctx, mode) {
     exit,
     summary,
     data: outcome,
-    next: suggestNext({ status: st, outcome }),
+    next: f.dryRun
+      ? ['node agent/bin/cli.js run --limit 1 --json', 'node agent/bin/cli.js status --json']
+      : suggestNext({ status: st, outcome }),
   };
 }
 
@@ -883,7 +913,6 @@ const REGISTRY = {
   postcare: { run: cmdPostcare, lock: false },
   effort: { run: cmdEffort, lock: false },
   gate: { run: cmdGate, lock: false },
-  guard: { run: cmdGuard, lock: false },
   observe: { run: cmdObserve, lock: false },
   'import-done': { run: cmdImportDone, lock: true, lockUnlessDryRun: true },
   proxies: {
@@ -891,9 +920,9 @@ const REGISTRY = {
     lock: true,
     lockWhen: p => (p.flags.action || 'status') !== 'status' && !p.flags.dryRun,
   },
-  recon: { run: ctx => cmdRun(ctx, 'recon'), lock: true },
-  act: { run: ctx => cmdRun(ctx, 'action'), lock: true },
-  run: { run: ctx => cmdRun(ctx, 'both'), lock: true },
+  recon: { run: ctx => cmdRun(ctx, 'recon'), lock: true, lockUnlessDryRun: true },
+  act: { run: ctx => cmdRun(ctx, 'action'), lock: true, lockUnlessDryRun: true },
+  run: { run: ctx => cmdRun(ctx, 'both'), lock: true, lockUnlessDryRun: true },
   'retry-dead': { run: cmdRetryDead, lock: true, lockUnlessDryRun: true },
   clean: { run: cmdClean, lock: true, lockUnlessDryRun: true },
   sweep: { run: cmdSweep, lock: true },
@@ -916,6 +945,6 @@ function needsLock(parsed) {
 module.exports = {
   REGISTRY, needsLock, statusData, flatStatus,
   cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdRetryDead, cmdClean, cmdSweep, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion,
-  cmdIdentity, cmdBaseline, cmdGraph, cmdContent, cmdPostcare, cmdEffort, cmdGate, cmdGuard, cmdObserve,
+  cmdIdentity, cmdBaseline, cmdGraph, cmdContent, cmdPostcare, cmdEffort, cmdGate, cmdObserve,
   selectResourceCode,
 };

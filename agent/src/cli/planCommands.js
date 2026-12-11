@@ -19,7 +19,6 @@ const { BaselineStore } = require('../state/baseline');
 const { PostCare } = require('../state/postcare');
 const { CoReviewGraph } = require('../analytics/graph');
 const { ContentAuditor } = require('../content/style');
-const { PreflightGuard } = require('../content/guard');
 const { EffortLedger, PACKAGES } = require('../core/governance');
 const { Observer } = require('../engines/observer');
 const path = require('path');
@@ -320,24 +319,6 @@ function cmdGate(ctx) {
   return ok({ next: r.next, canScale: r.canScale, canaryPct: r.canaryPct }, r);
 }
 
-function cmdGuard(ctx) {
-  const f = ctx.args.flags;
-  const action = f.action || 'summary';
-  const g = new PreflightGuard({
-    cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log,
-    identity: new IdentityStore({ bridge: ctx.bridge, cfg: ctx.cfg, log: ctx.log }),
-    baseline: new BaselineStore({ bridge: ctx.bridge, cfg: ctx.cfg, log: ctx.log }),
-    graph: new CoReviewGraph({ bridge: ctx.bridge, cfg: ctx.cfg, log: ctx.log }),
-    content: new ContentAuditor({ bridge: ctx.bridge, cfg: ctx.cfg }),
-  });
-  const sum = g.summary(f.limit || 20);
-  if (action === 'log') {
-    const rows = ctx.bridge.db.prepare('SELECT * FROM guard_log ORDER BY id DESC LIMIT ?').all(Math.max(1, f.limit || 20));
-    return ok({ rows: rows.length, blocked: sum.blocked }, { ...sum, rows });
-  }
-  return ok({ checks: sum.total, blocked: sum.blocked }, sum);
-}
-
 function cmdObserve(ctx) {
   const f = ctx.args.flags;
   if (f.report) {
@@ -379,4 +360,4 @@ function cmdObserve(ctx) {
   }
 }
 
-module.exports = { cmdIdentity, cmdBaseline, cmdGraph, cmdContent, cmdPostcare, cmdEffort, cmdGate, cmdGuard, cmdObserve };
+module.exports = { cmdIdentity, cmdBaseline, cmdGraph, cmdContent, cmdPostcare, cmdEffort, cmdGate, cmdObserve };

@@ -39,7 +39,7 @@ agent:
     proxyTtlSec: 1800
     defaultTz: null                 # no implicit fallback; account city decides
     actionWatermark: 4              # stop recon when action backlog >= this
-    linkMaxAttempts: 2              # magic link = dirty exit: rotate IP up to 2 tries, then needs_email
+    linkMaxAttempts: 10             # magic link = dirty exit: rotate IP up to 10 tries, then needs_email
     linkRotateMs: 600000            # 10 min backoff between magic-link exit rotations; never trips breaker:recon
   action:
     concurrency: 1
@@ -48,13 +48,9 @@ agent:
     retryBaseMs: 1500
     retryMaxMs: 120000
     browserConcurrency: 1
-    targetCooldownMs: 300000        # floor only; target freshness is enforced in seed
-    accountCooldownMs: 86400000
     proxyCooldownMs: 750
     proxyJitterMs: 750
     proxyMaxWaitMs: 5000
-    guardDeferMs: 21600000          # 6h release for time-dependent guard blocks
-    maxDefers: 6                    # Nth defer quarantines as MAX_DEFERS_EXCEEDED
   chrome:
     launchMinMs: 2000
     launchMaxMs: 5000

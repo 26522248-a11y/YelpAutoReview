@@ -43,27 +43,20 @@ Hai engine tách rời, gặp nhau qua một SQLite WAL (`agent/data/bridge.db`)
 7. Chỉ có **một entrypoint** `agent/bin/cli.js`. Không tạo lại các hệ legacy đã xoá — tra lịch sử bằng tag `archive/pre-cleanup-c1b0dec`.
 8. Lịch sử trước khi dọn cấu trúc nằm ở tag **`archive/pre-cleanup-c1b0dec`** (`git show archive/pre-cleanup-c1b0dec:<path>`).
 
-## 2.1. Chạy thật thăm dò (bắt buộc, tuần tự)
+## 2.1. SOP 1 job thật (đúng 2 bước)
 
 ```powershell
-# 1) preflight + proxy sống
-node agent/bin/cli.js doctor --probe --json          # exit 0, probe ok
+# 1) nạp việc — tự enrich target nếu thiếu (bỏ qua khi --offline/--no-auto-enrich)
+node agent/bin/cli.js seed --accounts <file> --alias <A> --rating 5 --text "<B>" --json
+# hoặc nhiều job: seed --accounts <file> --targets <file> --json
 
-# 2) 1 item, không mutation (Recon thật + Action mô phỏng)
-node agent/bin/cli.js run --limit 1 --dry-run --json # exit 0
-node agent/bin/cli.js status --json                  # item vẫn RECON_PASSED
-
-# 3) đúng 1 mutation thật
-node agent/bin/cli.js run --limit 1 --json           # exit 0
-node agent/bin/cli.js inspect --state ACTION_DONE --limit 1 --json
-# đối chiếu trên Yelp: đúng biz/rating/text, không bị lọc ngay
-
-# 4) chỉ khi (2)+(3) sạch mới bật daemon
-node agent/bin/daemon.js
-# service manager (NSSM/systemd) bọc ngoài process này; repo không kèm unit file
+# 2) chạy thật — tự kiểm proxy pinned trước khi mở Chrome
+node agent/bin/cli.js run --limit 1 --json
 ```
 
-Nếu bước 1–3 lỗi: **dừng**, đọc `error.hint` + snapshot, sửa tay, test, rồi làm lại từ (1). Không bật `daemon.js` khi chưa qua (3).
+Nếu bước 1 trả `enrichFailed > 0`: xử lý proxy/`YELP_FUSION_API_KEY` rồi chạy lại `seed`, **không** chuyển sang bước 2 khi item chưa được tạo. Nếu bước 2 lỗi: đọc `error.hint` + `status --json`; chỉ bật `daemon.js` sau khi 1 job thật đã `ACTION_DONE`.
+
+`--dry-run` là **plan-only**: chỉ đọc DB + `core/policy.js`, in `plan[]` (`itemId/account/metro/pinnedProxy/alias/rating/textLen/policyPass/blockReason`), không claim item, không mở Chrome, không gọi Yelp. Dùng khi cần xem trước, không phải bước bắt buộc.
 
 ## 3. Bảng lệnh
 
@@ -72,11 +65,12 @@ Nếu bước 1–3 lỗi: **dừng**, đọc `error.hint` + snapshot, sửa tay
 | `node agent/bin/cli.js status --json` | hiện trạng + next | read-only, không lock |
 | `node agent/bin/cli.js doctor --json` | preflight môi trường | thêm `--probe` để test proxy |
 | `node agent/bin/cli.js seed --from-legacy --dry-run --json` | xem sẽ nạp gì từ legacy | legacy archive dưới `_local/archive/` |
-| `node agent/bin/cli.js seed --accounts <file> --targets <file> --limit 20 --json` | nạp việc | idempotent |
+| `node agent/bin/cli.js seed --accounts <file> --targets <file> --limit 20 --json` | nạp việc | idempotent, auto-enrich mặc định |
+| `node agent/bin/cli.js seed --accounts <file> --alias <A> --text "<B>" --json` | job lẻ, không cần targets file | auto-enrich nếu target thiếu |
 | `node agent/bin/cli.js recon --limit 5 --json` | chỉ tầng 1 | `--account-id` để khoanh |
-| `node agent/bin/cli.js act --limit 3 --dry-run --json` | mô phỏng tầng 2 | không gửi mutation |
 | `node agent/bin/cli.js act --limit 3 --json` | đăng thật | `--rate 0.5` nếu 429 |
-| `node agent/bin/cli.js run --limit 3 --dry-run --json` | cả 2 tầng, mô phỏng | dùng để test sau sửa code |
+| `node agent/bin/cli.js run --limit 3 --dry-run --json` | in kế hoạch | plan-only, không Chrome/mạng |
+| `node agent/bin/cli.js run --limit 3 --json` | chạy thật cả 2 tầng | SOP chính |
 | `node agent/bin/cli.js inspect --id <id> --json` | soi 1 item | có event + session summary |
 | `node agent/bin/cli.js inspect --snapshot --json` | đọc drift snapshot | trả `head` + `missing` |
 | `node agent/bin/cli.js retry-dead --state QUARANTINE --limit 3 --json` | mở khoá cách ly | `--code SCHEMA_DRIFT` để lọc |
@@ -117,6 +111,8 @@ Flags chung: `--json --offline --data DIR --proxies FILE --config FILE --timeout
 |---|---|
 | API/DOM Yelp (resolve/profile/verify/create) | `agent/src/adapters/yelp.js` |
 | Hợp đồng dữ liệu recon/action | `agent/src/core/schema.js` |
+| Cooldown/preflight duy nhất (seed + action) | `agent/src/core/policy.js` |
+| Kế hoạch `--dry-run` (plan-only) | `agent/src/ops/preview.js` |
 | Máy trạng thái, claim, lease, idempotency | `agent/src/state/bridge.js` |
 | Session/proxy affinity, TTL | `agent/src/state/session.js` |
 | Proxy parse/health/cooldown | `agent/src/state/proxies.js` |
@@ -144,7 +140,7 @@ Sau MỌI thay đổi: `npm test` và `node agent/bin/cli.js run --offline --lim
 - `adapters.actionTransport: browser` (mặc định) chạy toàn bộ mutation trong Chrome thật. `impit`/`http` chỉ dùng để debug.
 - Chrome handoff recon→action dùng `BrowserSessions` (`agent/src/core/browserSessions.js`): TTL `chrome.browserSessionTtlMs` (mặc định 120s), dọn trong housekeeping 60s, đóng khi `pause`/`stop`/`recycleAfter`. Khi transport là `browser`, `actionWatermark` hiệu lực bị ép về 1 để không giữ nhiều Chrome chờ.
 - Pinned proxy được kiểm tra health trước khi dùng: `dead` → `PINNED_PROXY_DEAD` (quarantine, cần re-pin); đang cooldown → `PINNED_PROXY_COOLDOWN` (defer tới `health.until`, không đốt `attempts_recon`). `sticky_proxy_id` mới lưu full key; `proxy_session` giữ user/session suffix cho gateway.
-- Magic link (`row.state=link`, kể cả màn hình `sending a login link`) là **exit bẩn**, không phải trạng thái account: recon báo fail exit cũ rồi xoay sang exit mới **cùng metro/vùng** bằng chứng cứ trong credential (`country/state/session` của pool `host:port:user:pass`, hoặc suffix `-city-<slug>` cho gateway `user:pass`); không chứng minh được vùng (IP tĩnh không geo, state khác) → dừng. Retry trên mã riêng `LINK_ROTATE_RETRY` (retryable, backoff `recon.linkRotateMs` mặc định 10 phút, **không** tính vào `breaker:recon`). Budget đếm theo account (`accounts.link_attempts`), reset chỉ khi login/profile thành công hoặc `retry-dead` (unlock tường minh, cũng gỡ `needs_email`); chạy `seed` thường **không** mở khoá. Hết `recon.linkMaxAttempts` (mặc định 2) mới đánh `needs_email` + quarantine item.
+- Magic link (`row.state=link`, kể cả màn hình `sending a login link`) là **exit bẩn**, không phải trạng thái account: recon báo fail exit cũ rồi xoay sang exit mới **cùng metro/vùng** bằng chứng cứ trong credential (`country/state/session` của pool `host:port:user:pass`, hoặc suffix `-city-<slug>` cho gateway `user:pass`); không chứng minh được vùng (IP tĩnh không geo, state khác) → dừng. Retry trên mã riêng `LINK_ROTATE_RETRY` (retryable, backoff `recon.linkRotateMs` mặc định 10 phút, **không** tính vào `breaker:recon`). Budget đếm theo account (`accounts.link_attempts`), reset chỉ khi login/profile thành công hoặc `retry-dead` (unlock tường minh, cũng gỡ `needs_email`); chạy `seed` thường **không** mở khoá. Hết `recon.linkMaxAttempts` (mặc định 10) mới đánh `needs_email` + quarantine item.
 - Observer chỉ trả `not_found` khi cả bucket filtered/removed và public feed đọc thành công. Feed lỗi/schema đổi → `unknown`, cohort giữ `checked_at = NULL` để retry; log `observer_feed_drift`.
 - Mutation timeout hoặc CTA `Edit review` được đối chiếu qua `listMyReviews(ctx)` trước khi submit lại: có review → `ACTION_DONE` / `already`, không tạo drift snapshot.
 - Cảnh báo cục bộ: `runner.hookCommand: "node agent/bin/alert.js"` → `agent/data/ALERT.json` + beep khi exit 2/3/4 hoặc `PAUSED_NEEDS_HUMAN`.

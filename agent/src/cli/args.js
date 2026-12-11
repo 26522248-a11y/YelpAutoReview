@@ -67,6 +67,8 @@ const COMMANDS = {
       all: { type: 'bool' },
       'accounts-only': { type: 'bool' },
       'targets-only': { type: 'bool' },
+      'no-auto-enrich': { type: 'bool' },
+      alias: { type: 'string' },
       'dry-run': { type: 'bool' },
     },
     positional: 0,

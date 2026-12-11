@@ -29,7 +29,7 @@ _local/           dữ liệu/proxy/archive (gitignored, không commit)
 ```powershell
 node agent/bin/cli.js status --json                 # read-only
 node agent/bin/cli.js seed --accounts ... --targets ... --limit 10 --json
-node agent/bin/cli.js run --limit 1 --dry-run --json   # mô phỏng, không mutation
+node agent/bin/cli.js run --limit 1 --dry-run --json   # plan-only: không Chrome, không mutation
 node agent/bin/cli.js run --limit 1 --reset-breaker --json
 node agent/bin/cli.js observe --verify --json       # đọc cohort due, ẩn danh
 node agent/bin/cli.js observe --enrich --alias <alias> --json

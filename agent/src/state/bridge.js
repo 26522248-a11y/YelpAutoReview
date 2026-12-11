@@ -794,23 +794,6 @@ class Bridge {
     } catch (e) { /* rotation is best effort */ }
   }
 
-  // Dry-run must not consume the item: keep it actionable (RECON_PASSED) so the
-  // immediate real run after `--dry-run` actually hits the adapter.
-  simulateAction(id, result) {
-    return this._tx(() => {
-      const cur = this.get(id);
-      if (!cur) throw new AppError(CODES.UNKNOWN_ERROR, `missing item ${id}`);
-      const r = this._transition(id, ['ACTION_LOCKED'], 'RECON_PASSED', {
-        result_json: JSON.stringify(result || {}),
-        lease_owner: null, lease_until: null, next_run_at: 0,
-        attempts_action: Math.max(0, Number(cur.attempts_action || 0) - 1),
-        error_code: null, error_msg: null,
-      });
-      this.event(id, 'action', 'ACTION_SIMULATED', null, { planned: result && result.planned });
-      return r;
-    });
-  }
-
   completeAction(id, result, opts = {}) {
     const wantOutbox = opts.outbox !== false;
     return this._tx(() => {
@@ -846,51 +829,6 @@ class Bridge {
       });
       this.event(id, 'action', 'ACTION_RETRY', code, { message: truncate(message, 300), nextRunAt });
       return r;
-    });
-  }
-
-  // Guard refusal with a per-item budget. Time-dependent constraints get a new
-  // release date instead of a retry, but never indefinitely: the Nth defer
-  // quarantines the item as MAX_DEFERS_EXCEEDED. Static failures never reach
-  // this method (action.js quarantines them immediately).
-  deferAction(id, owner, { delayMs, reason, maxDefers } = {}) {
-    const cap = Math.max(1, Number(maxDefers == null ? 6 : maxDefers));
-    const delay = Math.max(0, Number(delayMs || 0));
-    return this._tx(() => {
-      const cur = this.get(id);
-      if (!cur) throw new AppError(CODES.UNKNOWN_ERROR, `missing item ${id}`);
-      if (cur.state !== 'ACTION_LOCKED') {
-        throw new AppError(CODES.LEASE_EXPIRED, `defer rejected for ${id} (state=${cur.state})`);
-      }
-      if (owner && cur.lease_owner && cur.lease_owner !== owner) {
-        throw new AppError(CODES.LEASE_EXPIRED, `defer rejected for ${id} (lease owner ${cur.lease_owner})`);
-      }
-      const count = Number(cur.defer_count || 0) + 1;
-      const note = truncate(String(reason || 'guard'), 400);
-      if (count >= cap) {
-        const r = this._transition(id, ['ACTION_LOCKED'], 'QUARANTINE', {
-          defer_count: count,
-          last_defer_reason: note,
-          lease_owner: null,
-          lease_until: null,
-          next_run_at: Number.MAX_SAFE_INTEGER,
-          error_code: 'MAX_DEFERS_EXCEEDED',
-          error_msg: `defer budget ${count}/${cap}: ${note}`,
-        });
-        this.event(id, 'action', 'QUARANTINE', 'MAX_DEFERS_EXCEEDED', { deferCount: count, maxDefers: cap, reason: note });
-        return { ...r, deferred: false, quarantined: true, deferCount: count, maxDefers: cap };
-      }
-      const r = this._transition(id, ['ACTION_LOCKED'], 'RECON_PASSED', {
-        defer_count: count,
-        last_defer_reason: note,
-        lease_owner: null,
-        lease_until: null,
-        next_run_at: now() + delay,
-        error_code: CODES.GUARD_BLOCKED,
-        error_msg: `deferred ${count}/${cap}: ${note}`,
-      });
-      this.event(id, 'action', 'ACTION_DEFERRED', CODES.GUARD_BLOCKED, { deferCount: count, maxDefers: cap, delayMs: delay, reason: note });
-      return { ...r, deferred: true, quarantined: false, deferCount: count, maxDefers: cap };
     });
   }
 

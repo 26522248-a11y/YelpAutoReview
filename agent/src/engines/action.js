@@ -8,11 +8,8 @@ const { classifyError, DriftError, AppError, CODES } = require('../core/errors')
 const { validateCreate } = require('../core/schema');
 const { withTimeout, backoffMs, now, truncate, sleep } = require('../core/util');
 const { IdentityStore } = require('../state/identity');
-const { BaselineStore } = require('../state/baseline');
-const { CoReviewGraph } = require('../analytics/graph');
-const { ContentAuditor } = require('../content/style');
-const { PreflightGuard } = require('../content/guard');
-const timing = require('../content/timing');
+const policy = require('../core/policy');
+const { sampleTimeVisited } = require('../content/timing');
 
 const VALID_VERDICTS = new Set(['created', 'already', 'needs_email', 'create_error', 'blocked']);
 
@@ -39,14 +36,6 @@ class ActionEngine {
     this.signal = opts.signal || null;
     this.browserSessions = opts.browserSessions || null;
     this.identity = opts.identity || new IdentityStore({ bridge: opts.bridge, cfg: opts.cfg, log: this.log });
-    this.baseline = opts.baseline || new BaselineStore({ bridge: opts.bridge, cfg: opts.cfg, log: this.log });
-    this.graph = opts.graph || new CoReviewGraph({ bridge: opts.bridge, cfg: opts.cfg, log: this.log });
-    this.content = opts.content || new ContentAuditor({ bridge: opts.bridge, cfg: opts.cfg });
-    this.guard = opts.guard || new PreflightGuard({
-      cfg: opts.cfg, bridge: opts.bridge, log: this.log,
-      identity: this.identity, baseline: this.baseline, graph: this.graph,
-      content: this.content, timing,
-    });
   }
 
   _reportProxy(ctx, ok, code) {
@@ -57,12 +46,22 @@ class ActionEngine {
     } catch (e) { /* reporting is best effort */ }
   }
 
+  // Pacing comes from core/policy — the same functions the seeder uses, so a
+  // job cannot pass seed and then be refused by a different number here.
   async _pace(item, ctx) {
     const a = this.cfg.action;
-    const accountWait = this.bridge.accountCooldownWait(item.account, a.accountCooldownMs, 0);
-    if (accountWait > 0) return { skip: true, waitMs: accountWait, reason: CODES.ACCOUNT_COOLDOWN };
-    const targetWait = this.bridge.targetCooldownWait(item.target, a.targetCooldownMs);
-    if (targetWait > 0) return { skip: true, waitMs: targetWait, reason: CODES.TARGET_COOLDOWN };
+    const account = this.bridge.getAccount(item.account) || { email: item.account };
+    const target = this.bridge.getTarget(item.target) || {};
+    const verdict = policy.preflight({
+      cfg: this.cfg, account, target, alias: item.target,
+      text: (item.payload && item.payload.text) != null ? item.payload.text : null,
+      nowMs: now(),
+    });
+    const wait = verdict.blockers.find(b => Number(b.waitMs) > 0);
+    if (wait) return { skip: true, waitMs: Number(wait.waitMs), reason: wait.code };
+    const staticBlock = verdict.blockers.find(b => !(Number(b.waitMs) > 0));
+    if (staticBlock) return { skip: false, blocked: staticBlock };
+
     const px = ctx.proxy ? ctx.proxy() : null;
     const proxyKey = px && px.key ? px.key : 'direct';
     const proxy = this.bridge.reserveProxy(proxyKey, a.proxyCooldownMs, a.proxyJitterMs);
@@ -129,7 +128,7 @@ class ActionEngine {
     }
   }
 
-  _completeAlready(item, hit, via, mutated) {
+  _completeAlready(item, hit, via, mutated, timeVisited) {
     const encid = hit && hit.encid ? String(hit.encid) : null;
     const result = {
       verdict: 'already',
@@ -138,6 +137,7 @@ class ActionEngine {
       status: 200,
       code: encid ? null : 'CANNOT_CREATE_REVIEW_UPDATE',
       via,
+      timeVisited: Number(timeVisited) || null,
       shape: { kind: 'reconcile' },
     };
     this.bridge.completeAction(item.id, result, {
@@ -173,8 +173,8 @@ class ActionEngine {
     const item = this.bridge.claim('action', owner, this.filter);
     if (!item) return null;
     const handle = this._takeHandle(item.account);
-    const simulate = !!opts.simulate;
     let mutated = false;
+    let visitTs = null;
     let ctx = null;
     let submitStarted = false;
     try {
@@ -188,61 +188,33 @@ class ActionEngine {
         return { id: item.id, state: 'NEW', code: CODES.SESSION_EXPIRED, ms: now() - t0, mutated: false };
       }
 
-      // 2) Dry-run: mutate nothing, persist the plan but keep the item ready.
-      if (simulate && this.cfg.adapters.actionTransport === 'browser' && this.adapter.previewJourney) {
-        const payload = item.payload || {};
-        const acc = this.bridge.getAccount(item.account) || {};
-        const preview = await this.adapter.previewJourney(ctx, {
-          biz: payload.biz || (item.recon && item.recon.biz),
-          rating: payload.rating || 5,
-          text: payload.text || '',
-          ts: payload.ts,
-          id: item.id,
-          alias: item.target,
-          tz: acc.tz || payload.tz || null,
-          locale: acc.locale || 'en-US',
-          city: acc.city || null,
-          profileDir: acc.profile_dir || null,
-          handle,
-        });
-        this.bridge.simulateAction(item.id, {
-          verdict: 'preview', encid: null, status: 0, simulated: true,
-          planned: { alias: item.target, preview },
-        });
-        this.log.info('action_preview', { id: item.id, account: item.account, journey: preview && preview.journey ? preview.journey.ok : false });
-        return { id: item.id, state: 'RECON_PASSED', code: CODES.OK, verdict: 'preview', simulated: true, ms: now() - t0, mutated: false };
-      }
-
-      if (simulate) {
-        const payload = item.payload || {};
-        this.bridge.simulateAction(item.id, {
-          verdict: 'created', encid: null, status: 0, simulated: true,
-          planned: {
-            alias: item.target,
-            biz: payload.biz || (item.recon && item.recon.biz) || null,
-            rating: payload.rating || (item.recon && item.recon.rating) || 5,
-            textChars: String(payload.text || '').length,
-          },
-        });
-        this.log.info('action_simulated', { id: item.id, account: item.account, alias: item.target });
-        return { id: item.id, state: 'RECON_PASSED', code: CODES.OK, verdict: 'created', simulated: true, ms: now() - t0, mutated: false };
-      }
-
       // 3) Real mutation, hard timeout, then strict shape validation.
       // A retry may be the last survivor of a submit whose response was lost.
       // Reconcile the author's own review list BEFORE submitting again.
-      if (Number(item.attempts_action || 1) > 1) {
-        const existing = await this._existingReview(ctx, item);
-        if (existing) return this._completeAlready(item, existing, 'pre-retry-reconcile', false);
-      }
       const payload = item.payload || {};
       const acc = this.bridge.getAccount(item.account) || {};
       const target = this.bridge.getTarget(item.target) || {};
+      // timeVisited is sampled here, at execution time, from the target's real
+      // opening hours. Items that waited days in cooldown therefore still claim
+      // a plausible visit. Legacy items keep their frozen value.
+      const visitTsValue = Number(payload.timeVisited || payload.ts || 0)
+        || sampleTimeVisited({
+          now: Date.now(),
+          seed: `action:${item.id}:${item.attempts_action || 1}`,
+          hours: policy.parseHours(target.hours_json) || undefined,
+          minDays: 1,
+          maxDays: 21,
+        }).ts;
+      visitTs = visitTsValue;
+      if (Number(item.attempts_action || 1) > 1) {
+        const existing = await this._existingReview(ctx, item);
+        if (existing) return this._completeAlready(item, existing, 'pre-retry-reconcile', false, visitTs);
+      }
       const job = {
         biz: payload.biz || (item.recon && item.recon.biz),
         rating: payload.rating || (item.recon && item.recon.rating) || 5,
         text: payload.text || (item.recon && item.recon.text) || '',
-        ts: payload.ts || undefined,
+        ts: visitTsValue,
         tz: acc.tz || payload.tz || null,
         locale: acc.locale || 'en-US',
         city: acc.city || target.city || payload.city || null,
@@ -250,7 +222,7 @@ class ActionEngine {
         alias: item.target,
         id: item.id,
         reviewOrigin: payload.reviewOrigin || null,
-        timeVisited: payload.timeVisited || payload.ts || undefined,
+        timeVisited: visitTs,
         handle,
       };
       if (!job.biz) throw new AppError(CODES.VALIDATION_FAILED, 'item has no business encid');
@@ -259,8 +231,9 @@ class ActionEngine {
       // The target slot is reserved at the submit boundary, never before it.
       // A browser create calls onPhase('submit') immediately before the click;
       // non-browser transports reserve just before their request.
+      const targetCooldown = policy.targetCooldownMs(this.cfg, target.review_count, item.target);
       const reserveTargetSlot = () => {
-        const slot = this.bridge.reserveTarget(item.target, this.cfg.action.targetCooldownMs, 0);
+        const slot = this.bridge.reserveTarget(item.target, targetCooldown, 0);
         if (slot.waitMs > 0) {
           throw new AppError(CODES.TARGET_COOLDOWN, `target cooldown ${slot.waitMs}ms`, {
             retryAfterMs: slot.waitMs,
@@ -270,49 +243,17 @@ class ActionEngine {
       };
       job.onPhase = phase => { if (phase === 'submit') reserveTargetSlot(); };
 
-      // 2.5) Preflight gates. Same rules as the seeder, evaluated against the
-      // frozen session. A refusal defers the item without burning an attempt.
-      const guard = this.guard.run({
-        stage: 'action',
-        itemId: item.id,
-        account: item.account,
-        alias: item.target,
-        text: job.text,
-        rating: job.rating,
-        visitedAt: payload.timeVisited || payload.ts,
-        now: now(),
-        target: { priority: Number(item.priority || 0) >= 10 ? 'vip' : '' },
-        session: { tz: ctx.tz, ip: ctx.ip, city: payload.city || null },
-      });
-      if (!guard.ok) {
-        // Static refusal: the input cannot become valid by waiting. Quarantine
-        // instead of deferring, so the queue cannot grow an immortal item.
-        if (guard.staticBlockers.length) {
-          this.bridge.quarantine(item.id, {
-            code: CODES.GUARD_BLOCKED,
-            message: `static:${guard.staticBlockers.join(',')}`,
-            stage: 'action',
-          });
-          this.log.warn('action_guard_static', { id: item.id, account: item.account, reasons: guard.staticBlockers.slice(0, 4).join(',') });
-          return { id: item.id, state: 'QUARANTINE', code: CODES.GUARD_BLOCKED, guard, ms: now() - t0, mutated: false };
-        }
-        // Time-dependent refusal: release with a new date, no attempt burned,
-        // but counted against the defer budget. The Nth defer quarantines.
-        const defer = this.bridge.deferAction(item.id, owner, {
-          delayMs: guard.deferMs,
-          reason: guard.blockers.join(','),
-          maxDefers: Number(this.cfg.action.maxDefers || 6),
-        });
-        if (defer.quarantined) {
-          this.log.warn('action_guard_max_defers', { id: item.id, account: item.account, deferCount: defer.deferCount });
-          return { id: item.id, state: 'QUARANTINE', code: CODES.MAX_DEFERS_EXCEEDED, guard, ms: now() - t0, mutated: false };
-        }
-        this.log.info('action_guard_deferred', { id: item.id, account: item.account, reasons: guard.blockers.slice(0, 4).join(','), deferMs: guard.deferMs, deferCount: defer.deferCount });
-        return { id: item.id, state: 'RECON_PASSED', code: CODES.GUARD_BLOCKED, guard, ms: now() - t0, mutated: false };
-      }
-      if (guard.wouldBlock) this.log.info('action_guard_shadow', { id: item.id, reasons: guard.blockers.slice(0, 4).join(',') });
-
       const pace = await this._pace(item, ctx);
+      if (pace.blocked) {
+        // Static refusal: no timer can fix it, so quarantine instead of spinning.
+        this.bridge.quarantine(item.id, {
+          code: pace.blocked.code,
+          message: pace.blocked.message,
+          stage: 'action',
+        });
+        this.log.warn('action_policy_blocked', { id: item.id, account: item.account, code: pace.blocked.code });
+        return { id: item.id, state: 'QUARANTINE', code: pace.blocked.code, ms: now() - t0, mutated: false };
+      }
       if (pace.skip) {
         const next = now() + pace.waitMs;
         this.bridge.retryAction(item.id, {
@@ -359,7 +300,7 @@ class ActionEngine {
             missing: ['data.createReview.review.encid', 'review_id'],
           });
         }
-        const result = { verdict: res.verdict, encid: res.encid, reviewId: res.encid, status: res.status, code: res.code || null, via: res.via || null, shape: res.shape };
+        const result = { verdict: res.verdict, encid: res.encid, reviewId: res.encid, status: res.status, code: res.code || null, via: res.via || null, timeVisited: Number(visitTs) || null, shape: res.shape };
         if (res.journey) result.shape = { ...(result.shape || {}), journey: res.journey };
         this.bridge.completeAction(item.id, result, { outbox: !!(this.cfg.legacyOutbox && this.cfg.legacyOutbox.enabled === true) });
         this._bumpAccount(item, res.verdict === 'created');
@@ -417,7 +358,7 @@ class ActionEngine {
       // second submission that later reads as an edit-CTA drift.
       if ([CODES.NETWORK_TIMEOUT, CODES.TIMEOUT].includes(info.code) && ctx && (submitStarted || attempts > 1)) {
         const existing = await this._existingReview(ctx, item);
-        if (existing) return this._completeAlready(item, existing, 'timeout-reconcile', submitStarted);
+        if (existing) return this._completeAlready(item, existing, 'timeout-reconcile', submitStarted, visitTs);
       }
 
       // Proxy or auth failure invalidates the frozen session: Recon must refresh it.
