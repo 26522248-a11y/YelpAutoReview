@@ -1612,6 +1612,115 @@ test('identity, content, effort and gate CLI commands answer in one JSON object'
   assert.equal(bad.json.code, 'USAGE_ERROR');
 });
 
+test('identity import with proxy syncs accounts, protects pins/state, and supports legacy CSV', () => {
+  const dir = tmpDir('identity-batch');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.upsertAccount({ email: 'batch@example.com', pass: 'x', state: 'valid', review_count: 5 });
+    bridge.upsertAccount({
+      email: 'locked@example.com', pass: 'x', state: 'needs_email', review_count: 2, linkAttempts: 2,
+      city: 'Norfolk', tz: 'America/New_York', metro: 'Norfolk', stickyProxyId: '127.0.0.1:9001',
+      hiddenRate: 0.25,
+    });
+    const { IdentityStore } = require('../src/state/identity');
+    const ids = new IdentityStore({ bridge, cfg: loadConfig({ dataDir: dir }), log: { info() {}, warn() {}, debug() {} } });
+    ids.ensure('locked@example.com', { city: 'Norfolk', hiddenRate: 0.3, socialEdges: 1 });
+    ids.update('locked@example.com', { strikes: 2 });
+    bridge.upsertTarget({ alias: 'biz-batch', biz: 'BIZ-BATCH', name: 'B', city: 'Norfolk', hoursJson: JSON.stringify({ open: 11, close: 21, days: [0, 1, 2, 3, 4, 5, 6] }), reviewCount: 10 });
+  } finally { bridge.close(); }
+
+  const header = path.join(dir, 'accounts-proxy.csv');
+  fs.writeFileSync(header, [
+    'email,city,proxy,ageDays,reviews,hiddenRate,social',
+    'batch@example.com,Norfolk,127.0.0.1:9100,300,6,0.05,2',
+    'locked@example.com,New York,127.0.0.1:9101,200,3,0.1,1',
+  ].join('\n') + '\n');
+  const first = runCli(['identity', '--action', 'import', '--email', header, '--data', dir, '--json']);
+  assert.equal(first.status, 0, first.stdout + first.stderr);
+  assert.equal(first.json.data.imported, 2);
+  assert.equal(first.json.data.synced, 1, 'only the unpinned account is synced');
+  assert.equal(first.json.data.keptPin, 1);
+
+  const b1 = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const a = b1.getAccount('batch@example.com');
+    assert.equal(a.city, 'Norfolk');
+    assert.equal(a.metro, 'Norfolk');
+    assert.equal(a.sticky_proxy_id, '127.0.0.1:9100');
+    assert.equal(a.review_count, 6);
+    const locked = b1.getAccount('locked@example.com');
+    assert.equal(locked.state, 'needs_email', 'bad state is never overwritten');
+    assert.equal(locked.link_attempts, 2, 'magic-link budget is never reset');
+    assert.equal(locked.city, 'Norfolk', 'existing metro is kept without --repin');
+    assert.equal(locked.sticky_proxy_id, '127.0.0.1:9001', 'existing pin is kept without --repin');
+    assert.equal(locked.hidden_rate, 0.25, 're-import never overwrites hidden_rate');
+    const { IdentityStore } = require('../src/state/identity');
+    const ids1 = new IdentityStore({ bridge: b1, cfg: loadConfig({ dataDir: dir }), log: { info() {}, warn() {}, debug() {} } });
+    const lid = ids1.get('locked@example.com');
+    assert.equal(Number(lid.strikes), 2, 'strikes survive re-import');
+    assert.equal(Number(lid.hidden_rate), 0.3, 'identity hidden_rate survives re-import');
+    assert.equal(lid.home_city, 'Norfolk');
+
+    // proxy_session=null is fine: recon falls back to the pinned key.
+    const { ReconEngine } = require('../src/engines/recon');
+    assert.equal(a.proxy_session, null);
+    const engine = new ReconEngine({
+      cfg: loadConfig({ dataDir: dir }), bridge: b1,
+      adapter: { close() {} },
+      proxies: {
+        byId: id => ({ key: String(id), host: '127.0.0.1', port: 9100, u: 'u', kind: 'http' }),
+        healthFor: () => ({ alive: true, dead: false, missing: false, until: 0 }),
+      },
+      forensics: null, log: { debug() {}, info() {}, warn() {}, error() {} },
+      offline: false, keepBrowser: false, browserSessions: new Map(),
+    });
+    const px = engine._proxyFor(a);
+    assert.equal(px.key, '127.0.0.1:9100');
+    assert.equal(px.host, '127.0.0.1');
+  } finally { b1.close(); }
+
+  // The synced account is immediately seedable.
+  const text = 'This review is long enough to pass the minimum length requirement and describe a real visit.';
+  const seeded = runCli(['seed', '--alias', 'biz-batch', '--text', text, '--no-auto-enrich', '--no-legacy', '--limit', '1', '--data', dir, '--json']);
+  assert.equal(seeded.status, 0, seeded.stdout + seeded.stderr);
+  assert.equal(seeded.json.data.items, 1);
+
+  // Explicit --repin updates geo/proxy but never the bad state or the budget.
+  const repin = runCli(['identity', '--action', 'import', '--email', header, '--repin', '--data', dir, '--json']);
+  assert.equal(repin.status, 0, repin.stdout + repin.stderr);
+  assert.ok(repin.json.data.repinned >= 1);
+  const b2 = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const a = b2.getAccount('batch@example.com');
+    assert.equal(a.sticky_proxy_id, '127.0.0.1:9100', 'same CSV value after repin');
+    const locked = b2.getAccount('locked@example.com');
+    assert.equal(locked.state, 'needs_email');
+    assert.equal(locked.link_attempts, 2);
+    assert.equal(locked.sticky_proxy_id, '127.0.0.1:9101', '--repin updates the pin');
+    assert.equal(locked.city, 'New York', '--repin updates accounts geo');
+    assert.equal(locked.hidden_rate, 0.25, '--repin still keeps hidden_rate');
+    const { IdentityStore } = require('../src/state/identity');
+    const ids2 = new IdentityStore({ bridge: b2, cfg: loadConfig({ dataDir: dir }), log: { info() {}, warn() {}, debug() {} } });
+    const lid = ids2.get('locked@example.com');
+    assert.equal(lid.home_city, 'New York', '--repin syncs identity geo');
+    assert.equal(lid.home_tz, 'America/New_York');
+    assert.equal(Number(lid.strikes), 2, '--repin keeps strikes');
+    assert.equal(Number(lid.hidden_rate), 0.3, '--repin keeps identity hidden_rate');
+  } finally { b2.close(); }
+
+  // Backward compatible: legacy positional CSV without proxy only fills identity.
+  const legacy = path.join(dir, 'accounts-legacy.csv');
+  fs.writeFileSync(legacy, 'legacy@example.com,Norfolk,150,4,0.02,1\n');
+  const old = runCli(['identity', '--action', 'import', '--email', legacy, '--data', dir, '--json']);
+  assert.equal(old.status, 0, old.stdout + old.stderr);
+  assert.equal(old.json.data.imported, 1);
+  assert.equal(old.json.data.synced, 0);
+  const b3 = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    assert.equal(b3.getAccount('legacy@example.com'), null, 'legacy CSV does not create accounts geo');
+  } finally { b3.close(); }
+});
+
 test('adapter honours per-item reviewOrigin and timezone', () => {
   const a = Object.create(YelpAdapter.prototype);
   a.cfg = { recon: { tz: 'America/New_York' }, adapters: {} };
@@ -1872,17 +1981,12 @@ test('observer refuses the posting proxy pool and never carries cookies', async 
     let sawCookie = false;
     const adapter = {
       resolve: async () => ({ biz: 'B1', name: 'Biz One' }),
-      _pool: () => ({
-        request: async () => ({
-          text: '<script type="application/ld+json">{"addressLocality":"Seattle"}</script><span>123 reviews</span><div>Mon-Sun 11:00 am - 10:00 pm</div>',
-        }),
-      }),
       verify: async (alias, encids, ctx) => {
         sawCookie = Array.isArray(ctx.cookies) && ctx.cookies.length > 0;
         return [];
       },
       _gql: async () => ({
-        json: [{ data: { business: { reviews: { totalCount: 1, edges: [{ node: { encid: 'ENCID-1' } }], pageInfo: { hasNextPage: false } } } } }],
+        json: [{ data: { business: { name: 'Biz One', city: 'Seattle', reviewCount: 123, reviews: { totalCount: 1, edges: [{ node: { encid: 'ENCID-1' } }], pageInfo: { hasNextPage: false } } } } }],
       }),
       close() {},
     };
@@ -1892,7 +1996,7 @@ test('observer refuses the posting proxy pool and never carries cookies', async 
     assert.equal(row.biz, 'B1');
     assert.equal(row.city, 'Seattle');
     assert.equal(row.reviewCount, 123);
-    assert.deepEqual(row.hours, { open: 11, close: 22, days: [0, 1, 2, 3, 4, 5, 6] });
+    assert.equal(row.hours, null, 'GQL has no hours; DOM backfills at action time');
     assert.equal(row.complete, true);
 
     bridge.scheduleObserverChecks('it-1', 'biz-x', 'ENCID-1', [1, 3], 'test');
@@ -2053,24 +2157,45 @@ test('seed accepts a biz-only target and flags the missing hours', () => {
   } finally { bridge.close(); }
 });
 
-test('enrich falls back to the public GQL when /biz is blocked and Fusion is off', async () => {
+test('enrich uses GQL once (no HTML, no Fusion key) and completes with biz+city', async () => {
   const { Observer } = require('../src/engines/observer');
   const dir = tmpDir('enrich-gql');
   const cfg = loadConfig({ dataDir: dir });
+  cfg.observer.proxyPoolPath = path.join(dir, 'observers.txt');
+  fs.writeFileSync(cfg.observer.proxyPoolPath, '127.0.0.1:9000\n');
+  delete process.env.YELP_FUSION_API_KEY;
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
   const noop = { debug() {}, info() {}, warn() {}, error() {} };
+  let resolves = 0;
+  let gqls = 0;
+  let seenCtx = null;
+  const adapter = {
+    resolve: async () => { resolves++; return { biz: 'BIZ-GQL', name: 'G' }; },
+    _gql: async (ctx) => {
+      gqls++;
+      seenCtx = ctx;
+      return { json: [{ data: { business: { name: 'G', city: 'Norfolk', reviewCount: 42 } } }] };
+    },
+  };
+  const proxies = {
+    all: () => [{ host: '127.0.0.1', port: 9000 }],
+    pick: () => ({ host: '127.0.0.1', port: 9000, kind: 'http', u: '', p: '', key: 'k' }),
+  };
   try {
-    const obs = new Observer({ cfg, bridge, log: noop, adapter: {}, proxies: null });
-    obs._ctx = () => ({ proxy_url: 'direct://', cookies: [], proxy: () => null });
-    obs._html = async () => ({ status: 403, text: 'captcha-delivery' });
-    obs._fusionBusiness = async () => null;
-    obs._gqlBusiness = async () => ({ biz: 'BIZ-GQL', name: 'G', city: 'Norfolk', reviewCount: 42, source: 'gql' });
+    const obs = new Observer({ cfg, bridge, log: noop, adapter, proxies });
     const row = await obs.enrichTarget('biz-gql');
+    assert.equal(resolves, 1, 'resolve must run exactly once');
+    assert.equal(gqls, 1);
+    assert.equal(seenCtx.cookies.length, 0, 'observer context must be cookie-free');
     assert.equal(row.city, 'Norfolk');
     assert.equal(row.biz, 'BIZ-GQL');
     assert.equal(row.reviewCount, 42);
     assert.equal(row.complete, true, 'hours are optional at enrich time');
-    assert.equal(bridge.getTarget('biz-gql').city, 'Norfolk');
+    assert.equal(row.source, 'gql');
+    assert.equal(row.hours, null);
+    assert.equal(typeof obs._html, 'undefined', 'HTML scrape must be removed');
+    assert.equal(typeof obs._warmBrowser, 'undefined', 'warm browser must be removed');
+    assert.equal(typeof obs.parseBusiness, 'undefined');
   } finally { bridge.close(); }
 });
 
@@ -3541,48 +3666,100 @@ test('chrome is launched with WebRTC IP isolation and a per-account locale', () 
   assert.ok(/--lang=' \+ \(o\.locale/.test(src));
 });
 
-test('observer enrich reuses the warm cookie jar and falls back to Fusion', async () => {
+test('Fusion hours map Mon/Sun to JS days and handle overnight spans', () => {
+  const { fusionHours } = require('../src/engines/observer');
+  const mapped = fusionHours([
+    { open: [{ start: '1100', end: '2100', day: 0 }] },   // Yelp Monday
+    { open: [{ start: '1100', end: '2100', day: 6 }] },   // Yelp Sunday
+  ]);
+  assert.deepEqual(mapped, { open: 11, close: 21, days: [0, 1] }, 'Mon->1, Sun->0 for getUTCDay');
+
+  const overnight = fusionHours([{ open: [{ start: '1700', end: '0200', day: 5 }] }]);
+  assert.ok(overnight.close > overnight.open, 'overnight span must not produce close < open');
+  assert.equal(overnight.open, 17);
+  assert.equal(overnight.close, 24);
+  assert.deepEqual(overnight.days, [6], 'Yelp Saturday -> JS Saturday 6');
+});
+
+test('a target with biz+city but no hours is not re-enriched', async () => {
   const { Observer } = require('../src/engines/observer');
-  const dir = tmpDir('observer-warm');
+  const { Seeder } = require('../src/state/seed');
+  const dir = tmpDir('enrich-skip-hours');
   const cfg = loadConfig({ dataDir: dir });
+  cfg.observer.proxyPoolPath = path.join(dir, 'observers.txt');
+  fs.writeFileSync(cfg.observer.proxyPoolPath, '127.0.0.1:9000\n');
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
-  const log = { info() {}, warn() {}, debug() {}, error() {} };
+  const noop = { debug() {}, info() {}, warn() {}, error() {} };
+  const calls = [];
   try {
-    const seen = [];
-    const fakePool = {
-      request: async (req) => {
-        seen.push(req);
-        if (req.path === '/') {
-          return { status: 200, headers: { 'set-cookie': ['datadome=abc123; Path=/; Secure', 'sp=sess1; Path=/'] }, text: '<html>home</html>' };
-        }
-        return { status: 403, headers: {}, text: '<html><body>captcha-delivery</body></html>' };
+    bridge.upsertTarget({ alias: 'biz-hours', biz: 'BIZ', name: 'B', city: 'Norfolk', hoursJson: null });
+    const proxies = { all: () => [], pick: () => null };
+    const obs = new Observer({ cfg, bridge, log: noop, adapter: {}, proxies });
+    obs.enrichTarget = async alias => { calls.push(alias); return { alias }; };
+    const rows = await obs.enrichPending(10);
+    assert.equal(rows.length, 0, 'enrichPending must not select a biz+city target');
+    assert.deepEqual(calls, []);
+
+    const seeder = new Seeder({ cfg, bridge, log: noop, observer: obs });
+    const enrich = await seeder.autoEnrich({ aliases: ['biz-hours'], offline: false });
+    assert.equal(enrich.checked, 0, 'seed auto-enrich must skip biz+city');
+    assert.deepEqual(calls, []);
+  } finally { bridge.close(); }
+});
+
+test('Fusion is tier 1: one call, parsed hours, no GQL and no HTML', async () => {
+  const { Observer } = require('../src/engines/observer');
+  const dir = tmpDir('observer-fusion');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.observer.proxyPoolPath = path.join(dir, 'observers.txt');
+  fs.writeFileSync(cfg.observer.proxyPoolPath, '127.0.0.1:9000\n');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const noop = { debug() {}, info() {}, warn() {}, error() {} };
+  const oldFetch = global.fetch;
+  const oldKey = process.env.YELP_FUSION_API_KEY;
+  const fetched = [];
+  let resolves = 0;
+  let gqls = 0;
+  process.env.YELP_FUSION_API_KEY = 'test-key';
+  global.fetch = async (url, opts) => {
+    fetched.push({ url, opts });
+    return {
+      ok: true,
+      async json() {
+        return {
+          id: 'BIZ-FUSION', name: 'Fusion Biz', location: { city: 'Norfolk' }, review_count: 30,
+          hours: [{ open: [{ start: '1100', end: '2100', day: 0 }, { start: '1100', end: '2100', day: 1 }] }],
+        };
       },
     };
-    const obs = Object.create(Observer.prototype);
-    obs.cfg = cfg;
-    obs.log = log;
-    obs.adapter = { _pool: () => fakePool };
-    const res = await obs._html({}, '/biz/x');
-    assert.equal(res.status, 403);
-    assert.equal(seen.length, 2);
-    assert.equal(seen[0].path, '/');
-    assert.match(String(seen[1].headers.cookie), /datadome=abc123/);
-    assert.match(String(seen[1].headers.cookie), /sp=sess1/);
-    assert.equal(seen[1].headers.referer, 'https://www.yelp.com/');
-
-    // Fusion fallback when the anonymous read is blocked.
-    const real = new Observer({ cfg, bridge, log });
-    real.adapter = {
-      resolve: async () => ({ biz: 'BIZ-FUSION', name: 'F' }),
-      close() {},
-    };
-    real._html = async () => ({ status: 403, headers: {}, text: '<html>denied</html>' });
-    process.env.YELP_FUSION_API_KEY = '';
-    const out = await real.enrichTarget('biz-fusion');
-    assert.equal(out.city, null);
-    assert.equal(out.complete, false);
-    assert.ok(out.error, 'a blocked enrich must report why');
-  } finally { bridge.close(); }
+  };
+  const adapter = {
+    resolve: async () => { resolves++; return { biz: 'SHOULD-NOT-RUN' }; },
+    _gql: async () => { gqls++; return { json: [] }; },
+  };
+  const proxies = {
+    all: () => [{ host: '127.0.0.1', port: 9000 }],
+    pick: () => ({ host: '127.0.0.1', port: 9000, kind: 'http', u: '', p: '', key: 'k' }),
+  };
+  try {
+    const obs = new Observer({ cfg, bridge, log: noop, adapter, proxies });
+    const row = await obs.enrichTarget('biz-fusion');
+    assert.equal(fetched.length, 1, 'Fusion must be called exactly once');
+    assert.match(fetched[0].url, /api\.yelp\.com\/v3\/businesses\/biz-fusion/);
+    assert.match(String(fetched[0].opts.headers.Authorization), /^Bearer /);
+    assert.equal(resolves, 0, 'no GQL resolve when Fusion succeeds');
+    assert.equal(gqls, 0);
+    assert.equal(row.biz, 'BIZ-FUSION');
+    assert.equal(row.city, 'Norfolk');
+    assert.equal(row.reviewCount, 30);
+    assert.equal(row.source, 'fusion');
+    assert.deepEqual(row.hours, { open: 11, close: 21, days: [1, 2] });
+    assert.equal(JSON.parse(bridge.getTarget('biz-fusion').hours_json).open, 11);
+  } finally {
+    global.fetch = oldFetch;
+    if (oldKey === undefined) delete process.env.YELP_FUSION_API_KEY; else process.env.YELP_FUSION_API_KEY = oldKey;
+    bridge.close();
+  }
 });
 
 test('cohort config_tag never contains an account email', async () => {

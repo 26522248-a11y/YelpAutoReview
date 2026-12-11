@@ -128,7 +128,7 @@ class Seeder {
     for (const q of (opts.targets || [])) if (q && q.alias) aliases.add(q.alias);
     for (const alias of aliases) {
       const row = this.bridge.getTarget(alias);
-      if (row && row.biz && row.city && row.hours_json) continue;
+      if (row && row.biz && row.city) continue;
       result.checked++;
       try {
         const out = await this.observer.enrichTarget(alias);

@@ -195,6 +195,7 @@ const COMMANDS = {
       social: { type: 'int', min: 0, max: 10000 },
       tz: { type: 'string' },
       proxy: { type: 'string' },
+      repin: { type: 'bool' },
       tier: { type: 'int', min: 0, max: 3 },
       verified: { type: 'bool' },
       limit: { type: 'int', min: 1, max: 500 },

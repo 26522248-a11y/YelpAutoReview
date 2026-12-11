@@ -113,7 +113,6 @@ const DEFAULTS = {
     cohortsDays: [1, 3, 7, 30],
     configTag: 'v1-anti-filter', // group key for cohorts; never contains an email
     fusionApiKeyEnv: 'YELP_FUSION_API_KEY',
-    warmBrowser: false,
   },
   seed: {
     // Account pacing: 18-36h between posts AND a rolling cap of 3/week.
@@ -241,7 +240,7 @@ const SCHEMA = {
     requireFriction: D.bool, minScore: D.num,
   },
   profiles: { dir: D.strNull },
-  observer: { proxyPoolPath: D.strNull, cohortsDays: D.nums, configTag: D.strNull, fusionApiKeyEnv: D.str, warmBrowser: D.bool },
+  observer: { proxyPoolPath: D.strNull, cohortsDays: D.nums, configTag: D.strNull, fusionApiKeyEnv: D.str },
   seed: {
     accountCooldownMinH: D.num, accountCooldownMaxH: D.num, accountWeeklyCap: D.num,
     targetSmallMax: D.num, targetMediumMax: D.num,

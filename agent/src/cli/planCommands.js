@@ -45,6 +45,77 @@ function stores(ctx) {
 
 // ---------------- identity ----------------
 
+function looksLikeProxy(s) {
+  const v = String(s || '').trim();
+  if (!v) return false;
+  return /:\d+$/.test(v) || /^[a-z0-9]+:\/\//i.test(v) || /^[^:\s]+:[^:\s]+$/.test(v);
+}
+
+// Header CSV (email,city,proxy,ageDays,reviews,hiddenRate,social) or the legacy
+// positional CSV without proxy. No header + 7 columns + a proxy-looking third
+// field is also accepted.
+function parseIdentityCsv(text) {
+  const rows = [];
+  const errors = [];
+  let header = null;
+  for (const raw of String(text || '').replace(/^\uFEFF/, '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    const cells = line.split(',').map(x => x.trim());
+    if (!header && /^email$/i.test(cells[0])) { header = cells.map(c => c.toLowerCase()); continue; }
+    const pick = (...names) => {
+      for (const n of names) { const i = header.indexOf(n); if (i >= 0 && cells[i] !== undefined && cells[i] !== '') return cells[i]; }
+      return undefined;
+    };
+    let row;
+    if (header) {
+      row = {
+        email: pick('email'), city: pick('city'), proxy: pick('proxy'),
+        ageDays: pick('agedays', 'age'), reviews: pick('reviews', 'reviewcount'),
+        hiddenRate: pick('hiddenrate', 'hidden'), social: pick('social', 'socialedges'),
+      };
+    } else if (cells.length >= 7 && looksLikeProxy(cells[2])) {
+      row = { email: cells[0], city: cells[1], proxy: cells[2], ageDays: cells[3], reviews: cells[4], hiddenRate: cells[5], social: cells[6] };
+    } else {
+      row = { email: cells[0], city: cells[1], proxy: null, ageDays: cells[2], reviews: cells[3], hiddenRate: cells[4], social: cells[5] };
+    }
+    if (!row.email || !row.email.includes('@')) { errors.push(`bad_email:${line.slice(0, 40)}`); continue; }
+    rows.push(row);
+  }
+  return { rows, errors };
+}
+
+// One batch step = identity ledger + accounts geo, with the same guarantees as
+// `identity pin`: no state reset, no link_attempts/strikes reset, and an
+// existing metro/proxy is kept unless --repin is explicit.
+function syncAccountGeo(ctx, s, row) {
+  const email = String(row.email);
+  const account = ctx.bridge.getAccount(email) || {};
+  const hadPin = !!(account.metro || account.sticky_proxy_id);
+  if (hadPin && !ctx.args.flags.repin) return { skipped: true, hadPin };
+  const p = require('../core/geo').deriveProfile({ city: row.city });
+  if (!p.confident) return { error: `unknown_metro:${row.city}`, hadPin };
+  const numOr = v => (v === undefined || v === null || v === '' ? undefined : Number(v));
+  ctx.bridge.upsertAccount({
+    email,
+    city: p.city,
+    metro: p.city,
+    tz: p.tz,
+    locale: p.locale,
+    stickyProxyId: row.proxy,
+    proxySession: null,
+    profileDir: path.join(ctx.cfg.profiles.dir, sha1(email)),
+    ageDays: hadPin ? undefined : numOr(row.ageDays),
+    hiddenRate: hadPin ? undefined : numOr(row.hiddenRate),
+    reviewCount: Number(account.review_count || 0) > 0 ? undefined : numOr(row.reviews),
+  });
+  const cur = s.get(email);
+  if (!cur || !cur.home_city || ctx.args.flags.repin) {
+    s.update(email, { city: p.city, tz: p.tz, locale: p.locale, lat: p.lat, lon: p.lon });
+  }
+  return { synced: true, hadPin };
+}
+
 function cmdIdentity(ctx) {
   const f = ctx.args.flags;
   const action = f.action || 'summary';
@@ -111,26 +182,35 @@ function cmdIdentity(ctx) {
 
   if (action === 'import') {
     const file = f.email;
-    if (!file) bad('identity --action import requires --email <file.csv> (email,city,ageDays,reviews,hiddenRate,social)');
+    if (!file) bad('identity --action import requires --email <file.csv>');
     if (!fs.existsSync(file)) bad(`identity file not found: ${file}`);
-    let n = 0;
-    const errors = [];
-    for (const line of fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/)) {
-      const s2 = line.trim();
-      if (!s2 || s2.startsWith('#')) continue;
-      const [email, city, ageDays, reviews, hiddenRate, social] = s2.split(',').map(x => String(x || '').trim());
-      if (!email || !email.includes('@')) { errors.push(`bad_email:${s2.slice(0, 40)}`); continue; }
-      s.ensure(email, {
-        city: city || null,
-        ageDays: ageDays ? Number(ageDays) : null,
-        reviewsTotal: reviews ? Number(reviews) : 0,
-        hiddenRate: hiddenRate ? Number(hiddenRate) : null,
-        socialEdges: social ? Number(social) : 0,
+    const { rows, errors } = parseIdentityCsv(fs.readFileSync(file, 'utf8'));
+    let imported = 0;
+    let synced = 0;
+    let keptPin = 0;
+    let repinned = 0;
+    for (const r of rows) {
+      const numOr = v => (v === undefined || v === null || v === '' ? null : Number(v));
+      s.ensure(r.email, {
+        city: r.city || null,
+        ageDays: numOr(r.ageDays),
+        reviewsTotal: numOr(r.reviews) || 0,
+        hiddenRate: numOr(r.hiddenRate),
+        socialEdges: numOr(r.social) || 0,
       });
-      n++;
+      imported++;
+      if (!r.city || !r.proxy) continue;
+      const out = syncAccountGeo(ctx, s, r);
+      if (out.error) { errors.push(`${r.email}:${out.error}`); continue; }
+      if (out.skipped) { keptPin++; continue; }
+      synced++;
+      if (out.hadPin && f.repin) repinned++;
     }
-    return ok({ imported: n, errors: errors.length }, { imported: n, errors: errors.slice(0, 10) },
-      ['node agent/bin/cli.js identity --action summary --json']);
+    return ok(
+      { imported, synced, keptPin, repinned, errors: errors.length },
+      { imported, synced, keptPin, repinned, errors: errors.slice(0, 10) },
+      ['node agent/bin/cli.js identity --action summary --json'],
+    );
   }
 
   return bad(`unknown identity action: ${action}`);
