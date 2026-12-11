@@ -416,7 +416,10 @@ function cmdObserve(ctx) {
       'node agent/bin/cli.js status --json',
     ]);
   }
-  const obs = new Observer({ cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log });
+  const obs = new Observer({
+    cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log,
+    allowSharedGateway: !!f.allowSharedGateway,
+  });
   try {
     if (f.enrich) {
       if (f.alias) {

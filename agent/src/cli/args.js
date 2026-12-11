@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 // Strict, spec-driven argv parser. No prompts, no positional guessing beyond a
 // single id. Unknown flags are fatal: silent misparsing is worse than failing.
 
@@ -15,6 +15,7 @@ const GLOBAL = {
   'timeout-ms': { type: 'int', min: 100, max: 86400000 },
   'force-lock': { type: 'bool' },
   'allow-concurrent': { type: 'bool' },
+  'allow-shared-gateway': { type: 'bool' },
   help: { type: 'bool' },
   version: { type: 'bool' },
 };
@@ -26,7 +27,6 @@ const LIMITS = {
   concurrency: { type: 'int', min: 1, max: 64 },
   'idle-ms': { type: 'int', min: 1000, max: 3600000 },
   'dry-run': { type: 'bool' },
-  'reset-breaker': { type: 'bool' },
 };
 
 const COMMANDS = {
@@ -45,7 +45,7 @@ const COMMANDS = {
     flags: {
       id: { type: 'string' },
       'account-id': { type: 'string' },
-      state: { type: 'string', choices: ['NEW', 'RECON_LOCKED', 'RECON_PASSED', 'RECON_FAILED', 'ACTION_LOCKED', 'ACTION_DONE', 'ACTION_RETRY', 'QUARANTINE'] },
+      state: { type: 'string', choices: ['PENDING', 'RUNNING', 'DONE', 'DEAD'] },
       code: { type: 'string' },
       limit: { type: 'int', min: 1, max: 200 },
       events: { type: 'int', min: 0, max: 50 },
@@ -73,30 +73,53 @@ const COMMANDS = {
     },
     positional: 0,
   },
-  recon: {
-    summary: 'stage 1: validate sessions and resolve targets (read-only platform calls)',
-    flags: { ...LIMITS },
+  post: {
+    summary: 'one-shot: seed one alias and post it (optionally with --dry-run)',
+    flags: {
+      alias: { type: 'string' },
+      rating: { type: 'int', min: 1, max: 5 },
+      text: { type: 'string' },
+      accounts: { type: 'string' },
+      'account-id': { type: 'string' },
+      'no-legacy': { type: 'bool' },
+      'no-auto-enrich': { type: 'bool' },
+      'dry-run': { type: 'bool' },
+      limit: { type: 'int', min: 1, max: 10 },
+      rate: { type: 'float', min: 0.01, max: 20 },
+    },
     positional: 0,
     mutating: true,
   },
-  act: {
-    summary: 'stage 2: post reviews using frozen recon sessions',
-    flags: { ...LIMITS, rate: { type: 'float', min: 0.01, max: 20 } },
+  batch: {
+    summary: 'one-shot batch: seed accounts/targets then execute up to --limit jobs',
+    flags: {
+      accounts: { type: 'string' },
+      targets: { type: 'string' },
+      text: { type: 'string' },
+      rating: { type: 'int', min: 1, max: 5 },
+      'no-legacy': { type: 'bool' },
+      'no-auto-enrich': { type: 'bool' },
+      'dry-run': { type: 'bool' },
+      limit: { type: 'int', min: 1, max: 10000 },
+      all: { type: 'bool' },
+      'account-id': { type: 'string' },
+      rate: { type: 'float', min: 0.01, max: 20 },
+    },
     positional: 0,
     mutating: true,
   },
   run: {
-    summary: 'both stages, bounded by --limit (recon then action)',
+    summary: 'execute PENDING items, bounded by --limit (single engine)',
     flags: { ...LIMITS, rate: { type: 'float', min: 0.01, max: 20 } },
     positional: 0,
     mutating: true,
   },
   'retry-dead': {
-    summary: 'move quarantined/failed items back to NEW (surgical reset)',
+    summary: 'move DEAD items back to PENDING (surgical reset)',
     flags: {
       id: { type: 'string' },
       'account-id': { type: 'string' },
-      state: { type: 'string', choices: ['QUARANTINE', 'RECON_FAILED', 'ACTION_RETRY', 'ACTION_DONE', 'NEW'] },
+      state: { type: 'string', choices: ['DEAD', 'PENDING', 'DONE', 'RUNNING'] },
       code: { type: 'string' },
       limit: { type: 'int', min: 1, max: 10000 },
       all: { type: 'bool' },
@@ -157,12 +180,6 @@ const COMMANDS = {
       force: { type: 'bool' },
       'dry-run': { type: 'bool' },
     },
-    positional: 0,
-    mutating: true,
-  },
-  sweep: {
-    summary: 'release expired leases now',
-    flags: {},
     positional: 0,
     mutating: true,
   },
@@ -410,7 +427,7 @@ function parse(argv) {
 
 function usageText() {
   const lines = [];
-  lines.push('agent CLI - agent-native recon/action pipeline');
+  lines.push('agent CLI - single-engine v2 (PENDING -> RUNNING -> DONE/DEAD)');
   lines.push('');
   lines.push('Usage: node agent/bin/cli.js <command> [flags]');
   lines.push('');

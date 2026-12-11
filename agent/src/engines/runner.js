@@ -1,0 +1,209 @@
+'use strict';
+// Runner: the only worker loop. It takes the single-writer lock, runs startup
+// recovery, then claims one item at a time and hands it to ExecuteEngine.
+//
+// There is no stage loop, no watermark, no breaker and no lease sweeper. A job
+// either commits DONE/DEAD/PENDING before the next claim, or the process dies
+// and the next process turns RUNNING back into PENDING at startup.
+
+const { RunLock } = require('../core/lock');
+const { now, sleep, jitter } = require('../core/util');
+const { buildPlan } = require('../ops/preview');
+const { ExecuteEngine } = require('./execute');
+
+const INFRA_CODES = new Set([
+  'NETWORK_TIMEOUT', 'TIMEOUT', 'PROXY_DEAD', 'PROXY_EXHAUSTED', 'PINNED_PROXY_DEAD',
+  'PINNED_PROXY_COOLDOWN', 'AUTH_INVALID', 'SESSION_EXPIRED', 'SCHEMA_DRIFT',
+  'CHALLENGE_BLOCKED', 'PAGE_LOAD_INCOMPLETE', 'UNKNOWN_ERROR', 'RATE_LIMITED',
+]);
+const NON_INFRA_CODES = new Set([
+  'NEEDS_EMAIL', 'LINK_ROTATE_RETRY', 'ACCOUNT_COOLDOWN', 'TARGET_COOLDOWN', 'NO_TEXT',
+  'NO_ACCOUNT', 'ACCOUNT_COOLDOWN', 'TARGET_CONDITION_NOT_MET',
+]);
+
+class Runner {
+  constructor(opts = {}) {
+    this.cfg = opts.cfg;
+    this.bridge = opts.bridge;
+    this.adapterFactory = opts.adapterFactory;
+    this.proxies = opts.proxies;
+    this.forensics = opts.forensics;
+    this.log = opts.log || { debug() {}, info() {}, warn() {}, error() {} };
+    this.cleanup = opts.cleanup || null;
+    this.offline = !!opts.offline;
+    this.signal = opts.signal || null;
+    this.lock = null;
+    this.engine = null;
+    this.stopping = false;
+    this.timedOut = false;
+    this._signalHandler = null;
+    this.counters = this._blankCounters();
+  }
+
+  _blankCounters() {
+    return {
+      done: 0, already: 0, dead: 0, retry: 0, mutated: 0,
+      errors: {}, drift: [], proxyDead: 0, rateLimited: 0,
+    };
+  }
+
+  _record(res) {
+    const c = this.counters;
+    if (res.code && res.code !== 'OK') c.errors[res.code] = (c.errors[res.code] || 0) + 1;
+    if (res.drift) c.drift.push({ file: res.drift.file, missing: res.drift.missing, at: res.drift.at });
+    if (res.mutated) c.mutated++;
+    if (res.state === 'DONE') {
+      c.done++;
+      if (res.verdict === 'already') c.already++;
+    } else if (res.state === 'DEAD') {
+      c.dead++;
+    } else {
+      c.retry++;
+    }
+    if (res.code === 'PROXY_DEAD' || res.code === 'PINNED_PROXY_DEAD') c.proxyDead++;
+    if (res.code === 'RATE_LIMITED') c.rateLimited++;
+  }
+
+  _infraFailure(res) {
+    if (!res || res.state === 'DONE' || res.state === 'ERROR') return false;
+    if (NON_INFRA_CODES.has(String(res.code || ''))) return false;
+    return INFRA_CODES.has(String(res.code || ''));
+  }
+
+  _makeEngine() {
+    const adapter = this.adapterFactory();
+    const engine = new ExecuteEngine({
+      cfg: this.cfg,
+      bridge: this.bridge,
+      adapter,
+      proxies: this.proxies,
+      forensics: this.forensics,
+      log: this.log,
+      offline: this.offline,
+      signal: this.signal,
+    });
+    return { adapter, engine };
+  }
+
+  _installSignals() {
+    if (this._signalHandler) return;
+    this._signalHandler = () => {
+      if (this.stopping) return;
+      this.stopping = true;
+      this.log.warn('runner_stop_signal', { inflight: !!this.engine });
+      try { if (this.engine) this.engine.abort(); } catch (e) { /* ignore */ }
+    };
+    process.once('SIGINT', this._signalHandler);
+    process.once('SIGTERM', this._signalHandler);
+  }
+
+  _removeSignals() {
+    if (!this._signalHandler) return;
+    try { process.removeListener('SIGINT', this._signalHandler); } catch (e) { /* ignore */ }
+    try { process.removeListener('SIGTERM', this._signalHandler); } catch (e) { /* ignore */ }
+    this._signalHandler = null;
+  }
+
+  async run(opts = {}) {
+    const startedAt = now();
+    const limit = opts.all ? Number.MAX_SAFE_INTEGER : Math.max(1, Number(opts.limit || this.cfg.limits.default));
+    const budgetMs = Math.max(1000, Number(opts.budgetMs || this.cfg.timeouts.commandMs));
+    const endAt = now() + budgetMs;
+    const filter = {};
+    if (opts.accountId) filter.accountId = String(opts.accountId);
+    if (opts.id) filter.id = String(opts.id);
+    this.stopping = false;
+    this.timedOut = false;
+    this.counters = this._blankCounters();
+    this._installSignals();
+
+    try {
+      if (opts.dryRun) {
+        const plan = buildPlan({ cfg: this.cfg, bridge: this.bridge, limit, accountId: opts.accountId, id: opts.id });
+        return {
+          mode: 'execute', simulate: true, planOnly: true, plan, ms: 0, processed: 0,
+          ...this.counters, stopped: 'plan_only', timedOut: false,
+          limits: { limit: opts.all ? null : limit, all: !!opts.all },
+          state: null,
+        };
+      }
+
+      if (opts.lock !== false) {
+        this.lock = new RunLock(this.cfg.lockFile, {
+          cmd: opts.cmd || 'run',
+          owner: `pid:${process.pid}`,
+          ttlMs: Math.max(60000, budgetMs + 120000),
+          force: !!opts.forceLock,
+          allowConcurrent: !!opts.allowConcurrent,
+        }).acquire();
+      }
+      this.bridge.recoverRunning();
+
+      const { adapter, engine } = this._makeEngine();
+      this.engine = engine;
+      let infraStreak = 0;
+      let processed = 0;
+      let stopped = 'no_work';
+      try {
+        while (processed < limit) {
+          if (this.stopping || (this.signal && this.signal.aborted)) { stopped = 'signal'; break; }
+          if (now() >= endAt) { stopped = 'timeout'; this.timedOut = true; break; }
+          if (this.bridge.isPaused()) { stopped = 'paused'; break; }
+          const item = this.bridge.claim(filter);
+          if (!item) { stopped = 'no_work'; break; }
+          processed++;
+          let res;
+          try {
+            res = await engine.runJob(item);
+          } catch (e) {
+            this.log.error('execute_crash', { id: item.id, err: String((e && e.message) || e).slice(0, 240) });
+            res = { id: item.id, state: 'PENDING', code: e.code || 'UNKNOWN_ERROR', mutated: false };
+            try { this.bridge.retry(item.id, { code: res.code, message: String(e.message || e), nextRunAt: now() + 2000 }); } catch (x) { /* ignore */ }
+          }
+          this._record(res);
+          if (res.state === 'DONE') infraStreak = 0;
+          else if (this._infraFailure(res)) infraStreak++;
+          else infraStreak = 0;
+          if (infraStreak >= 5) {
+            stopped = 'infra_failures';
+            this.log.warn('runner_infra_stop', { streak: infraStreak, last: res.code });
+            break;
+          }
+          if (opts.rate) {
+            const delay = Math.max(0, Math.round(1000 / Math.max(0.01, Number(opts.rate))));
+            if (delay) await sleep(jitter(delay, 0.1)).catch(() => {});
+          }
+        }
+        if (processed >= limit && stopped === 'no_work') stopped = 'budget';
+      } finally {
+        this.engine = null;
+        try { adapter.close(); } catch (e) { /* ignore */ }
+      }
+
+      const ms = now() - startedAt;
+      const state = (() => {
+        try {
+          const s = this.bridge.stats();
+          return { total: s.total, ready: s.ready, byState: s.byState, progress: s.progress, driftOpen: s.driftOpen };
+        } catch (e) { return null; }
+      })();
+      this.log.info('run_finished', {
+        ms, processed, stopped, done: this.counters.done, dead: this.counters.dead,
+        retry: this.counters.retry, errors: this.counters.errors,
+      });
+      return {
+        mode: 'execute', simulate: false, ms, processed,
+        ...this.counters,
+        stopped, timedOut: this.timedOut,
+        limits: { limit: opts.all ? null : limit, all: !!opts.all },
+        state,
+      };
+    } finally {
+      this._removeSignals();
+      try { if (this.lock) this.lock.release(); } catch (e) { /* ignore */ }
+      this.lock = null;
+    }
+  }
+}
+
+module.exports = { Runner, INFRA_CODES, NON_INFRA_CODES };

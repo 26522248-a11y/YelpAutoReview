@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 // Import terminal history from the old stage v4 bridge into the agent bridge.
 // Rows are written as ACTION_DONE. If the agent already has a non-terminal row
 // for the same (account,target), it is upgraded to ACTION_DONE instead of being
@@ -54,9 +54,9 @@ function planImport(opts = {}) {
 
     const cur = bridge.byAccountTarget(it.account, it.target);
     if (cur) {
-      if (cur.state === 'ACTION_DONE') { skippedExisting++; continue; }
+      if (cur.state === 'DONE') { skippedExisting++; continue; }
       if (existing.idems.has(idem) && cur.idem_key !== idem) { skippedIdem++; continue; }
-      // A NEW/RECON_PASSED/ACTION_RETRY row for a pair stage already finished
+      // A PENDING row for a pair stage already finished
       // must become terminal, otherwise the next run would fire it again.
       upgrades.push({ id: cur.id, result, payload: rowPayload, idemKey: idem, from: cur.state });
       existing.pairs.add(key);

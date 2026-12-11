@@ -1,6 +1,6 @@
-'use strict';
+﻿'use strict';
 // Identity ledger: one row per account that records everything a trust score is
-// derived from — age, verified channels, home metro, device id, hidden-review
+// derived from â€” age, verified channels, home metro, device id, hidden-review
 // rate, ASN history. The seeder used to rank accounts purely by "fewest
 // completed actions", which put the thinnest identities at the front of the
 // queue. Tier replaces that ranking.
@@ -182,7 +182,7 @@ class IdentityStore {
   }
 
   // Tier is a function of age, volume, verification, social surface and
-  // hidden-review rate — never of "how many jobs are left".
+  // hidden-review rate â€” never of "how many jobs are left".
   assess(email, opts = {}) {
     const t = opts.now || now();
     const id = this.get(email);
@@ -221,7 +221,7 @@ class IdentityStore {
     const cap = TIERS[tier].reviewPerMonth;
     const monthAgo = t - 30 * DAY;
     const used = this.bridge.db.prepare('SELECT COUNT(*) n FROM items WHERE account=? AND state=? AND updated_at>=?')
-      .get(String(email), 'ACTION_DONE', monthAgo);    const usedCount = Number((used && used.n) || 0);
+      .get(String(email), 'DONE', monthAgo);    const usedCount = Number((used && used.n) || 0);
     // A T0 identity has a zero monthly cap: it is allowed to exist and warm up,
     // never to post. Expressing that as "0 of 0 used" keeps the tier gate as the
     // single reason it is refused, instead of a confusing cap message.

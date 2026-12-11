@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 // Deterministic seeder. No network. It only pairs accounts and targets that are
 // already enriched and geo-pinned:
 //
@@ -149,7 +149,7 @@ class Seeder {
     if (!home) return 1;
     try {
       const rows = this.bridge.db.prepare(
-        "SELECT t.city AS city FROM items i JOIN targets t ON t.alias=i.target WHERE i.account=? AND i.state='ACTION_DONE'",
+        "SELECT t.city AS city FROM items i JOIN targets t ON t.alias=i.target WHERE i.account=? AND i.state='DONE'",
       ).all(String(email));
       return rows.filter(r => { const st = policy.metroState(r.city); return st && st !== home; }).length;
     } catch (e) { return 1; }
@@ -167,9 +167,9 @@ class Seeder {
         JOIN items now2 ON now2.account = peer.account AND now2.target = ?
         WHERE mine.account = ?
           AND mine.target <> ?
-          AND mine.state IN ('ACTION_DONE','RECON_PASSED','ACTION_RETRY','ACTION_LOCKED')
-          AND peer.state IN ('ACTION_DONE','RECON_PASSED','ACTION_RETRY','ACTION_LOCKED')
-          AND now2.state IN ('ACTION_DONE','RECON_PASSED','ACTION_RETRY','ACTION_LOCKED')
+          AND mine.state IN ('DONE','RUNNING')
+          AND peer.state IN ('DONE','RUNNING')
+          AND now2.state IN ('DONE','RUNNING')
           AND mine.updated_at >= ? AND peer.updated_at >= ? AND now2.updated_at >= ?
         LIMIT 1`).get(String(alias), String(account), String(alias), since, since, since);
       return !!row;
@@ -184,9 +184,9 @@ class Seeder {
     const row = this.bridge.db.prepare(`
       SELECT 1 AS hit
       FROM items bt
-      JOIN items bx ON bx.account = bt.account AND bx.state = 'ACTION_DONE'
-      JOIN items ax ON ax.target = bx.target AND ax.account = ? AND ax.state = 'ACTION_DONE'
-      WHERE bt.target = ? AND bt.state = 'ACTION_DONE' AND bt.account <> ?
+      JOIN items bx ON bx.account = bt.account AND bx.state = 'DONE'
+      JOIN items ax ON ax.target = bx.target AND ax.account = ? AND ax.state = 'DONE'
+      WHERE bt.target = ? AND bt.state = 'DONE' AND bt.account <> ?
       LIMIT 1`).get(String(account), String(alias), String(account));
     return !!row;
   }
@@ -216,7 +216,7 @@ class Seeder {
     }
 
     const queue = opts.onlyTargets ? fileTargets : mergeQueue(legacy.queue, fileTargets);
-    const live = queue.filter(q => !/paus|done|xong|tạm dừng/i.test(String(q.status || '')));
+    const live = queue.filter(q => !/paus|done|xong|táº¡m dá»«ng/i.test(String(q.status || '')));
     const limit = opts.all ? Number.MAX_SAFE_INTEGER : Math.max(1, Math.min(Number(opts.limit || this.cfg.limits.default), this.cfg.limits.reconMax));
     const existing = this.bridge.existingKeys();
 
@@ -254,7 +254,7 @@ class Seeder {
     const usedTexts = new Set();
     const bridgeDone = new Map();
     for (const row of this.bridge.db.prepare('SELECT target, account, state, payload_json FROM items').all()) {
-      if (row.state === 'ACTION_DONE') bridgeDone.set(row.target, (bridgeDone.get(row.target) || 0) + 1);
+      if (row.state === 'DONE') bridgeDone.set(row.target, (bridgeDone.get(row.target) || 0) + 1);
       usedAccounts.set(`${row.target}\u0000${row.account}`, true);
       let p = null;
       try { p = row.payload_json ? JSON.parse(row.payload_json) : null; } catch (e) { p = null; }

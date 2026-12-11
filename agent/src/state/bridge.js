@@ -1,45 +1,50 @@
 'use strict';
-// SQLite WAL state bridge. The single source of truth across agent sessions.
-// All transitions are single UPDATEs guarded by the expected previous state, so
-// two workers (or a restarted agent) can never double-fire an action.
+// SQLite WAL state bridge. Single source of truth across sessions.
+//
+// v2 is deliberately small: one item moves PENDING -> RUNNING -> DONE/DEAD and
+// back to PENDING on a retryable failure. There is no lease clock, no sweeper
+// and no multi-stage hand-off: the worker process owns the row for the duration
+// of one ExecuteEngine.runJob() call, and a crash is recovered at startup.
 
 const fs = require('fs');
 const path = require('path');
-const os = require('os');
 const crypto = require('crypto');
-const { now, monoNow, sha256, truncate, pidAlive, atomicWrite } = require('../core/util');
+const { now, sha256, truncate, atomicWrite } = require('../core/util');
 const { redactDeep } = require('../core/redact');
 const { AppError, CODES } = require('../core/errors');
 
 let DatabaseSync = null;
 try { DatabaseSync = require('node:sqlite').DatabaseSync; } catch (e) { DatabaseSync = null; }
 
-const RECON_STATES = ['NEW', 'RECON_FAILED'];
-const ACTION_STATES = ['RECON_PASSED', 'ACTION_RETRY'];
-const ALL_STATES = ['NEW', 'RECON_LOCKED', 'RECON_PASSED', 'RECON_FAILED', 'ACTION_LOCKED', 'ACTION_DONE', 'ACTION_RETRY', 'QUARANTINE'];
+const ALL_STATES = ['PENDING', 'RUNNING', 'DONE', 'DEAD'];
+const PENDING_STATES = ['PENDING'];
+const LEGACY_STATE_MAP = {
+  NEW: 'PENDING',
+  RECON_FAILED: 'PENDING',
+  RECON_PASSED: 'PENDING',
+  ACTION_RETRY: 'PENDING',
+  RECON_LOCKED: 'RUNNING',
+  ACTION_LOCKED: 'RUNNING',
+  ACTION_DONE: 'DONE',
+  QUARANTINE: 'DEAD',
+};
 
 function jsonOr(raw, fallback) {
   try { return raw ? JSON.parse(raw) : fallback; } catch (e) { return fallback; }
 }
 
 const TRANSITIONS = {
-  NEW: ['RECON_LOCKED'],
-  RECON_LOCKED: ['RECON_PASSED', 'RECON_FAILED', 'QUARANTINE', 'NEW'],
-  RECON_FAILED: ['RECON_LOCKED', 'QUARANTINE'],
-  RECON_PASSED: ['ACTION_LOCKED', 'NEW', 'QUARANTINE'],
-  ACTION_LOCKED: ['ACTION_DONE', 'ACTION_RETRY', 'QUARANTINE', 'NEW', 'RECON_PASSED'],
-  ACTION_RETRY: ['ACTION_LOCKED', 'NEW', 'QUARANTINE'],
-  ACTION_DONE: ['RECON_PASSED'],
-  QUARANTINE: ['NEW'],
+  PENDING: ['RUNNING'],
+  RUNNING: ['DONE', 'DEAD', 'PENDING'],
+  DONE: ['PENDING'],
+  DEAD: ['PENDING'],
 };
 
 const JSON_COLS = ['payload_json', 'session_json', 'recon_json', 'result_json', 'drift_json'];
 const PATCH_COLS = new Set([
   'payload_json', 'session_json', 'recon_json', 'result_json', 'drift_json',
-  'error_code', 'error_msg', 'next_run_at', 'lease_owner', 'lease_until',
-  'lease_until_mono', 'lease_boot_id',
-  'attempts_recon', 'attempts_action', 'priority',
-  'defer_count', 'last_defer_reason',
+  'error_code', 'error_msg', 'next_run_at', 'priority',
+  'attempts', 'mutated',
 ]);
 
 function idOf(account, target) {
@@ -66,8 +71,6 @@ class Bridge {
       });
     }
     this.file = file;
-    this.leaseReconMs = Number(opts.leaseReconMs || 120000);
-    this.leaseActionMs = Number(opts.leaseActionMs || 180000);
     this.outboxMax = Math.max(10, Number(opts.outboxMax || 1000));
     fs.mkdirSync(path.dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
@@ -79,7 +82,7 @@ class Bridge {
     this.db.exec(`PRAGMA busy_timeout=${Math.max(1000, Number(opts.busyTimeoutMs || 5000))}`);
     this.db.exec('PRAGMA foreign_keys=ON');
     this.init();
-    this.bootId = this._bootId();
+    this.migrateV2();
   }
 
   init() {
@@ -91,6 +94,8 @@ class Bridge {
         state TEXT NOT NULL,
         idem_key TEXT NOT NULL,
         priority INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        mutated INTEGER NOT NULL DEFAULT 0,
         attempts_recon INTEGER NOT NULL DEFAULT 0,
         attempts_action INTEGER NOT NULL DEFAULT 0,
         lease_owner TEXT,
@@ -113,12 +118,7 @@ class Bridge {
       CREATE INDEX IF NOT EXISTS idx_items_claim ON items(state, next_run_at, priority DESC);
       CREATE INDEX IF NOT EXISTS idx_items_account_state ON items(account, state);
       CREATE INDEX IF NOT EXISTS idx_items_target_state ON items(target, state);
-      CREATE INDEX IF NOT EXISTS idx_items_account ON items(account, state);
-      CREATE INDEX IF NOT EXISTS idx_items_account_lock ON items(account, state, lease_until);
       CREATE INDEX IF NOT EXISTS idx_items_updated ON items(updated_at);
-      CREATE INDEX IF NOT EXISTS idx_items_lease ON items(lease_until);
-      CREATE INDEX IF NOT EXISTS idx_items_lease_mono ON items(lease_boot_id, lease_until_mono);
-      CREATE INDEX IF NOT EXISTS idx_items_claim4 ON items(state, priority DESC, next_run_at, updated_at);
       CREATE TABLE IF NOT EXISTS accounts (
         email TEXT PRIMARY KEY,
         pass TEXT,
@@ -131,6 +131,16 @@ class Bridge {
         review_count INTEGER NOT NULL DEFAULT 0,
         last_review_at INTEGER,
         last_action_at INTEGER,
+        city TEXT,
+        tz TEXT,
+        locale TEXT DEFAULT 'en-US',
+        sticky_proxy_id TEXT,
+        profile_dir TEXT,
+        age_days INTEGER DEFAULT 0,
+        hidden_rate REAL DEFAULT 0.0,
+        metro TEXT,
+        proxy_session TEXT,
+        link_attempts INTEGER NOT NULL DEFAULT 0,
         updated_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS targets (
@@ -139,9 +149,27 @@ class Bridge {
         name TEXT,
         city TEXT,
         tz TEXT,
+        hours_json TEXT,
+        review_count INTEGER DEFAULT 0,
+        enriched_at INTEGER,
         last_action_at INTEGER,
         updated_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
+      CREATE TABLE IF NOT EXISTS observer_checks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        item_id TEXT NOT NULL,
+        business_alias TEXT NOT NULL,
+        review_encid TEXT NOT NULL,
+        cohort_day INTEGER NOT NULL,
+        due_at INTEGER NOT NULL,
+        checked_at INTEGER,
+        bucket TEXT,
+        raw_status TEXT,
+        config_tag TEXT,
+        UNIQUE(review_encid, cohort_day)
+      );
+      CREATE INDEX IF NOT EXISTS idx_observer_due ON observer_checks(checked_at, due_at);
       CREATE TABLE IF NOT EXISTS events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ts INTEGER NOT NULL,
@@ -164,7 +192,6 @@ class Bridge {
         counters_json TEXT
       );
       CREATE INDEX IF NOT EXISTS idx_runs_started ON runs(started_at);
-      CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
       CREATE TABLE IF NOT EXISTS outbox (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ts INTEGER NOT NULL,
@@ -179,15 +206,45 @@ class Bridge {
     `);
     try { this.db.exec('ALTER TABLE targets ADD COLUMN last_action_at INTEGER'); } catch (e) { /* already migrated */ }
     try { this.db.exec('ALTER TABLE accounts ADD COLUMN last_action_at INTEGER'); } catch (e) { /* already migrated */ }
-    try { this.db.exec('ALTER TABLE items ADD COLUMN lease_until_mono INTEGER'); } catch (e) { /* already migrated */ }
-    try { this.db.exec('ALTER TABLE items ADD COLUMN lease_boot_id TEXT'); } catch (e) { /* already migrated */ }
-    this.migrateV5();
-    const v = Number((this.db.prepare('PRAGMA user_version').get() || {}).user_version || 0);
-    if (v < 6) this.db.exec('PRAGMA user_version=6');
+    // Temporary compatibility tables: the shadow ledgers are removed in step 3.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS account_identity (
+        email TEXT PRIMARY KEY, tier INTEGER NOT NULL DEFAULT 0, age_days INTEGER,
+        home_city TEXT, home_tz TEXT, home_locale TEXT, home_lat REAL, home_lon REAL,
+        home_ip TEXT, home_asn TEXT, device_id TEXT, verified_email INTEGER NOT NULL DEFAULT 0,
+        verified_phone INTEGER NOT NULL DEFAULT 0, hidden_rate REAL, reviews_total INTEGER NOT NULL DEFAULT 0,
+        rating_entropy REAL, social_edges INTEGER NOT NULL DEFAULT 0, strikes INTEGER NOT NULL DEFAULT 0,
+        asn_history TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS session_ledger (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, email TEXT, item_id TEXT, ip TEXT,
+        asn TEXT, tz TEXT, locale TEXT, transport TEXT, ja3 TEXT, city TEXT, note TEXT
+      );
+      CREATE TABLE IF NOT EXISTS business_baseline (
+        alias TEXT PRIMARY KEY, mu_90d REAL NOT NULL DEFAULT 0, reviews_90d INTEGER NOT NULL DEFAULT 0,
+        reviews_total INTEGER NOT NULL DEFAULT 0, last_review_at INTEGER, risk_flag INTEGER NOT NULL DEFAULT 0,
+        funnel_proxy REAL, cold INTEGER NOT NULL DEFAULT 1, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS activity_plan (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL, day INTEGER NOT NULL, hour INTEGER NOT NULL,
+        action TEXT NOT NULL, target TEXT, status TEXT NOT NULL DEFAULT 'pending', note TEXT
+      );
+      CREATE TABLE IF NOT EXISTS content_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, item_id TEXT, account TEXT, target TEXT,
+        verdict TEXT, score REAL, cosine REAL, reasons TEXT
+      );
+      CREATE TABLE IF NOT EXISTS effort_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, day TEXT NOT NULL, package_id TEXT NOT NULL,
+        tier INTEGER NOT NULL, pd REAL NOT NULL, owner TEXT, note TEXT
+      );
+      CREATE TABLE IF NOT EXISTS gates (name TEXT PRIMARY KEY, status TEXT NOT NULL, at INTEGER, note TEXT);
+      CREATE TABLE IF NOT EXISTS guard_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, item_id TEXT, account TEXT, target TEXT,
+        stage TEXT, mode TEXT, ok INTEGER NOT NULL, blockers TEXT, warnings TEXT
+      );
+    `);
   }
 
-  // Idempotent column add: SQLite has no "ADD COLUMN IF NOT EXISTS", and a
-  // rollout must survive a bridge that is already at the new shape.
   _hasColumn(table, col) {
     try {
       return this.db.prepare(`PRAGMA table_info(${table})`).all().some(r => r.name === col);
@@ -202,166 +259,25 @@ class Bridge {
     return true;
   }
 
-  // v5: anti-detection ledgers. Everything the plan calls M1/M2 lives here:
-  // identity, session history, business pacing baseline, post-care calendar,
-  // content audits, tier-scoped effort and gate state. Additive only, so an
-  // existing bridge upgrades in place without touching item rows.
-  migrateV5() {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS account_identity (
-        email TEXT PRIMARY KEY,
-        tier INTEGER NOT NULL DEFAULT 0,
-        age_days INTEGER,
-        home_city TEXT,
-        home_tz TEXT,
-        home_locale TEXT,
-        home_lat REAL,
-        home_lon REAL,
-        home_ip TEXT,
-        home_asn TEXT,
-        device_id TEXT,
-        verified_email INTEGER NOT NULL DEFAULT 0,
-        verified_phone INTEGER NOT NULL DEFAULT 0,
-        hidden_rate REAL,
-        reviews_total INTEGER NOT NULL DEFAULT 0,
-        rating_entropy REAL,
-        social_edges INTEGER NOT NULL DEFAULT 0,
-        strikes INTEGER NOT NULL DEFAULT 0,
-        asn_history TEXT,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS session_ledger (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ts INTEGER NOT NULL,
-        email TEXT,
-        item_id TEXT,
-        ip TEXT,
-        asn TEXT,
-        tz TEXT,
-        locale TEXT,
-        transport TEXT,
-        ja3 TEXT,
-        city TEXT,
-        note TEXT
-      );
-      CREATE INDEX IF NOT EXISTS idx_session_ledger_email ON session_ledger(email, ts);
-      CREATE TABLE IF NOT EXISTS business_baseline (
-        alias TEXT PRIMARY KEY,
-        mu_90d REAL NOT NULL DEFAULT 0,
-        reviews_90d INTEGER NOT NULL DEFAULT 0,
-        reviews_total INTEGER NOT NULL DEFAULT 0,
-        last_review_at INTEGER,
-        risk_flag INTEGER NOT NULL DEFAULT 0,
-        funnel_proxy REAL,
-        cold INTEGER NOT NULL DEFAULT 1,
-        updated_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS activity_plan (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        email TEXT NOT NULL,
-        day INTEGER NOT NULL,
-        hour INTEGER NOT NULL,
-        action TEXT NOT NULL,
-        target TEXT,
-        status TEXT NOT NULL DEFAULT 'pending',
-        note TEXT
-      );
-      CREATE INDEX IF NOT EXISTS idx_activity_plan_email ON activity_plan(email, day);
-      CREATE INDEX IF NOT EXISTS idx_activity_plan_day ON activity_plan(day, status);
-      CREATE TABLE IF NOT EXISTS content_audit (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ts INTEGER NOT NULL,
-        item_id TEXT,
-        account TEXT,
-        target TEXT,
-        verdict TEXT,
-        score REAL,
-        cosine REAL,
-        reasons TEXT
-      );
-      CREATE INDEX IF NOT EXISTS idx_content_audit_item ON content_audit(item_id);
-      CREATE TABLE IF NOT EXISTS effort_log (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ts INTEGER NOT NULL,
-        day TEXT NOT NULL,
-        package_id TEXT NOT NULL,
-        tier INTEGER NOT NULL,
-        pd REAL NOT NULL,
-        owner TEXT,
-        note TEXT
-      );
-      CREATE TABLE IF NOT EXISTS gates (
-        name TEXT PRIMARY KEY,
-        status TEXT NOT NULL,
-        at INTEGER,
-        note TEXT
-      );
-      CREATE TABLE IF NOT EXISTS guard_log (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ts INTEGER NOT NULL,
-        item_id TEXT,
-        account TEXT,
-        target TEXT,
-        stage TEXT,
-        mode TEXT,
-        ok INTEGER NOT NULL,
-        blockers TEXT,
-        warnings TEXT
-      );
-      CREATE INDEX IF NOT EXISTS idx_guard_log_item ON guard_log(item_id);
-    `);
-
-    // v6: defer budget + account geo/profile columns + observer queue.
-    this._addColumn('items', 'defer_count', 'INTEGER NOT NULL DEFAULT 0');
-    this._addColumn('items', 'last_defer_reason', 'TEXT');
-    this._addColumn('accounts', 'city', 'TEXT');
-    this._addColumn('accounts', 'tz', 'TEXT');
-    this._addColumn('accounts', 'locale', "TEXT DEFAULT 'en-US'");
-    this._addColumn('accounts', 'sticky_proxy_id', 'TEXT');
-    this._addColumn('accounts', 'profile_dir', 'TEXT');
-    this._addColumn('accounts', 'age_days', 'INTEGER DEFAULT 0');
-    this._addColumn('accounts', 'hidden_rate', 'REAL DEFAULT 0.0');
-    // v7: sticky geo identity. metro is the permanent anchor (never re-derived
-    // from a new city) and proxy_session is the exact exit string it was pinned on.
-    this._addColumn('accounts', 'metro', 'TEXT');
-    this._addColumn('accounts', 'proxy_session', 'TEXT');
-    // v8: per-account magic-link counter (dirty-exit chasing). Item attempts are
-    // a scheduling budget; this one is the account-level ATO guard.
-    this._addColumn('accounts', 'link_attempts', 'INTEGER NOT NULL DEFAULT 0');
-    this._addColumn('targets', 'hours_json', 'TEXT');
-    this._addColumn('targets', 'review_count', 'INTEGER DEFAULT 0');
-    this._addColumn('targets', 'enriched_at', 'INTEGER');
-
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS observer_checks (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        item_id TEXT NOT NULL,
-        business_alias TEXT NOT NULL,
-        review_encid TEXT NOT NULL,
-        cohort_day INTEGER NOT NULL,
-        due_at INTEGER NOT NULL,
-        checked_at INTEGER,
-        bucket TEXT,
-        raw_status TEXT,
-        config_tag TEXT,
-        UNIQUE(review_encid, cohort_day)
-      );
-      CREATE INDEX IF NOT EXISTS idx_observer_due ON observer_checks(checked_at, due_at);
-    `);
+  _tableExists(name) {
+    try {
+      return !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(String(name));
+    } catch (e) { return false; }
   }
 
-  _bootId() {
-    const file = path.join(path.dirname(this.file), 'boot.json');
-    const uptime = Math.round(os.uptime() * 1000);
-    let cur = null;
-    try { cur = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { cur = null; }
-    // Uptime going backwards by >60s means the host rebooted; old monotonic
-    // deadlines are then meaningless and the boot id must rotate.
-    if (cur && cur.id && Number(cur.uptime) > 0 && uptime + 60000 >= Number(cur.uptime)) return cur.id;
-    const id = crypto.randomBytes(8).toString('hex');
-    try { atomicWrite(file, JSON.stringify({ id, uptime }, null, 1) + '\n'); } catch (e) { /* best effort */ }
-    return id;
+  // v2: four states, two counters. The legacy ledger columns stay physically in
+  // place until step 3 so a v1 database can be opened by both builds, but no
+  // code reads or writes them.
+  migrateV2() {
+    const version = this.schemaVersion();
+    const oldRows = Number((this.db.prepare("SELECT COUNT(*) n FROM items WHERE state NOT IN ('PENDING','RUNNING','DONE','DEAD')").get() || {}).n || 0);
+    if ((version > 0 && version < 7) || oldRows > 0) this.autoBackupBeforeMigration('v1');
+    this._addColumn('items', 'attempts', 'INTEGER NOT NULL DEFAULT 0');
+    this._addColumn('items', 'mutated', 'INTEGER NOT NULL DEFAULT 0');
+    for (const [from, to] of Object.entries(LEGACY_STATE_MAP)) {
+      this.db.prepare('UPDATE items SET state=? WHERE state=?').run(to, from);
+    }
+    this.db.exec('PRAGMA user_version=7');
   }
 
   close() {
@@ -390,8 +306,8 @@ class Bridge {
       }
       try { o[col.replace(/_json$/, '')] = JSON.parse(o[col]); } catch (e) { o[col.replace(/_json$/, '')] = null; }
     }
-    o.attempts_recon = Number(o.attempts_recon || 0);
-    o.attempts_action = Number(o.attempts_action || 0);
+    o.attempts = Number(o.attempts || 0);
+    o.mutated = Number(o.mutated || 0);
     o.priority = Number(o.priority || 0);
     return o;
   }
@@ -430,6 +346,7 @@ class Bridge {
       profile_dir: acc.profileDir !== undefined ? acc.profileDir : (cur.profile_dir || null),
       age_days: acc.ageDays !== undefined ? num(acc.ageDays) : num(cur.age_days),
       hidden_rate: acc.hiddenRate !== undefined ? Number(acc.hiddenRate) : num(cur.hidden_rate),
+      strikes: acc.strikes !== undefined ? num(acc.strikes) : num(cur.strikes),
       updated_at: t,
     };
     this.db.prepare(`INSERT INTO accounts(email,pass,state,class,session_json,cookie_at,last_login_at,last_ip,review_count,last_review_at,city,tz,locale,sticky_proxy_id,profile_dir,age_days,hidden_rate,metro,proxy_session,link_attempts,updated_at)
@@ -445,8 +362,7 @@ class Bridge {
   }
 
   // Magic-link budget lives on the account, not the item: a fresh item must not
-  // reset the ATO guard, and an item exhausting reconMax must not wedge the
-  // account in `valid`. Returns the new count.
+  // reset the ATO guard. Only an explicit retry-dead (reset) unlocks it.
   recordLinkAttempt(email) {
     this.db.prepare('UPDATE accounts SET link_attempts=link_attempts+1, updated_at=? WHERE email=?').run(now(), String(email));
     const row = this.db.prepare('SELECT link_attempts FROM accounts WHERE email=?').get(String(email));
@@ -463,7 +379,7 @@ class Bridge {
     if (!row) return null;
     let session = null;
     try { session = row.session_json ? JSON.parse(row.session_json) : null; } catch (e) { session = null; }
-    return { ...row, session, review_count: Number(row.review_count || 0) };
+    return { ...row, session, review_count: Number(row.review_count || 0), link_attempts: Number(row.link_attempts || 0) };
   }
 
   accountCounts() {
@@ -479,20 +395,23 @@ class Bridge {
   }
 
   upsertTarget(target) {
-    const cur = this.getTarget(target.alias) || {};
+    const t = now();
     this.db.prepare(`INSERT INTO targets(alias,biz,name,city,tz,hours_json,review_count,enriched_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(alias) DO UPDATE SET biz=excluded.biz,name=excluded.name,city=excluded.city,tz=excluded.tz,
-        hours_json=excluded.hours_json,review_count=excluded.review_count,enriched_at=excluded.enriched_at,updated_at=excluded.updated_at`)
+      ON CONFLICT(alias) DO UPDATE SET biz=COALESCE(excluded.biz,targets.biz),name=COALESCE(excluded.name,targets.name),
+        city=COALESCE(excluded.city,targets.city),tz=COALESCE(excluded.tz,targets.tz),
+        hours_json=COALESCE(excluded.hours_json,targets.hours_json),
+        review_count=COALESCE(excluded.review_count,targets.review_count),
+        enriched_at=COALESCE(excluded.enriched_at,targets.enriched_at),updated_at=excluded.updated_at`)
       .run(
         String(target.alias),
-        nul(target.biz !== undefined ? target.biz : cur.biz),
-        nul(target.name !== undefined ? target.name : cur.name),
-        nul(target.city !== undefined ? target.city : cur.city),
-        nul(target.tz !== undefined ? target.tz : cur.tz),
-        nul(target.hoursJson !== undefined ? target.hoursJson : cur.hours_json),
-        num(target.reviewCount !== undefined ? target.reviewCount : cur.review_count),
-        nul(target.enrichedAt !== undefined ? target.enrichedAt : cur.enriched_at),
-        now(),
+        nul(target.biz),
+        nul(target.name),
+        nul(target.city),
+        nul(target.tz),
+        nul(target.hoursJson),
+        target.reviewCount == null ? null : num(target.reviewCount),
+        nul(target.enrichedAt !== undefined ? target.enrichedAt : t),
+        t,
       );
     return this.getTarget(target.alias);
   }
@@ -540,6 +459,10 @@ class Bridge {
     return { ok: true, written };
   }
 
+  _batchUpsertTargets(rows) {
+    return this.upsertTargetsBatch(rows);
+  }
+
   // Per-account pacing: read-only wait check before create; successful actions
   // call touchAccountAction so failures do not impose a 24h penalty.
   accountCooldownWait(email, cooldownMs = 0, jitterMs = 0) {
@@ -553,18 +476,12 @@ class Bridge {
     try { this.db.prepare('UPDATE accounts SET last_action_at=? WHERE email=?').run(now(), String(email)); } catch (e) { /* ignore */ }
   }
 
-  // Per-target pacing: read-only wait check used before a mutation. The slot is
-  // reserved atomically only at the submit boundary (reserveTarget), so a
-  // failure during navigation/proxy setup must not burn the target cooldown.
   targetCooldownWait(alias, cooldownMs = 0) {
     const t = this.db.prepare('SELECT last_action_at FROM targets WHERE alias=?').get(String(alias));
     if (!t) return 0;
-    const wait = Math.max(0, Number(t.last_action_at || 0) + Math.max(0, Number(cooldownMs) || 0) - now());
-    return wait;
+    return Math.max(0, Number(t.last_action_at || 0) + Math.max(0, Number(cooldownMs) || 0) - now());
   }
 
-  // Per-target pacing: reserve the next action slot atomically. Returns the
-  // wait time when another worker has acted within the cooldown window.
   reserveTarget(alias, cooldownMs = 0, jitterMs = 0) {
     const key = String(alias);
     return this._tx(() => {
@@ -582,7 +499,6 @@ class Bridge {
     });
   }
 
-  // Per-proxy pacing: short spacing + jitter between actions on one exit.
   reserveProxy(proxyKey, cooldownMs = 0, jitterMs = 0) {
     const key = `pace:proxy:${String(proxyKey || 'direct')}`;
     return this._tx(() => {
@@ -614,7 +530,7 @@ class Bridge {
     this._tx(() => {
       const ins = this.db.prepare(`INSERT OR IGNORE INTO items
         (id,account,target,state,idem_key,priority,next_run_at,payload_json,created_at,updated_at)
-        VALUES (?,?,?,'NEW',?,?,0,?,?,?)`);
+        VALUES (?,?,?,'PENDING',?,?,0,?,?,?)`);
       for (const it of items) {
         const id = it.id || idOf(it.account, it.target);
         const idem = it.idemKey || idemOf(it.account, it.target, it.payload && it.payload.biz, it.payload && it.payload.queueId, it.payload && it.payload.text);
@@ -637,17 +553,17 @@ class Bridge {
     return { pairs, idems };
   }
 
-  // Import terminal history (e.g. stage v4) directly as ACTION_DONE. The state
-  // is terminal, so the action loop can never re-fire these pairs.
+  // Import terminal history (e.g. stage v4) directly as DONE. The state is
+  // terminal, so the worker can never re-fire these pairs.
   seedDone(items) {
     const t = now();
     let added = 0;
     let skipped = 0;
     this._tx(() => {
       const ins = this.db.prepare(`INSERT OR IGNORE INTO items
-        (id,account,target,state,idem_key,priority,attempts_recon,attempts_action,next_run_at,
+        (id,account,target,state,idem_key,priority,attempts,next_run_at,
          payload_json,recon_json,result_json,created_at,updated_at)
-        VALUES (?,?,?,'ACTION_DONE',?,?,1,1,0,?,?,?,?,?)`);
+        VALUES (?,?,?,'DONE',?,?,1,0,?,?,?,?,?)`);
       for (const it of items) {
         const id = it.id || idOf(it.account, it.target);
         const idem = it.idemKey || idemOf(it.account, it.target, it.payload && it.payload.biz, it.payload && it.payload.queueId, it.payload && it.payload.text);
@@ -667,18 +583,15 @@ class Bridge {
     return { added, skipped };
   }
 
-  // Upgrade an existing non-terminal row from stage history. Used by
-  // import-done: if stage already completed (account,target), the agent row
-  // must become terminal instead of staying NEW and re-firing later.
   upgradeToDone(id, opts = {}) {
     return this._tx(() => {
       const cur = this.get(id);
       if (!cur) return { changed: false, reason: 'missing' };
-      if (cur.state === 'ACTION_DONE') return { changed: false, reason: 'terminal' };
-      const r = this.db.prepare(`UPDATE items SET state='ACTION_DONE', result_json=?, payload_json=COALESCE(?,payload_json),
-        idem_key=?, session_json=NULL, lease_owner=NULL, lease_until=NULL, next_run_at=0, error_code=NULL, error_msg=NULL,
-        attempts_action=MAX(attempts_action,1), updated_at=?
-        WHERE id=? AND state<>'ACTION_DONE'`)
+      if (cur.state === 'DONE') return { changed: false, reason: 'terminal' };
+      const r = this.db.prepare(`UPDATE items SET state='DONE', result_json=?, payload_json=COALESCE(?,payload_json),
+        idem_key=?, session_json=NULL, next_run_at=0, error_code=NULL, error_msg=NULL,
+        attempts=MAX(attempts,1), updated_at=?
+        WHERE id=? AND state<>'DONE'`)
         .run(JSON.stringify(opts.result || {}), opts.payload ? JSON.stringify(opts.payload) : null,
           opts.idemKey || cur.idem_key, now(), String(id));
       if (!r.changes) return { changed: false, reason: 'raced' };
@@ -690,45 +603,49 @@ class Bridge {
   get(id) { return this._row(this.db.prepare('SELECT * FROM items WHERE id=?').get(String(id))); }
   byAccountTarget(account, target) { return this._row(this.db.prepare('SELECT * FROM items WHERE account=? AND target=?').get(String(account), String(target))); }
 
-  claim(stage, owner, filter = {}) {
-    const states = stage === 'recon' ? RECON_STATES : ACTION_STATES;
-    const lock = stage === 'recon' ? 'RECON_LOCKED' : 'ACTION_LOCKED';
-    const attemptCol = stage === 'recon' ? 'attempts_recon' : 'attempts_action';
-    const leaseMs = stage === 'recon' ? this.leaseReconMs : this.leaseActionMs;
+  // Startup recovery: a RUNNING row can only belong to a dead process because a
+  // single worker owns this database at a time. One UPDATE, no lease clocks.
+  recoverRunning() {
+    const r = this.db.prepare("UPDATE items SET state='PENDING', next_run_at=0, updated_at=? WHERE state='RUNNING'").run(now());
+    const n = Number(r.changes || 0);
+    if (n) this.event(null, 'startup', 'RECOVER_RUNNING', null, { recovered: n });
+    return n;
+  }
+
+  // One claim transaction. A row is eligible when it is PENDING, due, and no
+  // other item for the same account is already RUNNING. `filter.id` is used by
+  // the one-shot post/batch commands.
+  claim(filter = {}) {
+    const f = filter || {};
     const t = now();
-    const accountClause = filter.accountId ? ' AND account=?' : '';
-    const accountArgs = filter.accountId ? [String(filter.accountId)] : [];
-    for (let tries = 0; tries < 4; tries++) {
-      const claimed = this._tx(() => {
-        for (const state of states) {
-          const row = this.db.prepare(`SELECT * FROM items
-            WHERE state=? AND next_run_at<=?
-            AND (
-              lease_until IS NULL
-              OR (lease_boot_id = ? AND lease_until_mono IS NOT NULL AND lease_until_mono < ?)
-              OR ((lease_boot_id IS NULL OR lease_boot_id <> ?) AND lease_until < ?)
-            )
-            AND NOT EXISTS (
-              SELECT 1 FROM items x
-              WHERE x.account = items.account AND x.id <> items.id
-                AND x.state IN ('RECON_LOCKED','ACTION_LOCKED')
-                AND (x.lease_until > ? OR (x.lease_boot_id = ? AND x.lease_until_mono > ?))
-            )${accountClause}
-            ORDER BY priority DESC, next_run_at ASC, updated_at ASC LIMIT 1`)
-            .get(state, t, this.bootId, monoNow(), this.bootId, t, t, this.bootId, monoNow(), ...accountArgs);
-          if (!row) continue;
-          const r = this.db.prepare(`UPDATE items SET state=?, lease_owner=?, lease_until=?, lease_until_mono=?, lease_boot_id=?, ${attemptCol}=${attemptCol}+1, updated_at=?
-            WHERE id=? AND state=?`).run(lock, owner, t + leaseMs, monoNow() + leaseMs, this.bootId, t, row.id, row.state);
-          if (r.changes) return row.id;
-        }
-        return null;
-      });
-      if (claimed) {
-        this.event(claimed, stage, lock, null, { owner });
-        return this.get(claimed);
+    return this._tx(() => {
+      const args = [];
+      let sql;
+      if (f.id || f.itemId) {
+        sql = "SELECT * FROM items WHERE id=? AND state='PENDING' LIMIT 1";
+        args.push(String(f.id || f.itemId));
+      } else {
+        sql = `SELECT * FROM items
+          WHERE state='PENDING' AND next_run_at<=?
+          AND NOT EXISTS (
+            SELECT 1 FROM items x WHERE x.account = items.account AND x.id <> items.id AND x.state='RUNNING'
+          )`;
+        args.push(t);
+        if (f.accountId) { sql += ' AND account=?'; args.push(String(f.accountId)); }
+        sql += ' ORDER BY priority DESC, next_run_at ASC, updated_at ASC LIMIT 1';
       }
-    }
-    return null;
+      const row = this.db.prepare(sql).get(...args);
+      if (!row) return null;
+      const r = this.db.prepare("UPDATE items SET state='RUNNING', attempts=attempts+1, updated_at=? WHERE id=? AND state='PENDING'")
+        .run(t, row.id);
+      if (!r.changes) return null;
+      return this.get(row.id);
+    });
+  }
+
+  markMutated(id) {
+    const r = this.db.prepare('UPDATE items SET mutated=1, updated_at=? WHERE id=?').run(now(), String(id));
+    return Number(r.changes || 0) > 0;
   }
 
   canGo(from, to) {
@@ -736,9 +653,6 @@ class Bridge {
   }
 
   _transition(id, fromStates, to, patch = {}) {
-    if (Object.prototype.hasOwnProperty.call(patch, 'lease_until') && patch.lease_until === null) {
-      patch = { ...patch, lease_until_mono: null, lease_boot_id: null };
-    }
     const cols = ['state = ?', 'updated_at = ?'];
     const vals = [to, now()];
     for (const [k, v] of Object.entries(patch)) {
@@ -756,52 +670,58 @@ class Bridge {
     return this.get(id);
   }
 
-  passRecon(id, { session, facts }) {
+  complete(id, result) {
     return this._tx(() => {
-      const r = this._transition(id, ['RECON_LOCKED'], 'RECON_PASSED', {
-        session_json: JSON.stringify(session),
-        recon_json: JSON.stringify(facts),
-        lease_owner: null, lease_until: null, next_run_at: 0,
-        error_code: null, error_msg: null,
+      const r = this._transition(id, ['RUNNING'], 'DONE', {
+        result_json: JSON.stringify(result || {}),
+        next_run_at: 0, error_code: null, error_msg: null,
       });
-      this.event(id, 'recon', 'RECON_PASSED', null, { target: r.target, account: r.account, biz: facts && facts.biz });
+      this.event(id, 'execute', 'DONE', null, {
+        encid: result && result.encid, verdict: result && result.verdict, simulated: !!(result && result.simulated),
+      });
       return r;
     });
   }
 
-  failRecon(id, { code, message, nextRunAt, quarantine }) {
+  retry(id, { code, message, nextRunAt } = {}) {
     return this._tx(() => {
-      const to = quarantine ? 'QUARANTINE' : 'RECON_FAILED';
-      const r = this._transition(id, ['RECON_LOCKED'], to, {
-        lease_owner: null, lease_until: null,
-        next_run_at: to === 'QUARANTINE' ? Number.MAX_SAFE_INTEGER : (nextRunAt || now()),
+      const r = this._transition(id, ['RUNNING'], 'PENDING', {
+        next_run_at: nextRunAt || now(),
         error_code: code || 'UNKNOWN_ERROR', error_msg: truncate(message, 500),
       });
-      this.event(id, 'recon', to, code, { message: truncate(message, 300) });
+      this.event(id, 'execute', 'PENDING', code, { message: truncate(message, 300), nextRunAt });
       return r;
     });
   }
 
-  // A pinned exit in cooldown is a scheduling condition, not a failed attempt:
-  // release the item until health.until without spending attempts_recon.
-  deferRecon(id, { code, message, nextRunAt }) {
+  // A scheduling condition (account/target cooldown, pinned proxy cooldown) is
+  // not a failed attempt: put the row back and refund the claim counter.
+  defer(id, { code, message, nextRunAt } = {}) {
     return this._tx(() => {
       const cur = this.get(id);
       if (!cur) throw new AppError(CODES.UNKNOWN_ERROR, `missing item ${id}`);
-      if (cur.state !== 'RECON_LOCKED') {
-        throw new AppError(CODES.LEASE_EXPIRED, `recon defer rejected for ${id} (state=${cur.state})`);
-      }
-      const r = this._transition(id, ['RECON_LOCKED'], 'RECON_FAILED', {
-        lease_owner: null, lease_until: null,
+      if (cur.state !== 'RUNNING') throw new AppError(CODES.LEASE_EXPIRED, `defer rejected for ${id} (state=${cur.state})`);
+      const r = this._transition(id, ['RUNNING'], 'PENDING', {
         next_run_at: Number(nextRunAt || now()),
-        error_code: code || CODES.PINNED_PROXY_COOLDOWN,
+        error_code: code || 'COOLDOWN',
         error_msg: truncate(message, 500),
-        attempts_recon: Math.max(0, Number(cur.attempts_recon || 1) - 1),
+        attempts: Math.max(0, Number(cur.attempts || 1) - 1),
       });
-      this.event(id, 'recon', 'RECON_DEFERRED', code || CODES.PINNED_PROXY_COOLDOWN, {
-        message: truncate(message, 300),
-        nextRunAt: Number(nextRunAt || now()),
+      this.event(id, 'execute', 'DEFERRED', code || 'COOLDOWN', { message: truncate(message, 300), nextRunAt });
+      return r;
+    });
+  }
+
+  dead(id, { code, message } = {}) {
+    return this._tx(() => {
+      const cur = this.get(id);
+      if (!cur) throw new AppError(CODES.UNKNOWN_ERROR, `missing item ${id}`);
+      const from = cur.state === 'RUNNING' || cur.state === 'PENDING' ? [cur.state] : null;
+      const r = this._transition(id, from, 'DEAD', {
+        next_run_at: Number.MAX_SAFE_INTEGER,
+        error_code: code || 'UNKNOWN_ERROR', error_msg: truncate(message, 500),
       });
+      this.event(id, 'execute', 'DEAD', code, { from: cur.state, message: truncate(message, 300) });
       return r;
     });
   }
@@ -817,83 +737,13 @@ class Bridge {
     });
   }
 
-  expireSession(id, message, code = 'SESSION_EXPIRED') {
-    return this._tx(() => {
-      const r = this._transition(id, ['RECON_PASSED', 'ACTION_LOCKED', 'ACTION_RETRY'], 'NEW', {
-        session_json: null, lease_owner: null, lease_until: null, next_run_at: now(),
-        attempts_action: 0, error_code: code, error_msg: truncate(message, 400),
-      });
-      this.event(id, 'action', 'SESSION_EXPIRED', code, { message: truncate(message, 200) });
-      return r;
-    });
-  }
-
-  touchSession(id, session) {
-    try {
-      this.db.prepare('UPDATE items SET session_json=?, updated_at=? WHERE id=? AND state=?')
-        .run(JSON.stringify(session), now(), String(id), 'ACTION_LOCKED');
-    } catch (e) { /* rotation is best effort */ }
-  }
-
-  completeAction(id, result, opts = {}) {
-    const wantOutbox = opts.outbox !== false;
-    return this._tx(() => {
-      const r = this._transition(id, ['ACTION_LOCKED'], 'ACTION_DONE', {
-        result_json: JSON.stringify(result || {}),
-        lease_owner: null, lease_until: null, next_run_at: 0,
-        error_code: null, error_msg: null,
-      });
-      this.event(id, 'action', 'ACTION_DONE', null, {
-        encid: result && result.encid, verdict: result && result.verdict, simulated: !!(result && result.simulated),
-      });
-      try {
-        if (!wantOutbox) return r;
-        const payload = jsonOr(r.payload_json, {});
-        const recon = jsonOr(r.recon_json, {});
-        const session = jsonOr(r.session_json, {});
-        this._outboxInsert('review_done', {
-          itemId: id, account: r.account, target: r.target, result: result || {},
-          rating: payload.rating || recon.rating || 5,
-          text: payload.text || recon.text || '',
-          ip: session.ip || null,
-        }, Number(this.outboxMax || 1000));
-      } catch (e) { /* outbox must not break action transaction */ }
-      return r;
-    });
-  }
-
-  retryAction(id, { code, message, nextRunAt }) {
-    return this._tx(() => {
-      const r = this._transition(id, ['ACTION_LOCKED'], 'ACTION_RETRY', {
-        lease_owner: null, lease_until: null, next_run_at: nextRunAt || now(),
-        error_code: code || 'UNKNOWN_ERROR', error_msg: truncate(message, 500),
-      });
-      this.event(id, 'action', 'ACTION_RETRY', code, { message: truncate(message, 300), nextRunAt });
-      return r;
-    });
-  }
-
-  quarantine(id, { code, message, stage }) {
-    return this._tx(() => {
-      const cur = this.get(id);
-      if (!cur) throw new AppError(CODES.UNKNOWN_ERROR, `missing item ${id}`);
-      if (!this.canGo(cur.state, 'QUARANTINE')) throw new AppError(CODES.UNKNOWN_ERROR, `cannot quarantine from ${cur.state}`);
-      const r = this._transition(id, [cur.state], 'QUARANTINE', {
-        lease_owner: null, lease_until: null, next_run_at: Number.MAX_SAFE_INTEGER,
-        error_code: code || 'UNKNOWN_ERROR', error_msg: truncate(message, 500),
-      });
-      this.event(id, stage || 'bridge', 'QUARANTINE', code, { from: cur.state, message: truncate(message, 300) });
-      return r;
-    });
-  }
-
   reset(id) {
     return this._tx(() => {
       const cur = this.get(id);
       if (!cur) throw new AppError(CODES.UNKNOWN_ERROR, `missing item ${id}`);
-      const r = this._transition(id, [cur.state], 'NEW', {
-        lease_owner: null, lease_until: null, next_run_at: now(), session_json: null,
-        attempts_recon: 0, attempts_action: 0, error_code: null, error_msg: null,
+      const r = this._transition(id, [cur.state], 'PENDING', {
+        next_run_at: now(), session_json: null,
+        attempts: 0, mutated: 0, error_code: null, error_msg: null,
         result_json: null, drift_json: null,
       });
       this.event(id, 'manual', 'RESET', null, { from: cur.state });
@@ -911,54 +761,7 @@ class Bridge {
     });
   }
 
-  _ownerAlive(owner) {
-    const parts = String(owner || '').split(':');
-    if (parts.length < 3) return false;
-    const host = parts.slice(0, parts.length - 2).join(':');
-    const pid = Number(parts[parts.length - 2]);
-    if (host !== os.hostname()) return false;
-    return pidAlive(pid);
-  }
-
-  sweep(force = false) {
-    const t = now();
-    let rows;
-    if (force) {
-      rows = this.db.prepare('SELECT id,state,lease_owner FROM items WHERE lease_until IS NOT NULL').all();
-    } else {
-      const mono = this.db.prepare('SELECT id,state,lease_owner FROM items WHERE lease_boot_id = ? AND lease_until_mono IS NOT NULL AND lease_until_mono < ?').all(this.bootId, monoNow());
-      const wall = this.db.prepare('SELECT id,state,lease_owner FROM items WHERE (lease_boot_id IS NULL OR lease_boot_id <> ?) AND lease_until < ?').all(this.bootId, t);
-      const seen = new Set();
-      rows = [];
-      for (const r of mono.concat(wall)) { if (!seen.has(r.id)) { seen.add(r.id); rows.push(r); } }
-    }
-    let recovered = 0;
-    for (const row of rows) {
-      // A wall-clock jump (NTP) must not steal a lease from a live worker on
-      // this host. A genuinely hung worker is still reaped by `clean`/watchdog.
-      if (!force && this._ownerAlive(row.lease_owner)) continue;
-      try {
-        this._tx(() => {
-          if (row.state === 'RECON_LOCKED') {
-            this._transition(row.id, ['RECON_LOCKED'], 'NEW', {
-              lease_owner: null, lease_until: null, next_run_at: t,
-              error_code: 'LEASE_EXPIRED', error_msg: `recon lease expired (${row.lease_owner})`,
-            });
-          } else if (row.state === 'ACTION_LOCKED') {
-            this._transition(row.id, ['ACTION_LOCKED'], 'ACTION_RETRY', {
-              lease_owner: null, lease_until: null, next_run_at: t + 1500,
-              error_code: 'LEASE_EXPIRED', error_msg: `action lease expired (${row.lease_owner})`,
-            });
-          }
-          this.event(row.id, row.state === 'RECON_LOCKED' ? 'recon' : 'action', 'LEASE_RECLAIMED', 'LEASE_EXPIRED', { owner: row.lease_owner });
-        });
-        recovered++;
-      } catch (e) { /* raced with the owner releasing the lease */ }
-    }
-    return recovered;
-  }
-
-  // ---------- outbox ----------
+  // ---------- outbox (legacy, disabled by default; removed in v2 storage) ----------
 
   _outboxInsert(type, payload, max = this.outboxMax) {
     const t = now();
@@ -982,7 +785,7 @@ class Bridge {
       const out = [];
       for (const r of rows) {
         const upd = this.db.prepare("UPDATE outbox SET state='processing', attempts=attempts+1 WHERE id=? AND state='pending'").run(r.id);
-        if (upd.changes) out.push({ ...r, payload: (() => { try { return JSON.parse(r.payload || '{}'); } catch (e) { return {}; } })() });
+        if (upd.changes) out.push({ ...r, payload: jsonOr(r.payload, {}) });
       }
       return out;
     });
@@ -1009,51 +812,28 @@ class Bridge {
 
   // ---------- reporting ----------
 
-  actionBacklog() {
-    try {
-      return Number(this.db.prepare("SELECT COUNT(*) n FROM items WHERE state IN ('RECON_PASSED','ACTION_RETRY')").get().n || 0);
-    } catch (e) {
-      return 0;
-    }
-  }
-
-  noteLinkAttempt(email, proxyKey) {
-    const key = `link:${String(email)}`;
-    let list = [];
-    try { list = JSON.parse(this.kvGet(key) || '[]'); } catch (e) { list = []; }
-    const cutoff = now() - 24 * 3600e3;
-    list = (Array.isArray(list) ? list : []).filter(x => x && Number(x.at) > cutoff);
-    list.push({ at: now(), proxy: String(proxyKey || '') });
-    this.kvSet(key, JSON.stringify(list.slice(-20)));
-    return list.length;
-  }
-
-  resetLinkAttempts(email) {
-    try { this.db.prepare('DELETE FROM kv WHERE k=?').run(`link:${String(email)}`); } catch (e) { /* ignore */ }
-  }
-
   stats() {
     const t = now();
     const byState = {};
     for (const s of ALL_STATES) byState[s] = 0;
     for (const r of this.db.prepare('SELECT state, COUNT(*) n FROM items GROUP BY state').all()) byState[r.state] = Number(r.n);
     const total = Number(this.db.prepare('SELECT COUNT(*) n FROM items').get().n || 0);
-    const leased = Number(this.db.prepare('SELECT COUNT(*) n FROM items WHERE lease_until IS NOT NULL AND lease_until > ?').get(t).n || 0);
-    const expiredLeases = Number(this.db.prepare('SELECT COUNT(*) n FROM items WHERE lease_until IS NOT NULL AND lease_until <= ?').get(t).n || 0);
-    const readyRecon = Number(this.db.prepare(`SELECT COUNT(*) n FROM items WHERE state IN ('NEW','RECON_FAILED') AND next_run_at<=? AND (lease_until IS NULL OR lease_until<=?)`).get(t, t).n || 0);
-    const readyAction = Number(this.db.prepare(`SELECT COUNT(*) n FROM items WHERE state IN ('RECON_PASSED','ACTION_RETRY') AND next_run_at<=? AND (lease_until IS NULL OR lease_until<=?)`).get(t, t).n || 0);
+    const running = Number(this.db.prepare("SELECT COUNT(*) n FROM items WHERE state='RUNNING'").get().n || 0);
+    const readyPending = Number(this.db.prepare("SELECT COUNT(*) n FROM items WHERE state='PENDING' AND next_run_at<=?").get(t).n || 0);
     const errs = {};
     for (const r of this.db.prepare("SELECT error_code, COUNT(*) n FROM items WHERE error_code IS NOT NULL AND error_code<>'' GROUP BY error_code ORDER BY n DESC LIMIT 8").all()) {
       errs[r.error_code] = Number(r.n);
     }
-    const driftOpen = Number(this.db.prepare("SELECT COUNT(*) n FROM items WHERE drift_json IS NOT NULL AND state<>'ACTION_DONE'").get().n || 0);
-    const done = byState.ACTION_DONE || 0;
+    const driftOpen = Number(this.db.prepare("SELECT COUNT(*) n FROM items WHERE drift_json IS NOT NULL AND state<>'DONE'").get().n || 0);
+    const done = byState.DONE || 0;
     return {
       total,
       byState,
-      ready: { recon: readyRecon, action: readyAction },
-      leased,
-      expiredLeases,
+      ready: { pending: readyPending },
+      running,
+      lease: { active: running },
+      leased: running,
+      expiredLeases: 0,
       driftOpen,
       errors: errs,
       accounts: this.accountCounts(),
@@ -1077,8 +857,8 @@ class Bridge {
       account: row.account,
       target: row.target,
       state: row.state,
-      attempts: { recon: row.attempts_recon, action: row.attempts_action },
-      lease: row.lease_until ? { owner: row.lease_owner, until: new Date(row.lease_until).toISOString() } : null,
+      attempts: row.attempts,
+      mutated: row.mutated,
       nextRunAt: row.next_run_at && row.next_run_at < Number.MAX_SAFE_INTEGER ? new Date(row.next_run_at).toISOString() : null,
       error: row.error_code ? { code: row.error_code, message: truncate(row.error_msg || '', 240) } : null,
       drift: drift ? { file: drift.file, missing: drift.missing || [], at: drift.at || null } : null,
@@ -1104,7 +884,6 @@ class Bridge {
         })(),
         cookies: Array.isArray(session.cookies) ? session.cookies.length : 0,
         hasAuth: Array.isArray(session.cookies) && session.cookies.some(c => c && (c.name === 'zss' || c.name === 'ys') && c.value),
-        expiresAt: session.expires_at ? new Date(session.expires_at).toISOString() : null,
         source: session.source || null,
       } : null,
       timestamps: {
@@ -1143,18 +922,14 @@ class Bridge {
       let counters = null;
       try { counters = r.counters_json ? JSON.parse(r.counters_json) : null; } catch (e) { counters = null; }
       return {
-        id: r.id,
-        cmd: r.cmd,
-        mode: r.mode,
+        id: r.id, cmd: r.cmd, mode: r.mode,
         startedAt: new Date(r.started_at).toISOString(),
         endedAt: r.ended_at ? new Date(r.ended_at).toISOString() : null,
         processed: Number(r.processed || 0),
         exitCode: r.exit_code == null ? null : Number(r.exit_code),
         counters: counters ? {
-          ok: counters.ok || 0,
-          quarantine: counters.quarantined || 0,
-          drift: (counters.drift || []).length,
-          ms: counters.ms || 0,
+          ok: counters.done || 0, dead: counters.dead || 0,
+          drift: (counters.drift || []).length, ms: counters.ms || 0,
         } : null,
       };
     });
@@ -1187,11 +962,9 @@ class Bridge {
     return { events: Number(events || 0), runs: Number(runs || 0) };
   }
 
-  // Cold storage for terminal rows. Keeps the hot bridge small on multi-week
-  // runs; the CSV is append-only and contains no secrets.
   archiveItems(opts = {}) {
     const state = String(opts.state || '');
-    if (!['ACTION_DONE', 'QUARANTINE'].includes(state)) throw new AppError(CODES.CONFIG_ERROR, 'archiveItems only supports ACTION_DONE / QUARANTINE');
+    if (!['DONE', 'DEAD'].includes(state)) throw new AppError(CODES.CONFIG_ERROR, 'archiveItems only supports DONE / DEAD');
     const olderThan = Number(opts.olderThan || now() - 30 * 86400000);
     const file = opts.file;
     if (!file) throw new AppError(CODES.CONFIG_ERROR, 'archiveItems requires a file');
@@ -1362,16 +1135,11 @@ class Bridge {
     return { total: Object.values(byBucket).reduce((a, b) => a + b, 0), byBucket, pending: Number(pending.n || 0), due: Number(due.n || 0) };
   }
 
-  // Survival report over the observer queue. Read-only: it never verifies a
-  // bucket and never touches the posting account. `unknown` is shown but
-  // excluded from survival because it is a failed read, not a lost review.
   observerReport(opts = {}) {
     const at = Number(opts.at) || now();
     const limit = Math.max(1, Math.min(500, Number(opts.limit) || 20));
     const rows = this.db.prepare('SELECT * FROM observer_checks ORDER BY due_at ASC').all();
     const known = new Set(['recommended', 'notRecommended', 'removed', 'not_found']);
-    // Legacy rows used the account email inside config_tag. The report must
-    // never echo it; new schedules already use `browser|v1-anti-filter`.
     const safeTag = value => String(value || 'untagged')
       .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<redacted>');
     const blank = day => ({
@@ -1496,8 +1264,6 @@ class Bridge {
     };
   }
 
-  // Pause is a row in kv, not a file: one writer, one source of truth, and a
-  // worker that reads it before every claim cannot miss a toggle.
   setPaused(on, reason) {
     this.kvSet('PAUSED', on ? '1' : '0');
     if (on) this.kvSet('PAUSED_REASON', String(reason || 'operator pause').slice(0, 200));
@@ -1510,8 +1276,8 @@ class Bridge {
 
   queueCounts() {
     const s = this.stats();
-    return { ...s.byState, readyRecon: s.ready.recon, readyAction: s.ready.action, leased: s.leased };
+    return { ...s.byState, readyPending: s.ready.pending, running: s.running };
   }
 }
 
-module.exports = { Bridge, TRANSITIONS, ALL_STATES, RECON_STATES, ACTION_STATES, idOf, idemOf };
+module.exports = { Bridge, TRANSITIONS, ALL_STATES, PENDING_STATES, idOf, idemOf, LEGACY_STATE_MAP };

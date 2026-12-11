@@ -1,12 +1,12 @@
-'use strict';
+﻿'use strict';
 // Long-lived daemon: one SQLite connection, one worker loop, two housekeeping
 // timers. Restart supervision belongs to the OS service manager (NSSM/systemd),
 // not to a second Node process.
 //
 // Loops:
-//   1. worker      — sequential claim (recon then action), concurrency 1
-//   2. lease sweep — every 15s
-//   3. housekeeping— every 60s: disk guard, log compaction, lock refresh,
+//   1. worker      â€” sequential claim (recon then action), concurrency 1
+//   2. lease sweep â€” every 15s
+//   3. housekeepingâ€” every 60s: disk guard, log compaction, lock refresh,
 //                    telemetry row (no separate telemetry loop)
 
 const fs = require('fs');
@@ -18,7 +18,6 @@ const { Forensics } = require('../core/forensics');
 const { ProxyPool } = require('../state/proxies');
 const { RunLock, readLock } = require('../core/lock');
 const { DaemonEngine } = require('../engines/daemonEngine');
-const { createRuntime } = require('../engines/runtimeFactory');
 const { createYelpAdapter } = require('../adapters/yelp');
 const { MockAdapter, faultsFromEnv } = require('../adapters/mock');
 const { startControl } = require('./control');
@@ -28,7 +27,6 @@ const { compressLogs } = require('./maintenance');
 const { now, sleep, atomicWrite } = require('../core/util');
 const { send: notify } = require('./notify');
 
-const SWEEP_MS = 15000;
 const HOUSEKEEPING_MS = 60000;
 
 class AgentDaemon {
@@ -41,7 +39,6 @@ class AgentDaemon {
     this.bridge = null;
     this.forensics = null;
     this.proxies = null;
-    this.runtime = null;
     this.engine = null;
     this.control = null;
     this.outbox = null;
@@ -105,7 +102,6 @@ class AgentDaemon {
       wal_bytes: db.wal,
       disk_free_gb: (() => { const g = this._diskFreeGb(); return g == null ? null : Math.round(g * 100) / 100; })(),
       counters: this.engine ? this.engine.counters : null,
-      latency: this.engine ? { recon: this.engine.latency.recon.percentiles(), action: this.engine.latency.action.percentiles() } : null,
     };
     try {
       this.bridge.db.prepare("INSERT INTO kv(k,v) VALUES('daemon:telemetry',?) ON CONFLICT(k) DO UPDATE SET v=excluded.v")
@@ -191,12 +187,6 @@ class AgentDaemon {
   }
 
   _startTimers() {
-    const sweep = setInterval(() => {
-      try { this.bridge.sweep(); } catch (e) { /* next tick */ }
-    }, SWEEP_MS);
-    if (sweep.unref) sweep.unref();
-    this.timers.push(sweep);
-
     const house = setInterval(() => { this._housekeepingOnce(); }, HOUSEKEEPING_MS);
     if (house.unref) house.unref();
     this.timers.push(house);
@@ -231,7 +221,6 @@ class AgentDaemon {
       if (next.errors && next.errors.length) throw new Error(next.errors.join('; '));
       this.cfg = next;
       if (this.engine) this.engine.cfg = next;
-      if (this.runtime) this.runtime.cfg = next;
       if (this.log) this.log.info('config_reloaded', { config: next.configPath });
       return true;
     } catch (e) {
@@ -248,8 +237,6 @@ class AgentDaemon {
       cmd: 'daemon', owner: `pid:${process.pid}`, ttlMs: 86400000, force: false,
     }).acquire();
     this.bridge = new Bridge(this.cfg.bridge.file, {
-      leaseReconMs: this.cfg.bridge.leaseReconMs,
-      leaseActionMs: this.cfg.bridge.leaseActionMs,
       busyTimeoutMs: this.cfg.timeouts.dbBusyMs,
       outboxMax: this.cfg.bridge.outboxMax,
     });
@@ -258,15 +245,11 @@ class AgentDaemon {
       maxNodes: this.cfg.snapshot.maxNodes, keep: this.cfg.snapshot.keep, log: this.log,
     });
     this.proxies = ProxyPool.fromFile(this.cfg.proxiesFile);
-    this.runtime = createRuntime(this.cfg, {
-      bridge: this.bridge, proxies: this.proxies, forensics: this.forensics,
-      log: this.log, adapterFactory: kind => this._adapterFactory(kind),
-    });
     this.engine = new DaemonEngine({
       cfg: this.cfg, bridge: this.bridge, proxies: this.proxies, forensics: this.forensics,
       log: this.log, offline: this.cfg.offline, signal: this.controller.signal,
       alert: (event, payload) => this._alert(event, payload),
-      runtime: this.runtime,
+      adapterFactory: () => this._adapterFactory(),
     });
     cleanStalePidFile(this.cfg, { log: this.log });
     atomicWrite(this.cfg.pidFile, JSON.stringify({ pid: process.pid, role: 'daemon', startedAt: new Date().toISOString() }, null, 1) + '\n');
@@ -320,7 +303,6 @@ class AgentDaemon {
     } catch (e) { /* timeout */ }
     try { if (this.control) await this.control.close(); } catch (e) {}
     try { if (this.bridge) this.bridge.checkpoint(); } catch (e) {}
-    try { if (this.runtime) this.runtime.closeBrowsers(); } catch (e) {}
     try { if (this.forensics) this.forensics.close(); } catch (e) {}
     try { if (this.bridge) this.bridge.close(); } catch (e) {}
     try { if (this.lock) this.lock.release(); } catch (e) {}

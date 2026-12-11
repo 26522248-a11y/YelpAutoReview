@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 // Exit geo verification. A pool entry that only records `country-us` cannot prove
 // the rotated exit still sits in the account's state. Before pinning it, ask a
 // geo-IP endpoint *through that exit* and require the state (or timezone) to
@@ -8,7 +8,7 @@
 // cannot stall every rotation.
 
 const { PoolRegistry, DEFAULT_UA } = require('./pool');
-const { proxyToUrl } = require('../state/session');
+const { proxyToUrl } = require('../net/proxyUrl');
 const { stateName } = require('../core/geo');
 const { now, sha1 } = require('../core/util');
 

@@ -1,7 +1,7 @@
-'use strict';
+﻿'use strict';
 // Observer: the only component allowed to read a review bucket or a business
 // page. It never touches the posting session: anonymous HTTP client, separate
-// proxy pool, no cookies. That separation is the whole point of M1-03 — the
+// proxy pool, no cookies. That separation is the whole point of M1-03 â€” the
 // author checking its own review is the classic bot signature.
 //
 // The proxy pool is a configuration contract: if observer.proxyPoolPath equals
@@ -13,7 +13,7 @@ const fs = require('fs');
 const net = require('net');
 const { AppError, CODES } = require('../core/errors');
 const { ProxyPool } = require('../state/proxies');
-const { proxyToUrl } = require('../state/session');
+const { proxyToUrl } = require('../net/proxyUrl');
 const { createYelpAdapter } = require('../adapters/yelp');
 const { now } = require('../core/util');
 

@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 // Per-worker HTTP connection pool. One TLS connection is reused for every
 // request in a worker's lifetime (HTTP/2 multiplexing when the origin supports
 // it, keep-alive HTTP/1.1 otherwise). Every phase has a hard timeout and every
@@ -516,7 +516,7 @@ class PoolRegistry {
   get({ proxyUrl, ua, protocol }) {
     const key = `${proxyUrl || 'direct://'}|${protocol || this.opts.protocol || 'auto'}|${String(ua || '').slice(0, 80)}`;
     if (this.pools.has(key)) return this.pools.get(key);
-    const proxy = proxyUrl ? require('../state/session').parseProxyUrl(proxyUrl) : null;
+    const proxy = proxyUrl ? require('../net/proxyUrl').parseProxyUrl(proxyUrl) : null;
     const pool = new HttpPool({
       host: this.opts.host, port: this.opts.port,
       proxy, ua: ua || DEFAULT_UA,

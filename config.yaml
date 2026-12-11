@@ -1,4 +1,4 @@
-# Single configuration file for the agent worker, CLI and service manager.
+﻿# Single configuration file for the agent worker, CLI and service manager.
 # Secrets never live here: accounts/proxies are separate files (gitignored).
 # Unknown keys and wrong types are rejected at boot (strict schema in
 # agent/src/core/config.js). Env overrides: AGENT_DATA, AGENT_PROXIES,
@@ -27,28 +27,18 @@ agent:
     idlePollMs: 250
     idleExitMs: 30000
   bridge:
-    leaseReconMs: 240000            # must exceed loginMs + 60s
-    leaseActionMs: 240000           # must exceed create/browser create + 60s
-    sweepMs: 5000
     outboxMax: 1000
   recon:
-    concurrency: 1
-    maxAttempts: 3
-    loginConcurrency: 1
-    sessionTtlMs: 1800000           # RECON_PASSED expires after 30 min
     proxyTtlSec: 1800
     defaultTz: null                 # no implicit fallback; account city decides
-    actionWatermark: 4              # stop recon when action backlog >= this
     linkMaxAttempts: 2              # magic link = dirty exit: rotate twice, then needs_email + DEAD
     linkRotateMs: 600000            # 10 min backoff between magic-link exit rotations; never trips breaker:recon
     verifyExitGeoOnRotate: true     # pool without -state- token: geo-IP check before pinning a rotated exit
   action:
-    concurrency: 1
     ratePerSec: 0.8
     maxAttempts: 4
     retryBaseMs: 1500
     retryMaxMs: 120000
-    browserConcurrency: 1
     proxyCooldownMs: 750
     proxyJitterMs: 750
     proxyMaxWaitMs: 5000
@@ -66,14 +56,6 @@ agent:
     dwellMinMs: 2500
     dwellMaxMs: 7000
     preSubmitMs: 400
-    browserSessionTtlMs: 120000      # recon -> action handoff; stale Chrome is reaped
-  breaker:
-    window: 20
-    minSamples: 8
-    errorRate: 0.25
-    baseMs: 2000
-    maxMs: 120000
-    halfOpenProbes: 1
   worker:
     recycleAfter: 40
   log:

@@ -1,12 +1,12 @@
-'use strict';
-// Yelp adapter — the ONLY file that knows Yelp's wire format.
+﻿'use strict';
+// Yelp adapter â€” the ONLY file that knows Yelp's wire format.
 // Every parse asserts its expected path; a miss raises DriftError with the exact
 // missing selectors so the agent can patch this file from a sanitized snapshot.
 
 const { DriftError, AppError, CODES } = require('../core/errors');
 const { now, truncate, sleep, withTimeout, Semaphore } = require('../core/util');
 const { PoolRegistry } = require('../net/pool');
-const { proxyToUrl } = require('../state/session');
+const { proxyToUrl } = require('../net/proxyUrl');
 const { launchStagger, closeBrowserAndProfile, isCdpDisconnectError, killBrowserTree, profileDirOfChild } = require('../ops/chrome');
 const { createSeededRng } = require('../core/sample');
 
@@ -248,7 +248,7 @@ function journeyProbeJs() {
   return `(() => {
         const tz = (Intl.DateTimeFormat().resolvedOptions() || {}).timeZone || '';
         const txt = document.body ? document.body.innerText : '';
-        const open = (txt.match(/(\\d{1,2}(?::\\d{2})?\\s*(?:AM|PM)?\\s*[-–]\\s*\\d{1,2}(?::\\d{2})?\\s*(?:AM|PM)?)/i) || [])[1] || '';
+        const open = (txt.match(/(\\d{1,2}(?::\\d{2})?\\s*(?:AM|PM)?\\s*[-â€“]\\s*\\d{1,2}(?::\\d{2})?\\s*(?:AM|PM)?)/i) || [])[1] || '';
         const btn = document.querySelector('[data-testid*="review" i], a[href*="writeareview"], button[aria-label*="review" i]');
         const pick = ${REVIEW_CTA_PICK_FN};
         let cand = null;

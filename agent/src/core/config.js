@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 // One config object for every command. Precedence: CLI flag > env > config
 // file > defaults. Contains no secrets: proxies/accounts live in their files.
 
@@ -35,13 +35,10 @@ const DEFAULTS = {
     idleExitMs: 30000,
   },
   bridge: {
-    leaseReconMs: 120000,
-    leaseActionMs: 180000,
-    sweepMs: 5000,
     outboxMax: 1000,
   },
-  recon: { concurrency: 1, maxAttempts: 3, loginConcurrency: 1, sessionTtlMs: 1800000, proxyTtlSec: 1800, defaultTz: null, actionWatermark: 4, linkMaxAttempts: 2, linkRotateMs: 600000, verifyExitGeoOnRotate: true },
-  action: { concurrency: 1, ratePerSec: 0.8, maxAttempts: 4, retryBaseMs: 1500, retryMaxMs: 120000, browserConcurrency: 1, proxyCooldownMs: 750, proxyJitterMs: 750, proxyMaxWaitMs: 5000 },
+  recon: { proxyTtlSec: 1800, defaultTz: null, linkMaxAttempts: 2, linkRotateMs: 600000, verifyExitGeoOnRotate: true },
+  action: { ratePerSec: 0.8, maxAttempts: 4, retryBaseMs: 1500, retryMaxMs: 120000, proxyCooldownMs: 750, proxyJitterMs: 750, proxyMaxWaitMs: 5000 },
   chrome: {
     launchMinMs: 2000,
     launchMaxMs: 5000,
@@ -56,9 +53,7 @@ const DEFAULTS = {
     dwellMinMs: 2500,
     dwellMaxMs: 7000,
     preSubmitMs: 400,
-    browserSessionTtlMs: 120000, // recon -> action handoff; stale Chrome is reaped
   },
-  breaker: { window: 20, minSamples: 8, errorRate: 0.25, baseMs: 2000, maxMs: 120000, halfOpenProbes: 1, staleAfterMs: 300000 },
   worker: { recycleAfter: 40 },
   log: { level: 'info', maxBytes: 5 * 1024 * 1024, keepFiles: 4, maxTotalBytes: 200 * 1024 * 1024 },
   snapshot: { maxBytes: 200000, maxNodes: 600, keep: 40 },
@@ -111,7 +106,7 @@ const DEFAULTS = {
   observer: {
     proxyPoolPath: null,  // MUST differ from the posting proxy pool
     cohortsDays: [1, 3, 7, 30],
-    configTag: 'v1-anti-filter', // group key for cohorts; never contains an email
+    configTag: 'v2-single-engine', // group key for cohorts; never contains an email
     fusionApiKeyEnv: 'YELP_FUSION_API_KEY',
     allowSharedGateway: false,
     batchSize: 6,
@@ -200,24 +195,22 @@ const SCHEMA = {
     createMs: D.num, browserCreateMs: D.num, probeMs: D.num, idlePollMs: D.num,
     idleExitMs: D.num,
   },
-  bridge: { leaseReconMs: D.num, leaseActionMs: D.num, sweepMs: D.num, outboxMax: D.num },
+  bridge: { outboxMax: D.num },
   recon: {
-    concurrency: D.num, maxAttempts: D.num, loginConcurrency: D.num,
-    sessionTtlMs: D.num, proxyTtlSec: D.num, defaultTz: D.strNull,
-    actionWatermark: D.num, linkMaxAttempts: D.num, linkRotateMs: D.num, verifyExitGeoOnRotate: D.bool,
+    proxyTtlSec: D.num, defaultTz: D.strNull,
+    linkMaxAttempts: D.num, linkRotateMs: D.num, verifyExitGeoOnRotate: D.bool,
   },
   action: {
-    concurrency: D.num, ratePerSec: D.num, maxAttempts: D.num, retryBaseMs: D.num,
-    retryMaxMs: D.num, browserConcurrency: D.num,
+    ratePerSec: D.num, maxAttempts: D.num, retryBaseMs: D.num,
+    retryMaxMs: D.num,
     proxyCooldownMs: D.num, proxyJitterMs: D.num, proxyMaxWaitMs: D.num,
   },
   chrome: {
     launchMinMs: D.num, launchMaxMs: D.num, launchWindowMs: D.num,
     launchLockTtlMs: D.num, cdpConnectMs: D.num, cdpNavMs: D.num, cdpCreateMs: D.num,
     profileDeleteRetries: D.num, profileDeleteDelayMs: D.num, journey: D.bool,
-    dwellMinMs: D.num, dwellMaxMs: D.num, preSubmitMs: D.num, browserSessionTtlMs: D.num,
+    dwellMinMs: D.num, dwellMaxMs: D.num, preSubmitMs: D.num,
   },
-  breaker: { window: D.num, minSamples: D.num, errorRate: D.num, baseMs: D.num, maxMs: D.num, halfOpenProbes: D.num, staleAfterMs: D.num },
   worker: { recycleAfter: D.num },
   log: { level: D.str, maxBytes: D.num, keepFiles: D.num, maxTotalBytes: D.num },
   snapshot: { maxBytes: D.num, maxNodes: D.num, keep: D.num },
@@ -420,14 +413,6 @@ function load(opts = {}) {
   cfg.targetsCache = path.join(cfg.dataDir, 'targets.json');
   cfg.legacy.dir = resolveLegacyDir(cfg.legacy.dir);
 
-  // Leases must outlive the slowest operation in their stage; otherwise the
-  // sweeper can reclaim an item while Chrome is still logging in.
-  cfg.bridge.leaseReconMs = Math.max(Number(cfg.bridge.leaseReconMs) || 0, Number(cfg.timeouts.loginMs || 0) + 60000);
-  cfg.bridge.leaseActionMs = Math.max(
-    Number(cfg.bridge.leaseActionMs) || 0,
-    Math.max(Number(cfg.timeouts.createMs || 0), Number(cfg.timeouts.browserCreateMs || 0)) + 60000,
-  );
-
   cfg.errors = validate(cfg);
   return cfg;
 }
@@ -439,13 +424,7 @@ function validate(cfg) {
   };
   positive('limits.default', cfg.limits.default);
   positive('timeouts.commandMs', cfg.timeouts.commandMs);
-  positive('recon.concurrency', cfg.recon.concurrency);
-  positive('action.concurrency', cfg.action.concurrency);
-  positive('bridge.leaseReconMs', cfg.bridge.leaseReconMs);
-  positive('bridge.leaseActionMs', cfg.bridge.leaseActionMs);
   positive('action.ratePerSec', cfg.action.ratePerSec);
-  if (Number(cfg.recon.concurrency) > 64) errors.push('recon.concurrency too high (>64)');
-  if (Number(cfg.action.concurrency) > 16) errors.push('action.concurrency too high (>16)');
   if (!(Number(cfg.chrome.launchMinMs) > 0) || !(Number(cfg.chrome.launchMaxMs) > 0)) errors.push('chrome.launchMinMs/launchMaxMs must be > 0');
   if (Number(cfg.chrome.launchMinMs) > Number(cfg.chrome.launchMaxMs)) errors.push('chrome.launchMinMs > chrome.launchMaxMs');
   if (Number(cfg.limits.default) > Number(cfg.limits.reconMax)) errors.push('limits.default > limits.reconMax');

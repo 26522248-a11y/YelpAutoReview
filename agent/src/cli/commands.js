@@ -12,7 +12,6 @@ const { killOrphanChromes, pruneProfiles } = require('../ops/chrome');
 const { Seeder, inlineTarget, parseTargetsFile } = require('../state/seed');
 const { planImport } = require('../state/importDone');
 const { ensure: ensureProxies, account: socksAccount, keyHint, readKey } = require('../state/proxiesApi');
-const { Orchestrator } = require('../engines/orchestrator');
 const { createYelpAdapter } = require('../adapters/yelp');
 const { MockAdapter, faultsFromEnv } = require('../adapters/mock');
 const { suggestNext } = require('./output');
@@ -127,12 +126,11 @@ function flatStatus(st) {
   const c = st.counts || {};
   return {
     items: st.items.total,
-    new: c.NEW || 0,
-    reconPassed: c.RECON_PASSED || 0,
-    done: c.ACTION_DONE || 0,
-    quarantine: c.QUARANTINE || 0,
-    readyRecon: st.ready.recon,
-    readyAction: st.ready.action,
+    pending: c.PENDING || 0,
+    running: c.RUNNING || 0,
+    done: c.DONE || 0,
+    dead: c.DEAD || 0,
+    ready: st.ready.pending,
     drift: st.drift.open ? 'OPEN' : 'none',
     proxies: `${st.proxies.alive}/${st.proxies.total}`,
     lock: st.lock ? `${st.lock.cmd}:${st.lock.pid}` : 'none',
@@ -154,7 +152,7 @@ async function cmdStatus(ctx) {
     if (live.paused && !st.paused.active) {
       st.paused = { active: true, kind: 'paused', reason: 'daemon /health', at: null, file: null };
     }
-    st.engine = { pid: live.pid, uptimeSec: live.uptimeSec, slots: { recon: 1, action: 1 }, maxSlots: { recon: 1, action: 1 } };
+    st.engine = { pid: live.pid, uptimeSec: live.uptimeSec, slots: { execute: 1 }, maxSlots: { execute: 1 } };
     st.queueCounts = live.queueCounts || null;
   }
   return {
@@ -294,11 +292,46 @@ function buildAdapterFactory(ctx) {
   return () => createYelpAdapter({ cfg: ctx.cfg, log: ctx.log });
 }
 
-async function runStages(ctx, mode) {
+async function seedOneShot(ctx, f) {
+  const autoEnrich = !f.noAutoEnrich && !f.dryRun && !ctx.cfg.offline;
+  const inlineTargets = f.alias ? [inlineTarget(f.alias, f.text, f.rating)] : [];
+  const aliasSet = new Set(inlineTargets.map(t => t.alias));
+  try {
+    for (const q of parseTargetsFile(f.targets, f.text, f.rating)) aliasSet.add(q.alias);
+  } catch (e) { /* parseTargetsFile throws the same config error below */ }
+  let observer = null;
+  if (autoEnrich) {
+    const { Observer } = require('../engines/observer');
+    observer = new Observer({
+      cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log,
+      allowSharedGateway: !!ctx.args.flags.allowSharedGateway,
+    });
+  }
+  const seeder = new Seeder({ cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log, observer });
+  const enrich = await seeder.autoEnrich({
+    aliases: [...aliasSet], targets: inlineTargets, offline: !!ctx.cfg.offline, autoEnrich,
+  });
+  const plan = seeder.plan({
+    accountsFile: f.accounts,
+    targetsFile: f.targets,
+    inlineTargets,
+    fromLegacy: !f.noLegacy,
+    text: f.text,
+    rating: f.rating,
+    limit: f.limit || ctx.cfg.limits.default,
+    all: !!f.all,
+    dryRun: !!f.dryRun,
+  });
+  plan.enrich = enrich;
+  return { plan, enrich, failedEnrich: enrich.rows.filter(r => !r.complete) };
+}
+
+async function runExecution(ctx, opts = {}) {
   const f = ctx.args.flags;
+  const dryRun = !!opts.dryRun;
   const daemon = await controlRequest(ctx.cfg, '/health');
   if (daemon && daemon.ok) {
-    throw new AppError(CODES.LOCKED, 'daemon is running; stop it before one-shot recon/act/run', {
+    throw new AppError(CODES.LOCKED, 'daemon is running; stop it before a one-shot run', {
       hint: 'Stop the daemon/service first; status/health remain available.',
     });
   }
@@ -312,15 +345,11 @@ async function runStages(ctx, mode) {
     };
   }
   const hardMs = ctx.hardTimeoutMs;
-  const limit = f.all ? Number.MAX_SAFE_INTEGER : (f.limit || ctx.cfg.limits.default);
-  const dryRun = !!f.dryRun;
+  const limit = opts.all ? Number.MAX_SAFE_INTEGER : (opts.limit || ctx.cfg.limits.default);
   if (!ctx.cfg.offline && !dryRun) requireProxies(ctx.proxies);
-  if (f.resetBreaker) {
-    for (const name of ['recon', 'action']) {
-      try { ctx.bridge.kvSet(`breaker:${name}`, JSON.stringify({ state: 'CLOSED', trips: 0, openedAt: 0, openUntil: 0, probes: 0, lastCode: null, buf: [] })); } catch (e) { /* best effort */ }
-    }
-  }
-  const orchestrator = new Orchestrator({
+
+  const { Runner } = require('../engines/runner');
+  const runner = new Runner({
     cfg: ctx.cfg,
     bridge: ctx.bridge,
     adapterFactory: buildAdapterFactory(ctx),
@@ -331,57 +360,45 @@ async function runStages(ctx, mode) {
     signal: ctx.signal,
     offline: ctx.cfg.offline,
   });
-  const outcome = await orchestrator.run({
-    mode,
+  const outcome = await runner.run({
+    cmd: ctx.args.cmd,
     limit,
-    all: !!f.all,
-    simulate: dryRun,
-    concurrency: f.concurrency,
-    accountId: f.accountId,
+    all: !!opts.all,
+    dryRun,
+    id: opts.id || f.id,
+    accountId: opts.accountId || f.accountId,
     rate: f.rate,
-    idleMs: f.idleMs || ctx.cfg.timeouts.idleExitMs,
-    keepBrowser: mode === 'both',
     budgetMs: Math.max(1000, hardMs - 750),
   });
   const exit = decideExit(outcome);
-  // A plan run is read-only: no run row, no state transition.
   if (!dryRun) {
     ctx.bridge.recordRun({
-      startedAt: now() - outcome.ms,
-      endedAt: now(),
-      cmd: ctx.args.cmd,
-      mode,
-      processed: outcome.processed,
-      exitCode: exit,
-      counters: outcome,
+      startedAt: now() - outcome.ms, endedAt: now(), cmd: ctx.args.cmd, mode: 'execute',
+      processed: outcome.processed, exitCode: exit, counters: outcome,
     });
   }
   const st = statusData(ctx);
   const summary = {
-    mode,
-    ...(f.dryRun ? { dryRun: 1 } : {}),
+    mode: dryRun ? 'dry-run' : 'execute',
+    ...(dryRun ? { dryRun: 1 } : {}),
     planned: Array.isArray(outcome.plan) ? outcome.plan.length : 0,
     processed: outcome.processed,
-    reconPassed: outcome.recon.passed,
-    done: outcome.action.done,
-    simulated: outcome.action.simulated,
-    already: outcome.action.already,
-    mutated: outcome.action.mutated,
-    retry: outcome.action.retry,
-    quarantine: outcome.recon.quarantined + outcome.action.quarantined,
+    done: outcome.done,
+    already: outcome.already,
+    mutated: outcome.mutated,
+    dead: outcome.dead,
+    retry: outcome.retry,
     drift: outcome.drift.length,
     errors: Object.entries(outcome.errors).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k, v]) => `${k}:${v}`).join(' ') || 'none',
     stopped: outcome.stopped,
   };
-  const breakerOpen = (outcome.breakers || []).some(b => b.state === 'OPEN');
   const topError = Object.keys(outcome.errors || {})[0] || null;
   const code = exit === EXIT.OK ? CODES.OK
     : exit === EXIT.DRIFT ? CODES.SCHEMA_DRIFT
       : exit === EXIT.RESOURCE ? selectResourceCode(outcome.errors)
         : exit === EXIT.TRANSIENT
           ? (outcome.timedOut ? CODES.TIMEOUT
-            : (outcome.errors.RATE_LIMITED ? CODES.RATE_LIMITED
-              : (breakerOpen ? CODES.CIRCUIT_OPEN : (topError || CODES.CIRCUIT_OPEN))))
+            : (outcome.errors.RATE_LIMITED ? CODES.RATE_LIMITED : (topError || CODES.TIMEOUT)))
           : CODES.CONFIG_ERROR;
   return {
     ok: exit === EXIT.OK,
@@ -389,10 +406,91 @@ async function runStages(ctx, mode) {
     exit,
     summary,
     data: outcome,
-    next: f.dryRun
+    next: dryRun
       ? ['node agent/bin/cli.js run --limit 1 --json', 'node agent/bin/cli.js status --json']
       : suggestNext({ status: st, outcome }),
   };
+}
+
+async function cmdRun(ctx) {
+  const f = ctx.args.flags;
+  return runExecution(ctx, {
+    limit: f.all ? Number.MAX_SAFE_INTEGER : (f.limit || ctx.cfg.limits.default),
+    all: !!f.all,
+    id: f.id,
+    accountId: f.accountId,
+    dryRun: !!f.dryRun,
+  });
+}
+
+async function cmdPost(ctx) {
+  const f = ctx.args.flags;
+  if (!f.alias) throw new AppError(CODES.USAGE_ERROR, 'post requires --alias');
+  if (!f.dryRun && !f.text) throw new AppError(CODES.USAGE_ERROR, 'post requires --text (>= 20 chars)');
+  if (f.text != null) {
+    const chk = require('../core/policy').checkText(f.text);
+    if (!chk.ok) throw new AppError(CODES.NO_TEXT, chk.reason);
+  }
+  const seeded = await seedOneShot(ctx, { ...f, limit: 1 });
+  if (f.dryRun) {
+    return {
+      ok: seeded.plan.items > 0,
+      code: CODES.OK, exit: EXIT.OK,
+      summary: { mode: 'dry-run', planned: seeded.plan.items, alias: f.alias, enrichFailed: seeded.failedEnrich.length },
+      data: { ...seeded.plan, enrich: seeded.enrich },
+      next: ['node agent/bin/cli.js post --alias ' + f.alias + ' --rating ' + (f.rating || 5) + ' --text "<review>" --json'],
+    };
+  }
+  const sample = (seeded.plan.sample || [])[0];
+  let itemId = sample && sample.id;
+  if (!itemId) {
+    const row = ctx.bridge.db.prepare('SELECT id FROM items WHERE target=? ORDER BY updated_at DESC LIMIT 1').get(String(f.alias));
+    itemId = row && row.id;
+  }
+  if (!itemId) {
+    throw new AppError(CODES.CONFIG_ERROR, 'post could not create or find a job for this alias', {
+      hint: seeded.failedEnrich.length
+        ? `enrich failed for ${seeded.failedEnrich[0].alias}; fix the observer proxy/pool first`
+        : 'check account geo pin, target biz enrichment and cooldown windows',
+    });
+  }
+  const existing = ctx.bridge.get(itemId);
+  if (existing && existing.state === 'DONE') {
+    return {
+      ok: true, code: CODES.OK, exit: EXIT.OK,
+      summary: { alias: f.alias, state: 'DONE', verdict: existing.result && existing.result.verdict || 'done', submitted: 0 },
+      data: ctx.bridge.detail(itemId, { events: 5 }),
+      next: ['node agent/bin/cli.js status --json'],
+    };
+  }
+  const res = await runExecution(ctx, { limit: 1, id: itemId });
+  res.summary.alias = f.alias;
+  res.summary.itemId = itemId;
+  return res;
+}
+
+async function cmdBatch(ctx) {
+  const f = ctx.args.flags;
+  const seeded = await seedOneShot(ctx, { ...f, all: !!f.all });
+  if (f.dryRun) {
+    return {
+      ok: true, code: CODES.OK, exit: EXIT.OK,
+      summary: {
+        mode: 'dry-run', planned: seeded.plan.items, limitHit: seeded.plan.limitHit ? 'yes' : 'no',
+        enrichFailed: seeded.failedEnrich.length,
+      },
+      data: { ...seeded.plan, enrich: seeded.enrich },
+      next: ['node agent/bin/cli.js batch --accounts <file> --targets <file> --limit 3 --json'],
+    };
+  }
+  const res = await runExecution(ctx, {
+    limit: f.all ? Number.MAX_SAFE_INTEGER : (f.limit || ctx.cfg.limits.default),
+    all: !!f.all,
+    accountId: f.accountId,
+  });
+  res.summary.seeded = seeded.plan.items;
+  res.summary.enrichFailed = seeded.failedEnrich.length;
+  return res;
 }
 
 function cmdImportDone(ctx) {
@@ -429,10 +527,6 @@ function cmdImportDone(ctx) {
   };
 }
 
-function cmdRun(ctx, mode) {
-  return runStages(ctx, mode);
-}
-
 // Exit 4 covers several resource failures. Keep the dominant original code
 // instead of flattening every one of them into PROXY_EXHAUSTED.
 const RESOURCE_CODE_ORDER = [
@@ -453,10 +547,10 @@ function selectResourceCode(errors = {}) {
 
 function cmdRetryDead(ctx) {
   const f = ctx.args.flags;
-  const state = f.state || 'QUARANTINE';
-  if (state === 'ACTION_DONE' && !f.all) {
-    throw new AppError(CODES.USAGE_ERROR, 'resetting ACTION_DONE can duplicate a live review; pass --all explicitly', {
-      hint: 'Prefer --state QUARANTINE or --state ACTION_RETRY',
+  const state = f.state || 'DEAD';
+  if (state === 'DONE' && !f.all) {
+    throw new AppError(CODES.USAGE_ERROR, 'resetting DONE can duplicate a live review; pass --all explicitly', {
+      hint: 'Prefer --state DEAD or --state PENDING',
     });
   }
   const limit = f.all ? 100000 : (f.limit || ctx.cfg.limits.default);
@@ -562,7 +656,7 @@ function cmdClean(ctx) {
   const paused = readPause(ctx.cfg);
   const before = ctx.bridge.dbBytes();
   const plan = {
-    sweep: 0,
+    recovered: 0,
     events: 0,
     runs: 0,
     snapshots: 0,
@@ -579,7 +673,7 @@ function cmdClean(ctx) {
     optimized: false,
     integrity: null,
   };
-  if (!dryRun) plan.sweep = ctx.bridge.sweep(true);
+  if (!dryRun) plan.recovered = ctx.bridge.recoverRunning();
   const lock = readLock(ctx.cfg.lockFile);
   if (!dryRun && lock && isStale(lock) && ctx.lock && !ctx.lock.held) {
     try { fs.unlinkSync(ctx.cfg.lockFile); plan.staleLock = true; } catch (e) {}
@@ -619,12 +713,12 @@ function cmdClean(ctx) {
       const archiveDir = path.join(ctx.cfg.dataDir, 'archive');
       const month = new Date().toISOString().slice(0, 7);
       const done = ctx.bridge.archiveItems({
-        state: 'ACTION_DONE',
+        state: 'DONE',
         olderThan: now() - ctx.cfg.retention.archiveDoneDays * 86400e3,
         file: path.join(archiveDir, `items-${month}.csv`),
       });
       const quarantined = ctx.bridge.archiveItems({
-        state: 'QUARANTINE',
+        state: 'DEAD',
         olderThan: now() - ctx.cfg.retention.archiveQuarantineDays * 86400e3,
         file: path.join(archiveDir, `items-${month}.csv`),
       });
@@ -670,7 +764,7 @@ function cmdClean(ctx) {
     ok: true, code: CODES.OK, exit: EXIT.OK,
     summary: {
       mode: dryRun ? 'dry-run' : (auto ? 'auto' : 'applied'),
-      sweptLeases: plan.sweep,
+      recoveredRunning: plan.recovered,
       events: plan.events,
       runs: plan.runs,
       snapshots: plan.snapshots,
@@ -762,17 +856,6 @@ async function cmdProxies(ctx) {
   };
 }
 
-function cmdSweep(ctx) {
-  const reclaimed = ctx.bridge.sweep();
-  const st = statusData(ctx);
-  return {
-    ok: true, code: CODES.OK, exit: EXIT.OK,
-    summary: { reclaimed, leased: st.leased, expired: st.expiredLeases },
-    data: { reclaimed },
-    next: suggestNext({ status: st }),
-  };
-}
-
 async function cmdDoctor(ctx) {
   const checks = [];
   const add = (name, ok, value, hint = '', fatal = false) => checks.push({ name, ok: !!ok, value: String(value), hint, fatal });
@@ -814,7 +897,7 @@ async function cmdDoctor(ctx) {
       try {
         probeResults = [];
         for (const p of ctx.proxies.all().slice(0, 3)) {
-          const url = require('../state/session').proxyToUrl(p);
+          const url = require('../net/proxyUrl').proxyToUrl(p);
           const r = await adapter.probe(url);
           probeResults.push({ proxy: `${p.host}:${p.port}`, ...r });
           ctx.proxies.report(p, r.ok, r.status ? String(r.status) : (r.code || ''));
@@ -939,13 +1022,12 @@ const REGISTRY = {
     lock: true,
     lockWhen: p => (p.flags.action || 'status') !== 'status' && !p.flags.dryRun,
   },
-  recon: { run: ctx => cmdRun(ctx, 'recon'), lock: true, lockUnlessDryRun: true },
-  act: { run: ctx => cmdRun(ctx, 'action'), lock: true, lockUnlessDryRun: true },
-  run: { run: ctx => cmdRun(ctx, 'both'), lock: true, lockUnlessDryRun: true },
+  run: { run: cmdRun, lock: false },
+  post: { run: cmdPost, lock: false },
+  batch: { run: cmdBatch, lock: false },
   'retry-dead': { run: cmdRetryDead, lock: true, lockUnlessDryRun: true },
   clean: { run: cmdClean, lock: true, lockUnlessDryRun: true },
   backup: { run: cmdBackup, lock: false },
-  sweep: { run: cmdSweep, lock: true },
   pause: { run: cmdPause, lock: false },
   resume: { run: cmdResume, lock: false },
   doctor: { run: cmdDoctor, lock: false },
@@ -964,7 +1046,7 @@ function needsLock(parsed) {
 
 module.exports = {
   REGISTRY, needsLock, statusData, flatStatus,
-  cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdRetryDead, cmdClean, cmdBackup, cmdSweep, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion,
+  cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdPost, cmdBatch, cmdRetryDead, cmdClean, cmdBackup, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion,
   cmdIdentity, cmdBaseline, cmdGraph, cmdContent, cmdPostcare, cmdEffort, cmdGate, cmdObserve,
   selectResourceCode,
 };

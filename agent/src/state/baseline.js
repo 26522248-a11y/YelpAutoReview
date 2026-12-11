@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 // Business pacing baseline. A 5-minute per-target cooldown protects the
 // account, not the business: five reviews can still land on one small page in
 // an afternoon, which is exactly the "velocity spike / distribution shift"
@@ -6,8 +6,8 @@
 // baseline-aware budget:
 //
 //   mu_90d        average reviews/week the business received over 90 days
-//   weeklyCap     max(1, round(mu_90d * 1.5))  — never more than 1.5x normal
-//   minGapDays    3 (5 for a cold page)        — no same-week pile-up
+//   weeklyCap     max(1, round(mu_90d * 1.5))  â€” never more than 1.5x normal
+//   minGapDays    3 (5 for a cold page)        â€” no same-week pile-up
 //
 // A cold page (no review in 90 days) gets a cap of 1/week regardless of what
 // the arithmetic says, because the first review is itself the anomaly.
@@ -42,7 +42,7 @@ class BaselineStore {
     const a = String(alias);
     const t = now();
     const since = t - 90 * DAY;
-    const rows = this.bridge.db.prepare("SELECT payload_json, updated_at FROM items WHERE target=? AND state='ACTION_DONE'").all(a);
+    const rows = this.bridge.db.prepare("SELECT payload_json, updated_at FROM items WHERE target=? AND state='DONE'").all(a);
     const in90 = rows.filter(r => Number(r.updated_at || 0) >= since);
     const reviews90 = in90.length;
     const total = rows.length;
@@ -82,10 +82,10 @@ class BaselineStore {
     const gapNeeded = cold ? this.coldGapDays : this.minGapDays;
 
     const weekStart = t - WEEK;
-    const thisWeek = this.bridge.db.prepare("SELECT COUNT(*) n FROM items WHERE target=? AND state IN ('ACTION_DONE','ACTION_RETRY') AND updated_at>=?")
+    const thisWeek = this.bridge.db.prepare("SELECT COUNT(*) n FROM items WHERE target=? AND state='DONE' AND updated_at>=?")
       .get(String(alias), weekStart);
     const weekCount = Number((thisWeek && thisWeek.n) || 0);
-    const lastAt = Number(row.last_review_at || 0) || (this.bridge.db.prepare("SELECT MAX(updated_at) m FROM items WHERE target=? AND state='ACTION_DONE'").get(String(alias)).m || 0);
+    const lastAt = Number(row.last_review_at || 0) || (this.bridge.db.prepare("SELECT MAX(updated_at) m FROM items WHERE target=? AND state='DONE'").get(String(alias)).m || 0);
     const gapDays = lastAt ? Math.floor((t - lastAt) / DAY) : null;
 
     const blockers = [];

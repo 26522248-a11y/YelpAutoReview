@@ -1,0 +1,664 @@
+'use strict';
+// ExecuteEngine: the single author-side engine. One item, one Chrome session,
+// one sequential flow:
+//
+//   validate -> account/proxy -> policy preflight -> open profile in place
+//   -> auth (reuse or cold login in the SAME browser) -> reconcile guard
+//   -> journey/submit -> DONE / DEAD / PENDING
+//
+// The old two-engine split froze a 30-minute session and handed a live Chrome
+// between two processes. That hand-off is gone: the browser opened for the login
+// check is the browser that submits, and it is closed in `finally` on every path.
+
+const path = require('path');
+const { AppError, CODES, classifyError, DriftError } = require('../core/errors');
+const { validateCreate } = require('../core/schema');
+const { withTimeout, backoffMs, now, truncate, sha1, sleep } = require('../core/util');
+const { deriveProfile, findMetro, stateName } = require('../core/geo');
+const { citySuffix } = require('../state/proxies');
+const { createExitGeo } = require('../net/exitGeo');
+const { authContext } = require('../net/proxyUrl');
+const { sampleTimeVisited, hoursFromText } = require('../content/timing');
+const policy = require('../core/policy');
+
+const VALID_VERDICTS = new Set(['created', 'already', 'needs_email', 'create_error', 'blocked']);
+const DEFAULT_HOURS = { open: 11, close: 20, days: [0, 1, 2, 3, 4, 5, 6] };
+
+function assertCreateShape(res) {
+  const v = validateCreate(res);
+  if (!v.ok) {
+    throw new DriftError(`create response shape: ${v.errors.join(', ')}`, {
+      stage: 'execute', status: res && res.status, body: res && res.text, missing: v.errors,
+    });
+  }
+  return res;
+}
+
+function hasCookies(session) {
+  return !!(session && Array.isArray(session.cookies) && session.cookies.length);
+}
+
+class ExecuteEngine {
+  constructor(opts = {}) {
+    this.cfg = opts.cfg;
+    this.bridge = opts.bridge;
+    this.adapter = opts.adapter;
+    this.proxies = opts.proxies;
+    this.forensics = opts.forensics;
+    this.log = opts.log || { debug() {}, info() {}, warn() {}, error() {} };
+    this.offline = !!opts.offline;
+    this.signal = opts.signal || null;
+    this.exitGeo = opts.exitGeo || createExitGeo({ cfg: this.cfg, log: this.log, offline: this.offline });
+    this.active = null;
+    this.stopped = false;
+  }
+
+  abort() {
+    this.stopped = true;
+    const h = this.active;
+    if (h) this._closeBrowser(h).catch(() => {});
+  }
+
+  _profileDir(acc) {
+    if (acc.profile_dir) return acc.profile_dir;
+    const dir = path.join(this.cfg.profiles.dir, sha1(acc.email));
+    this.bridge.upsertAccount({ email: acc.email, profileDir: dir });
+    return dir;
+  }
+
+  _proxyFor(acc) {
+    if (this.offline) return null;
+    if (acc && acc.sticky_proxy_id) {
+      const pinned = this.proxies.byId(acc.sticky_proxy_id);
+      if (!pinned) {
+        throw new AppError(CODES.PINNED_PROXY_DEAD, `pinned proxy missing: ${acc.sticky_proxy_id}`, {
+          hint: 'Re-pin the account to a live exit: identity --action pin --proxy <host:port>.',
+          account: acc.email, proxyId: acc.sticky_proxy_id,
+        });
+      }
+      const health = typeof this.proxies.healthFor === 'function'
+        ? this.proxies.healthFor(pinned)
+        : { alive: true, dead: false, until: 0 };
+      if (health.missing || health.dead) {
+        throw new AppError(CODES.PINNED_PROXY_DEAD, `pinned proxy is dead: ${acc.sticky_proxy_id}`, {
+          hint: 'Re-pin the account deliberately; do not let it rotate to a new metro.',
+          account: acc.email, proxyId: acc.sticky_proxy_id,
+        });
+      }
+      if (Number(health.until) > now()) {
+        throw new AppError(CODES.PINNED_PROXY_COOLDOWN, `pinned proxy cooling down: ${acc.sticky_proxy_id}`, {
+          retryAfterMs: Math.max(1000, Number(health.until) - now()),
+          account: acc.email, proxyId: acc.sticky_proxy_id,
+        });
+      }
+      const rawSession = String(acc.proxy_session || '');
+      const sessionUser = rawSession
+        && !rawSession.includes('|')
+        && !/^[^:]+:\d+$/.test(rawSession)
+        ? rawSession
+        : null;
+      return { ...pinned, u: sessionUser || pinned.u, key: pinned.key };
+    }
+    const px = this.proxies.pick({ ttl: this.cfg.recon.proxyTtlSec });
+    if (!px) throw new AppError(CODES.PROXY_EXHAUSTED, 'proxy pool is empty');
+    const stickyId = px.key || `${px.host}:${px.port}`;
+    this.bridge.upsertAccount({ email: acc.email, stickyProxyId: stickyId, proxySession: px.u || null });
+    acc.sticky_proxy_id = stickyId;
+    acc.proxy_session = px.u || null;
+    return px;
+  }
+
+  _linkRetryDelay() {
+    const base = Math.max(60000, Number(this.cfg.recon.linkRotateMs) || 600000);
+    const spread = Math.min(300000, Math.floor(base * 0.2));
+    return base + Math.floor(Math.random() * spread);
+  }
+
+  // Magic link = dirty exit. Move to another exit only when its geo is provable:
+  // the pool credential carries state/country, or the gateway accepts a
+  // `-city-<slug>` session suffix and the exit-IP check agrees.
+  async _rotateLoginExit(acc, current) {
+    if (this.offline || !this.proxies) return null;
+    const city = acc.metro || (acc.city ? (findMetro(acc.city) || {}).city : null);
+    if (!city) return null;
+    if (current && typeof this.proxies.report === 'function') {
+      try { this.proxies.report(current, false, 'LINK'); } catch (e) { /* health is best effort */ }
+    }
+    const metro = findMetro(acc.city) || {};
+    const state = stateName(metro.state);
+    if (state && typeof this.proxies.pickSameGeo === 'function') {
+      const px = this.proxies.pickSameGeo({ state, country: 'us', excludeKey: current && current.key });
+      if (px) {
+        if (this.exitGeo) {
+          const ok = await this.exitGeo.verify(px, { state: metro.state, tz: acc.tz });
+          this.log.info('login_link_exit_geo', { account: acc.email, exit: px.key, ok });
+          if (!ok) return null;
+        }
+        return this._pinLoginExit(acc, px);
+      }
+    }
+    if (metro.state && this.cfg.recon.verifyExitGeoOnRotate !== false
+      && typeof this.proxies.pickByCountry === 'function') {
+      const px = this.proxies.pickByCountry({ country: 'us', excludeKey: current && current.key });
+      if (px) {
+        const ok = this.exitGeo ? await this.exitGeo.verify(px, { state: metro.state, tz: acc.tz }) : false;
+        this.log.info('login_link_exit_geo', { account: acc.email, exit: px.key, ok });
+        if (ok) return this._pinLoginExit(acc, px);
+      }
+    }
+    if (typeof this.proxies.pick !== 'function') return null;
+    const cityToken = citySuffix(city);
+    if (!cityToken) return null;
+    if (current && typeof this.proxies.byId === 'function') {
+      const base = this.proxies.byId(current.key);
+      if (!base || base.explicit) return null;
+    }
+    let px = null;
+    try { px = this.proxies.pick({ ttl: this.cfg.recon.proxyTtlSec, city }); } catch (e) { return null; }
+    if (!px || !String(px.u || '').includes(cityToken)) return null;
+    return this._pinLoginExit(acc, px);
+  }
+
+  _pinLoginExit(acc, px) {
+    const sameKey = String(px.key || '') === String(acc.sticky_proxy_id || '');
+    const sameSession = String(px.u || '') === String(acc.proxy_session || '');
+    if (sameKey && sameSession) return null;
+    this.bridge.upsertAccount({
+      email: acc.email, stickyProxyId: px.key, proxySession: px.u || null, session: null,
+    });
+    acc.sticky_proxy_id = px.key;
+    acc.proxy_session = px.u || null;
+    return px;
+  }
+
+  _loadAccount(item) {
+    const acc = this.bridge.getAccount(item.account);
+    if (!acc) throw new AppError(CODES.ACCOUNT_BANNED, 'account is not in the agent store');
+    if (/dead|banned|closed|removed/i.test(String(acc.state || ''))) {
+      throw new AppError(CODES.ACCOUNT_BANNED, `account state is ${acc.state}`);
+    }
+    if (/needs_email/i.test(String(acc.state || ''))) {
+      throw new AppError(CODES.NEEDS_EMAIL, 'account requires email confirmation');
+    }
+    if (!acc.pass) throw new AppError(CODES.CONFIG_ERROR, 'account has no password');
+    const metro = acc.city ? findMetro(acc.city) : null;
+    if (acc.metro && metro && metro.city !== acc.metro) {
+      throw new AppError(CODES.ACCOUNT_GEO_UNPINNED, `account ${acc.email} metro moved ${acc.metro} -> ${metro.city}`, {
+        hint: 'Geo-jumping is a hard signal. Re-pin the account deliberately, never let it drift.',
+      });
+    }
+    if (!acc.city || !acc.tz || !acc.sticky_proxy_id) {
+      throw new AppError(CODES.ACCOUNT_GEO_UNPINNED, `account ${acc.email} is missing city/tz/sticky_proxy_id`, {
+        hint: 'Run: node agent/bin/cli.js identity --action pin --email <e> --city "<city>" --proxy <host:port>',
+      });
+    }
+    const derived = deriveProfile({ city: acc.city, fallbackTz: acc.tz, fallbackLocale: acc.locale });
+    if (derived.confident && (acc.tz !== derived.tz || acc.metro !== derived.city || acc.locale !== derived.locale)) {
+      this.bridge.upsertAccount({ email: acc.email, tz: derived.tz, locale: derived.locale, metro: derived.city });
+      acc.tz = derived.tz;
+      acc.locale = derived.locale;
+      acc.metro = derived.city;
+    }
+    return acc;
+  }
+
+  _ctxFor({ proxy, acc, cookies, userAgent }) {
+    return authContext({ proxy, tz: acc.tz, locale: acc.locale, userAgent, cookies });
+  }
+
+  _sessionFromLogin(row, acc, proxy) {
+    const s = row && row.session;
+    if (!hasCookies(s)) throw new AppError(CODES.AUTH_INVALID, 'login returned no cookies');
+    return {
+      ...this._ctxFor({ proxy, acc, cookies: s.cookies, userAgent: s.ua }),
+      ip: s.ip || '',
+      source: 'login',
+    };
+  }
+
+  async _login(acc, proxy, profileDir, browser) {
+    const out = await withTimeout(
+      this.adapter.login({
+        email: acc.email, pass: acc.pass, proxy, tz: acc.tz, locale: acc.locale,
+        profileDir, keepBrowser: true, browser: browser || null,
+      }),
+      this.cfg.timeouts.loginMs,
+      CODES.NETWORK_TIMEOUT,
+    );
+    const row = out && out.row;
+    if (!row || row.state !== 'ok' || !row.session) {
+      const st = row && row.state;
+      if (st === 'badpass' || st === 'closed' || st === 'notfound') {
+        this.bridge.upsertAccount({ email: acc.email, state: 'dead', session: null });
+        throw new AppError(CODES.ACCOUNT_BANNED, `login rejected: ${st}`);
+      }
+      if (st === 'link') {
+        await this._handleMagicLink(acc, proxy);
+        throw new AppError(CODES.LINK_ROTATE_RETRY, 'magic link handled');
+      }
+      if (st === 'tokfail' || st === 'noise' || st === 'block') {
+        try { this.bridge.touchAccountAction(acc.email); } catch (e) { /* best effort */ }
+        this.log.warn('ato_guard_stop', {
+          account: acc.email, reason: st, proxy: proxy && proxy.key, noProxyRotation: true,
+        });
+        throw new AppError(CODES.NETWORK_TIMEOUT, `login could not mint a token: ${st} (no proxy rotation)`, {
+          noProxyRotation: true,
+        });
+      }
+      throw new AppError(CODES.AUTH_INVALID, `login failed: ${st || 'no row'}`);
+    }
+    const ctx = this._sessionFromLogin(row, acc, proxy);
+    this.bridge.upsertAccount({
+      email: acc.email, state: 'valid', session: ctx, cookieAt: now(), lastLoginAt: now(),
+      lastIp: row.session.ip || acc.last_ip || null, profileDir,
+    });
+    if (proxy && this.proxies) this.proxies.report(proxy, true, '200');
+    this.bridge.clearLinkAttempts(acc.email);
+    return { ctx, browser: (out && out.browser) || browser || null, profile: row.stats || null };
+  }
+
+  async _handleMagicLink(acc, proxy) {
+    const max = Math.max(1, Number(this.cfg.recon.linkMaxAttempts) || 2);
+    const seen = this.bridge.recordLinkAttempt(acc.email);
+    if (seen >= max) {
+      this.bridge.upsertAccount({ email: acc.email, state: 'needs_email', session: null });
+      this.log.warn('login_link_cap', { account: acc.email, seen, max });
+      throw new AppError(CODES.NEEDS_EMAIL, `magic link persists after ${seen} exits; email confirmation required`);
+    }
+    const next = await this._rotateLoginExit(acc, proxy);
+    if (!next) {
+      this.bridge.upsertAccount({ email: acc.email, state: 'needs_email', session: null });
+      this.log.warn('login_link_no_exit', { account: acc.email, seen, max, metro: acc.metro || acc.city || null });
+      throw new AppError(CODES.NEEDS_EMAIL, 'magic link; no verifiable same-metro exit is available');
+    }
+    this.log.warn('login_link_rotate', { account: acc.email, seen, max, from: proxy && proxy.key, to: next.key });
+    throw new AppError(CODES.LINK_ROTATE_RETRY, `magic link on a dirty exit; rotated within metro and will retry (${seen}/${max})`, {
+      rotated: true, retryAfterMs: this._linkRetryDelay(),
+    });
+  }
+
+  // One browser, opened once. Already authenticated -> reuse. Login required ->
+  // cold login inside the same Chrome. A profile probe that cannot prove either
+  // state is retryable and never damages the account.
+  async _openSession(acc, proxy, profileDir) {
+    let opened = null;
+    let browser = null;
+
+    if (typeof this.adapter.openProfile === 'function') {
+      const checkMs = Math.max(5000, Number(this.cfg.timeouts.profileCheckMs || 45000));
+      const opening = this.adapter.openProfile({
+        proxy, tz: acc.tz, locale: acc.locale, profileDir, ip: proxy && proxy.key,
+        timeoutMs: Math.max(5000, checkMs - 20000),
+      });
+      try {
+        opened = await withTimeout(opening, checkMs, CODES.NETWORK_TIMEOUT);
+      } catch (e) {
+        opening.then(late => { try { late && late.browser && late.browser.close(); } catch (x) { /* ignore */ } }).catch(() => {});
+        if (e && e.code && e.code !== CODES.NETWORK_TIMEOUT) throw e;
+        throw new AppError(CODES.NETWORK_TIMEOUT, `profile check did not resolve in ${checkMs}ms`, {
+          hint: 'Re-run later with a different proxy; do not delete cookies or re-auth by hand.',
+        });
+      }
+      browser = (opened && opened.browser) || null;
+      this.active = browser;
+      if (opened && opened.loggedIn && hasCookies(opened.session)) {
+        const ctx = this._ctxFor({ proxy, acc, cookies: opened.session.cookies, userAgent: opened.session.ua });
+        ctx.ip = opened.session.ip || '';
+        this.bridge.clearLinkAttempts(acc.email);
+        if (proxy && this.proxies) this.proxies.report(proxy, true, '200');
+        this.log.info('profile_session_reused', { account: acc.email, url: opened.url });
+        return { ctx, browser, profile: null };
+      }
+      if (opened && opened.loginRequired) {
+        this.log.info('profile_login_required', { account: acc.email, url: opened.url, reason: opened.reason || 'login' });
+        return this._login(acc, proxy, profileDir, browser);
+      }
+      if (opened && browser && browser.close) { try { browser.close(); } catch (e) { /* ignore */ } }
+      this.active = null;
+      throw new AppError(CODES.NETWORK_TIMEOUT, `profile check inconclusive: ${(opened && (opened.reason || opened.url)) || 'unknown'}`, {
+        hint: 'Re-run later with a different proxy; do not delete cookies or re-auth by hand.',
+      });
+    }
+
+    // Test doubles / transports without a profile probe may still provide a
+    // stored authenticated session. Never accept an expired cookie set.
+    if (hasCookies(acc.session)) {
+      const ctx = this._ctxFor({ proxy, acc, cookies: acc.session.cookies, userAgent: acc.session.ua });
+      try {
+        const chk = await this.adapter.validateSession(ctx);
+        if (chk && chk.ok) {
+          this.bridge.clearLinkAttempts(acc.email);
+          return { ctx, browser: null, profile: chk.profile || null };
+        }
+      } catch (e) { /* fall through to a cold login */ }
+    }
+    return this._login(acc, proxy, profileDir, null);
+  }
+
+  async _closeBrowser(handle) {
+    if (!handle) return;
+    this.active = null;
+    try {
+      await withTimeout(Promise.resolve(typeof handle.close === 'function' ? handle.close() : null), 3000, CODES.TIMEOUT);
+    } catch (e) {
+      try {
+        const pid = handle.chrome && handle.chrome.pid;
+        if (pid) process.kill(pid);
+      } catch (x) { /* process already gone */ }
+    }
+  }
+
+  _reportProxy(ctx, ok, code) {
+    if (!this.proxies || this.offline) return;
+    try {
+      const px = ctx && ctx.proxy ? ctx.proxy() : null;
+      if (px) this.proxies.report(px, ok, code);
+    } catch (e) { /* best effort */ }
+  }
+
+  async _existingReview(ctx, item) {
+    if (!this.adapter || typeof this.adapter.listMyReviews !== 'function') return null;
+    try {
+      const list = await this.adapter.listMyReviews(ctx);
+      const alias = String(item.target || (item.payload && item.payload.alias) || '');
+      return (Array.isArray(list) ? list : []).find(r => r && String(r.alias || '') === alias) || null;
+    } catch (e) {
+      this.log.warn('execute_reconcile_failed', { id: item.id, err: truncate(e.message, 160) });
+      return null;
+    }
+  }
+
+  _scheduleObserver(item, encid) {
+    try {
+      if (!encid) return;
+      const counts = this.cfg.observer && this.cfg.observer.cohortsDays ? this.cfg.observer.cohortsDays : [1, 3, 7, 30];
+      const version = (this.cfg.observer && this.cfg.observer.configTag) || 'v2-single-engine';
+      const tag = `${this.cfg.adapters.actionTransport || 'browser'}|${version}`;
+      this.bridge.scheduleObserverChecks(item.id, item.target, encid, counts, tag);
+    } catch (e) { /* scheduling must never fail an action */ }
+  }
+
+  _bumpAccount(item, created) {
+    try {
+      const acc = this.bridge.getAccount(item.account);
+      if (!acc) return;
+      this.bridge.upsertAccount({
+        email: item.account,
+        reviewCount: Number(acc.review_count || 0) + (created ? 1 : 0),
+        lastReviewAt: created ? now() : acc.last_review_at,
+      });
+    } catch (e) { /* never fail an action for stats */ }
+  }
+
+  _completeAlready(item, hit, via, mutated, timeVisited) {
+    const encid = hit && hit.encid ? String(hit.encid) : null;
+    const result = {
+      verdict: 'already', encid, reviewId: encid, status: 200,
+      code: encid ? null : 'CANNOT_CREATE_REVIEW_UPDATE', via,
+      timeVisited: Number(timeVisited) || null, shape: { kind: 'reconcile' },
+    };
+    this.bridge.complete(item.id, result);
+    this.bridge.touchAccountAction(item.account);
+    if (encid) this._scheduleObserver(item, encid);
+    this.log.info('execute_already_reconciled', { id: item.id, account: item.account, alias: item.target, encid, via });
+    return { id: item.id, state: 'DONE', code: CODES.OK, verdict: 'already', mutated: !!mutated, via };
+  }
+
+  async runJob(item) {
+    const t0 = now();
+    let browser = null;
+    let ctx = null;
+    let mutated = !!item.mutated;
+    let submitStarted = false;
+    let visitTs = null;
+    try {
+      const payload = item.payload || {};
+      const alias = payload.alias || item.target;
+      if (!alias) throw new AppError(CODES.CONFIG_ERROR, 'item has no alias');
+      const text = String(payload.text || '');
+      const textCheck = policy.checkText(text);
+      if (!textCheck.ok) throw new AppError(CODES.NO_TEXT, textCheck.reason);
+
+      const acc = this._loadAccount(item);
+      const proxy = this._proxyFor(acc);
+      const profileDir = this._profileDir(acc);
+      const target = this.bridge.getTarget(alias);
+      if (!target || !target.biz) {
+        throw new AppError(CODES.TARGET_NOT_ENRICHED, `target ${alias} is missing biz`, {
+          hint: 'Run: node agent/bin/cli.js observe --enrich --alias ' + alias,
+        });
+      }
+
+      const verdict = policy.preflight({
+        cfg: this.cfg, account: acc, target, alias, text, nowMs: now(), bridge: this.bridge,
+      });
+      if (!verdict.ok) {
+        const wait = verdict.blockers.find(b => Number(b.waitMs) > 0);
+        if (wait) {
+          const next = now() + Number(wait.waitMs);
+          this.bridge.defer(item.id, { code: wait.code, message: wait.message, nextRunAt: next });
+          this.log.info('execute_paced', { id: item.id, reason: wait.code, waitMs: wait.waitMs });
+          return { id: item.id, state: 'PENDING', code: wait.code, ms: now() - t0, mutated };
+        }
+        const block = verdict.blockers[0] || { code: CODES.UNKNOWN_ERROR, message: 'policy blocked' };
+        if (block.code === CODES.NEEDS_EMAIL) throw new AppError(CODES.NEEDS_EMAIL, block.message);
+        this.bridge.dead(item.id, { code: block.code, message: block.message });
+        this.log.warn('execute_policy_blocked', { id: item.id, account: item.account, code: block.code });
+        return { id: item.id, state: 'DEAD', code: block.code, ms: now() - t0, mutated };
+      }
+
+      const session = await this._openSession(acc, proxy, profileDir);
+      ctx = session.ctx;
+      browser = session.browser;
+      this.active = browser;
+
+      const hours = policy.parseHours(target.hours_json);
+      let visitTsValue = Number(payload.timeVisited || payload.ts || 0)
+        || sampleTimeVisited({
+          now: Date.now(), seed: `execute:${item.id}:${item.attempts || 1}`,
+          hours: hours || DEFAULT_HOURS, minDays: 1, maxDays: 21,
+        }).ts;
+      visitTs = visitTsValue;
+      const resolveVisit = hoursText => {
+        const parsed = policy.parseHours(hoursText) || hoursFromText(String(hoursText || ''));
+        if (!parsed) return null;
+        this.bridge.upsertTarget({ alias, hoursJson: JSON.stringify(parsed) });
+        this.log.info('target_hours_backfill', { id: item.id, alias, source: 'journey' });
+        const ts = sampleTimeVisited({
+          now: Date.now(), seed: `execute:${item.id}:${item.attempts || 1}`,
+          hours: parsed, minDays: 1, maxDays: 21,
+        }).ts;
+        visitTs = ts;
+        visitTsValue = ts;
+        return ts;
+      };
+
+      // Reconcile guard: a retry or a mutated row must prove the review is not
+      // already live before it opens the form again. Zero confident hits -> 0
+      // extra submits.
+      if (Number(item.attempts || 1) > 1 || Number(item.mutated || 0) === 1) {
+        const existing = await this._existingReview(ctx, item);
+        if (existing) return this._completeAlready(item, existing, 'reconcile-guard', mutated, visitTs);
+      }
+
+      const targetCooldown = policy.targetCooldownMs(this.cfg, target.review_count, alias);
+      const reserveTargetSlot = () => {
+        const slot = this.bridge.reserveTarget(alias, targetCooldown, 0);
+        if (slot.waitMs > 0) {
+          throw new AppError(CODES.TARGET_COOLDOWN, `target cooldown ${slot.waitMs}ms`, { retryAfterMs: slot.waitMs });
+        }
+        submitStarted = true;
+        this.bridge.markMutated(item.id);
+        mutated = true;
+      };
+
+      const job = {
+        biz: payload.biz || target.biz,
+        rating: payload.rating || 5,
+        text,
+        ts: visitTsValue,
+        tz: acc.tz || null,
+        locale: acc.locale || 'en-US',
+        city: acc.city || target.city || null,
+        profileDir,
+        alias,
+        id: item.id,
+        reviewOrigin: payload.reviewOrigin || null,
+        timeVisited: visitTsValue,
+        resolveVisit: hours ? undefined : resolveVisit,
+        handle: browser,
+        onPhase: phase => { if (phase === 'submit') reserveTargetSlot(); },
+      };
+      if (!job.biz) throw new AppError(CODES.VALIDATION_FAILED, 'item has no business encid');
+
+      const createMs = this.cfg.adapters.actionTransport === 'browser'
+        ? Number(this.cfg.timeouts.browserCreateMs || 90000) + 2000
+        : Number(this.cfg.timeouts.createMs || 20000) + 1000;
+      if (this.cfg.adapters.actionTransport !== 'browser') reserveTargetSlot();
+      const ac = new AbortController();
+      const abortTimer = setTimeout(() => ac.abort(), createMs);
+      let res;
+      try {
+        res = await withTimeout(
+          this.adapter.create(ctx, { ...job, signal: ac.signal }),
+          createMs + 250,
+          CODES.NETWORK_TIMEOUT,
+        );
+      } finally {
+        clearTimeout(abortTimer);
+      }
+      assertCreateShape(res);
+      if (!hours && res && res.journey && res.journey.hours) {
+        const parsed = hoursFromText(res.journey.hours);
+        if (parsed) {
+          this.bridge.upsertTarget({ alias, hoursJson: JSON.stringify(parsed) });
+          this.log.info('target_hours_backfill', { id: item.id, alias, source: 'journey' });
+        }
+      }
+
+      if (res.verdict === 'created' || res.verdict === 'already') {
+        if (res.verdict === 'already' && (!res.encid || typeof res.encid !== 'string')) {
+          this.bridge.complete(item.id, {
+            verdict: 'already', encid: null, status: res.status,
+            code: res.code || 'CANNOT_CREATE_REVIEW_UPDATE', via: res.via || null, shape: res.shape,
+          });
+          this.bridge.touchAccountAction(item.account);
+          this.log.info('execute_already_update', { id: item.id, account: item.account, code: res.code || null });
+          return { id: item.id, state: 'DONE', code: CODES.OK, verdict: 'already', ms: now() - t0, mutated };
+        }
+        if (!res.encid || typeof res.encid !== 'string') {
+          throw new DriftError('create: missing review_id after success response', {
+            stage: 'execute', status: res.status, body: res.text,
+            missing: ['data.createReview.review.encid', 'review_id'],
+          });
+        }
+        const result = {
+          verdict: res.verdict, encid: res.encid, reviewId: res.encid, status: res.status,
+          code: res.code || null, via: res.via || null, timeVisited: Number(visitTs) || null, shape: res.shape,
+        };
+        if (res.journey) result.shape = { ...(result.shape || {}), journey: res.journey };
+        this.bridge.complete(item.id, result);
+        this._bumpAccount(item, res.verdict === 'created');
+        this.bridge.touchAccountAction(item.account);
+        this._scheduleObserver(item, res.encid);
+        this._reportProxy(ctx, true, String(res.status));
+        this.log.info('execute_done', { id: item.id, account: item.account, alias, verdict: res.verdict, encid: res.encid });
+        return { id: item.id, state: 'DONE', code: CODES.OK, verdict: res.verdict, ms: now() - t0, mutated };
+      }
+
+      if (res.verdict === 'needs_email') {
+        this.bridge.upsertAccount({ email: item.account, state: 'needs_email' });
+        this.bridge.dead(item.id, { code: CODES.NEEDS_EMAIL, message: 'Yelp requires email confirmation' });
+        this.log.warn('execute_needs_email', { id: item.id, account: item.account });
+        return { id: item.id, state: 'DEAD', code: CODES.NEEDS_EMAIL, ms: now() - t0, mutated };
+      }
+
+      if (res.status === 429) throw new AppError(CODES.RATE_LIMITED, 'create: rate limited (429)', { status: 429 });
+      if (/RATE.?LIMIT|TOO.?MANY/i.test(String(res.code || res.msg || ''))) {
+        throw new AppError(CODES.RATE_LIMITED, `create: rate limited (${res.code || 'business error'})`);
+      }
+      if (res.status === 403 || res.status === 407) throw new AppError(CODES.PROXY_DEAD, `create: blocked (${res.status})`, { status: res.status });
+      if (res.html) throw new AppError(CODES.SESSION_EXPIRED, 'create: HTML/login page returned', { status: res.status });
+      if (/NEEDS_EMAIL|UNCONFIRMED|FORBIDDEN/i.test(String(res.code || ''))) {
+        this.bridge.upsertAccount({ email: item.account, state: 'needs_email' });
+        this.bridge.dead(item.id, { code: CODES.NEEDS_EMAIL, message: String(res.code || 'needs email') });
+        return { id: item.id, state: 'DEAD', code: CODES.NEEDS_EMAIL, ms: now() - t0, mutated };
+      }
+      throw new AppError(CODES.TARGET_CONDITION_NOT_MET, `create rejected: ${res.code || 'unknown'} ${res.msg || ''}`, {
+        status: res.status, body: res.text,
+      });
+    } catch (e) {
+      const info = classifyError(e);
+      const attempts = Number(item.attempts || 1);
+      const maxAttempts = Math.max(1, Number(this.cfg.action.maxAttempts || 4));
+
+      if (info.code === CODES.NEEDS_EMAIL) {
+        try { this.bridge.upsertAccount({ email: item.account, state: 'needs_email' }); } catch (x) { /* ignore */ }
+        try { this.bridge.dead(item.id, { code: info.code, message: info.message }); } catch (x) { /* ignore */ }
+        return { id: item.id, state: 'DEAD', code: info.code, ms: now() - t0, mutated };
+      }
+      if (info.code === CODES.LINK_ROTATE_RETRY) {
+        const waitMs = Math.max(60000, Number(e.meta && e.meta.retryAfterMs) || this._linkRetryDelay());
+        try { this.bridge.retry(item.id, { code: info.code, message: info.message, nextRunAt: now() + waitMs }); } catch (x) { /* raced */ }
+        this.log.warn('execute_link_retry', { id: item.id, waitMs });
+        return { id: item.id, state: 'PENDING', code: info.code, retryAfterMs: waitMs, ms: now() - t0, mutated };
+      }
+      if (info.code === CODES.PINNED_PROXY_COOLDOWN || info.code === CODES.ACCOUNT_COOLDOWN || info.code === CODES.TARGET_COOLDOWN) {
+        const waitMs = Math.max(1000, Number(e.meta && e.meta.retryAfterMs) || 60000);
+        try { this.bridge.defer(item.id, { code: info.code, message: info.message, nextRunAt: now() + waitMs }); } catch (x) { /* raced */ }
+        this.log.info('execute_deferred', { id: item.id, code: info.code, waitMs });
+        return { id: item.id, state: 'PENDING', code: info.code, retryAfterMs: waitMs, ms: now() - t0, mutated };
+      }
+      if (info.code === CODES.PINNED_PROXY_DEAD) {
+        try { this.bridge.dead(item.id, { code: info.code, message: info.message }); } catch (x) { /* raced */ }
+        return { id: item.id, state: 'DEAD', code: info.code, ms: now() - t0, mutated };
+      }
+
+      // A timeout may happen after the submit click. Reconcile before any retry
+      // so a landed review becomes DONE/already instead of a second submission.
+      if ([CODES.NETWORK_TIMEOUT, CODES.TIMEOUT].includes(info.code) && ctx && (submitStarted || attempts > 1)) {
+        const existing = await this._existingReview(ctx, item);
+        if (existing) return this._completeAlready(item, existing, 'timeout-reconcile', mutated, visitTs);
+      }
+
+      let drift = null;
+      if ([CODES.SCHEMA_DRIFT, CODES.CHALLENGE_BLOCKED, CODES.PAGE_LOAD_INCOMPLETE].includes(info.code) && this.forensics) {
+        try {
+          const isDrift = e instanceof DriftError || e.name === 'DriftError';
+          drift = await this.forensics.saveDrift({
+            stage: 'execute', code: info.code, itemId: item.id, account: item.account, target: item.target,
+            missing: isDrift ? e.missing : info.missing,
+            status: e.status || (e.meta && e.meta.status),
+            url: e.url || (e.meta && e.meta.url) || '',
+            body: (isDrift ? e.body : (e.meta && e.meta.body)) || '',
+            journey: (e.meta && e.meta.journey) || null,
+            submitAttempt: (e.meta && e.meta.submitAttempt) || null,
+          });
+          if (info.code === CODES.SCHEMA_DRIFT) this.bridge.markDrift(item.id, drift);
+        } catch (x) { /* snapshot is best effort */ }
+      }
+      if ([CODES.SCHEMA_DRIFT, CODES.CHALLENGE_BLOCKED, CODES.PAGE_LOAD_INCOMPLETE].includes(info.code)) {
+        this.log.warn('execute_page_blocked', { id: item.id, code: info.code, url: e.url || (e.meta && e.meta.url), snapshot: drift && drift.file });
+      }
+
+      try {
+        if (drift || info.permanent || !info.retryable || attempts >= maxAttempts) {
+          this.bridge.dead(item.id, { code: info.code, message: info.message });
+          this.log.warn('execute_dead', { id: item.id, account: item.account, code: info.code, attempts });
+          return { id: item.id, state: 'DEAD', code: info.code, ms: now() - t0, mutated, drift: drift || null };
+        }
+        const delay = backoffMs(attempts, this.cfg.action.retryBaseMs, this.cfg.action.retryMaxMs);
+        this.bridge.retry(item.id, { code: info.code, message: info.message, nextRunAt: now() + delay });
+        this.log.warn('execute_retry', { id: item.id, account: item.account, code: info.code, delay, attempts });
+        return { id: item.id, state: 'PENDING', code: info.code, ms: now() - t0, mutated };
+      } catch (e2) {
+        this.log.error('execute_persist_failed', { id: item.id, err: truncate(e2.message, 160) });
+        return { id: item.id, state: 'ERROR', code: info.code, ms: now() - t0, mutated };
+      }
+    } finally {
+      await this._closeBrowser(browser);
+    }
+  }
+}
+
+module.exports = { ExecuteEngine, assertCreateShape, VALID_VERDICTS };

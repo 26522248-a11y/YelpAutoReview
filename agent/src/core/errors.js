@@ -134,11 +134,8 @@ function decideExit(outcome) {
   if ((outcome.drift && outcome.drift.length) || errors.SCHEMA_DRIFT) return EXIT.DRIFT;
   if (errors.PROXY_EXHAUSTED || errors.PROXY_DEAD || errors.PINNED_PROXY_DEAD || outcome.resourceExhausted) return EXIT.RESOURCE;
   if (errors.PINNED_PROXY_COOLDOWN) return EXIT.TRANSIENT;
-  const a = outcome.action || {};
-  if (a.sessionExpired >= 2 && a.mutated > 0 && a.sessionExpired >= Math.ceil(a.mutated / 2)) return EXIT.RESOURCE;
   if ((outcome.proxyDead || 0) >= 3) return EXIT.RESOURCE;
   if (errors.RATE_LIMITED || (outcome.rateLimited || 0) > 0) return EXIT.TRANSIENT;
-  if (errors.CIRCUIT_OPEN || (outcome.breakers || []).some(b => b.state === 'OPEN')) return EXIT.TRANSIENT;
   if (errors.UNKNOWN_ERROR) return EXIT.TRANSIENT;
   return EXIT.OK;
 }

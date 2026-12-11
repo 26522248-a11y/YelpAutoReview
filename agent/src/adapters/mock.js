@@ -64,11 +64,35 @@ class MockAdapter {
     };
   }
 
-  async login({ email, tz }) {
+  _fakeBrowser() {
+    return { id: `mock-chrome-${++this.seq}`, closed: false, close() { this.closed = true; } };
+  }
+
+  async openProfile({ tz }) {
+    await this._delay();
+    if (this.faults.proxyDead) throw new AppError(CODES.PROXY_DEAD, 'mock: proxy rejected CONNECT (407)', { status: 407 });
+    const browser = this._fakeBrowser();
+    if (this.faults.link || this.faults.sessionExpired) {
+      return {
+        loggedIn: false, loginRequired: true, reason: 'login_redirect', browser,
+        url: 'https://www.yelp.com/login/',
+        state: { url: 'https://www.yelp.com/login/', title: 'Log In - Yelp', status: 200, readyState: 'interactive', hasZss: false, elapsedMs: 5 },
+      };
+    }
+    return {
+      loggedIn: true,
+      loginRequired: false,
+      session: this._session(tz),
+      browser,
+      url: 'https://www.yelp.com/user_details?userid=mock',
+    };
+  }
+
+  async login({ email, tz, browser }) {
     await this._delay();
     if (this.faults.proxyDead) throw new AppError(CODES.PROXY_DEAD, 'mock: proxy rejected CONNECT (407)', { status: 407 });
     if (this.faults.link) {
-      return { row: { email, state: 'link', session: null, body: 'confirm it\'s really you' }, stats: {}, ms: 5 };
+      return { row: { email, state: 'link', session: null, body: 'confirm it\'s really you' }, stats: {}, browser, ms: 5 };
     }
     this.seq++;
     return {
@@ -80,6 +104,7 @@ class MockAdapter {
         body: 'ok',
       },
       stats: { ok: 1 },
+      browser: browser || this._fakeBrowser(),
       ms: 5,
     };
   }
@@ -128,6 +153,10 @@ class MockAdapter {
   // No DOM in the mock; the action engine then uses the local 11-20 fallback.
   async create(ctx, job) {
     await this._delay();
+    // A real browser calls onPhase('submit') immediately before the Post click.
+    // The mock must do the same so target pacing and the mutated flag are
+    // exercised by offline end-to-end tests.
+    if (job && typeof job.onPhase === 'function') await job.onPhase('submit');
     if (this.faults.missingReview) {
       return {
         status: 200, code: null, msg: '', encid: null, html: false,

@@ -129,7 +129,7 @@ function readStageBridge(dirOrFile) {
     return out;
   }
   try {
-    const rows = db.prepare("SELECT id,account,target,payload_json,recon_json,result_json,created_at,updated_at FROM items WHERE state='ACTION_DONE' ORDER BY updated_at ASC").all();
+    const rows = db.prepare("SELECT id,account,target,payload_json,recon_json,result_json,created_at,updated_at FROM items WHERE state IN ('ACTION_DONE','DONE') ORDER BY updated_at ASC").all();
     for (const r of rows) {
       out.items.push({
         id: r.id,

@@ -74,25 +74,22 @@ function suggestNext({ status, outcome, cmd } = {}) {
     next.push('node agent/bin/cli.js inspect --snapshot --json');
     next.push('node agent/bin/cli.js snapshot --lines 40');
   }
-  if (status && Number(status.counts && status.counts.quarantine) > 0) {
-    next.push('node agent/bin/cli.js inspect --state QUARANTINE --limit 5 --json');
+  if (status && Number(status.counts && status.counts.DEAD) > 0) {
+    next.push('node agent/bin/cli.js inspect --state DEAD --limit 5 --json');
   }
   if (status && status.items && status.items.total === 0) {
     next.push('node agent/bin/cli.js seed --from-legacy --dry-run --json');
     next.push('node agent/bin/cli.js seed --from-legacy --limit 10 --json');
   }
-  if (status && status.ready && status.ready.action > 0) {
-    next.push('node agent/bin/cli.js act --limit 3 --dry-run --json');
-    next.push('node agent/bin/cli.js act --limit 3 --json');
-  }
-  if (status && status.ready && status.ready.recon > 0) {
-    next.push('node agent/bin/cli.js recon --limit 10 --json');
+  if (status && status.ready && status.ready.pending > 0) {
+    next.push('node agent/bin/cli.js run --limit 3 --dry-run --json');
+    next.push('node agent/bin/cli.js run --limit 3 --json');
   }
   if (status && status.proxies && Number(status.proxies.alive) === 0) {
     next.push('node agent/bin/cli.js doctor --probe --json');
   }
   if (outcome) {
-    if (outcome.action && outcome.action.mutated > 0 && !outcome.simulate) {
+    if (outcome.mutated > 0 && !outcome.simulate) {
       next.push('node agent/bin/cli.js status --json');
     }
     if (outcome.stopped === 'timeout') {

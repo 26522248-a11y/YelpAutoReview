@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 // Co-review graph monitor. Implements the surface Yelp actually scores:
 //
 //   w(ui,uj) = SUM over shared businesses  phi(dt, dr) / log(1 + deg(v))
@@ -22,7 +22,7 @@ const DAY = 86400000;
 
 function buildIndex(bridge) {
   const rows = bridge.db.prepare(
-    "SELECT account, target, state, updated_at, payload_json FROM items WHERE state IN ('ACTION_DONE','ACTION_RETRY','RECON_PASSED')",
+    "SELECT account, target, state, updated_at, payload_json FROM items WHERE state IN ('DONE','RUNNING')",
   ).all();
   const byAlias = new Map();
   const byAccount = new Map();

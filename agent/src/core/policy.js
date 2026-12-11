@@ -111,7 +111,7 @@ function accountWeeklyWait({ bridge, email, nowMs, cap, windowMs }) {
   const t = Number(nowMs || Date.now());
   try {
     const rows = bridge.db.prepare(
-      "SELECT updated_at FROM items WHERE account=? AND state='ACTION_DONE' AND updated_at>=? ORDER BY updated_at ASC",
+      "SELECT updated_at FROM items WHERE account=? AND state='DONE' AND updated_at>=? ORDER BY updated_at ASC",
     ).all(String(email), t - span);
     if (rows.length < limit) return 0;
     const boundary = Number(rows[rows.length - limit].updated_at) || 0;
