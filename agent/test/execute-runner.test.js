@@ -1,0 +1,463 @@
+'use strict';
+// Split suite: shared helpers live in ./helpers.js.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
+const tls = require('tls');
+
+const { parse, usageText } = require('../src/cli/args');
+const { redactText, redactDeep, sanitizeHtml, maskScalar } = require('../src/core/redact');
+const { Bridge } = require('../src/state/bridge');
+const { sleep } = require('../src/core/util');
+const { load: loadConfig } = require('../src/core/config');
+const { Logger } = require('../src/core/log');
+const { DaemonEngine } = require('../src/engines/daemonEngine');
+const { ExecuteEngine } = require('../src/engines/execute');
+const { Runner } = require('../src/engines/runner');
+const { AgentDaemon } = require('../src/ops/daemon');
+const { RunLock } = require('../src/core/lock');
+const { isAgentChrome, pruneProfiles, launchStagger, removeProfileDir, isCdpDisconnectError } = require('../src/ops/chrome');
+const { tlsOptions, orderHeaders } = require('../src/net/fingerprint');
+const { YelpAdapter, classifyPageLoad, pickReviewCta, ctaKindOf, editorLengthVerdict, journeyProbeJs, createReviewEntry, findCreateReviewPayload, encidFromReviewShare } = require('../src/adapters/yelp');
+const { AppError, CODES } = require('../src/core/errors');
+const {
+  ROOT, CLI, tmpDir, runCli, HOURS, TEXT, pinAccount, pinTarget, seedItem,
+  fixture, readItem, fakeBrowser, profileAdapter, runJobWith,
+} = require('./helpers');
+
+
+test('execute opens exactly one browser for logged-in and login-required profiles', async () => {
+  const cases = [
+    { label: 'logged-in', open: { loggedIn: true, loginRequired: false, session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua' } }, logins: 0 },
+    { label: 'login-required', open: { loggedIn: false, loginRequired: true, reason: 'login_redirect', browser: null }, logins: 1 },
+  ];
+  for (const c of cases) {
+    const dir = tmpDir(`one-browser-${c.label}`);
+    pinAccount(dir); pinTarget(dir); seedItem(dir);
+    const browser = fakeBrowser();
+    let opened = 0;
+    let logins = 0;
+    let createHandle = null;
+    const adapter = {
+      openProfile: async () => { opened++; return { ...c.open, browser }; },
+      login: async ({ browser: b }) => {
+        logins++;
+        assert.equal(b, browser, 'login must run in the same Chrome');
+        return { row: { state: 'ok', session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua' } }, browser };
+      },
+      create: async (ctx, job) => {
+        createHandle = job.handle;
+        if (job.onPhase) await job.onPhase('submit');
+        return { status: 200, verdict: 'created', encid: 'R1', shape: {} };
+      },
+      close() {},
+    };
+    const { res } = await runJobWith(dir, adapter);
+    assert.equal(res.state, 'DONE', c.label);
+    assert.equal(opened, 1, `${c.label}: one Chrome launch`);
+    assert.equal(logins, c.logins, `${c.label}: login count`);
+    assert.equal(createHandle, browser, `${c.label}: create uses the opened browser`);
+    assert.equal(browser.closed, true, `${c.label}: finally closes the browser`);
+  }
+});
+
+
+test('execute closes the browser in finally on every error branch', async () => {
+  for (const [label, code] of [['drift', 'SCHEMA_DRIFT'], ['proxy', 'PROXY_DEAD']]) {
+    const dir = tmpDir(`close-${label}`);
+    pinAccount(dir); pinTarget(dir); seedItem(dir);
+    const browser = fakeBrowser();
+    const adapter = {
+      openProfile: async () => ({ loggedIn: true, loginRequired: false, browser, session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua' } }),
+      create: async () => { throw new AppError(code, label); },
+      close() {},
+    };
+    const { res } = await runJobWith(dir, adapter);
+    assert.equal(browser.closed, true, label);
+    assert.ok(['PENDING', 'DEAD'].includes(res.state), label);
+  }
+});
+
+
+test('target with biz only passes; a 15-char text is refused', async () => {
+  const dir = tmpDir('biz-only');
+  pinAccount(dir); pinTarget(dir, 'biz-1', { city: null, hoursJson: null });
+  seedItem(dir);
+  const adapter = profileAdapter();
+  const { res } = await runJobWith(dir, adapter);
+  assert.equal(res.state, 'DONE');
+  assert.equal(adapter.state.creates, 1);
+
+  const dir2 = tmpDir('short-text');
+  pinAccount(dir2); pinTarget(dir2);
+  seedItem(dir2, 'user1@example.com', 'biz-1', { text: 'too short text' });
+  const { res: bad } = await runJobWith(dir2, profileAdapter());
+  assert.equal(bad.state, 'DEAD');
+  assert.equal(bad.code, 'NO_TEXT');
+});
+
+
+test('mutated/retried item reconciles via listMyReviews and never submits twice', async () => {
+  const dir = tmpDir('reconcile-mutated');
+  pinAccount(dir); pinTarget(dir); const id = seedItem(dir);
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const first = bridge.claim({ id });
+  bridge.markMutated(first.id);
+  bridge.retry(first.id, { code: 'NETWORK_TIMEOUT', message: 'lost', nextRunAt: 0 });
+  bridge.close();
+
+  let submissions = 0;
+  let reconciles = 0;
+  const adapter = {
+    openProfile: async () => ({ loggedIn: true, loginRequired: false, browser: fakeBrowser(), session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua' } }),
+    listMyReviews: async () => { reconciles++; return [{ alias: 'biz-1', encid: 'REV-ALREADY' }]; },
+    create: async () => { submissions++; return { status: 200, verdict: 'created', encid: 'NEW', shape: {} }; },
+    close() {},
+  };
+  const { res, row } = await runJobWith(dir, adapter);
+  assert.equal(reconciles, 1);
+  assert.equal(submissions, 0);
+  assert.equal(res.state, 'DONE');
+  assert.equal(row.result.verdict, 'already');
+  assert.ok(row.mutated === 1);
+});
+
+
+test('timed-out submit reconciles an already-landed review before retrying', async () => {
+  const dir = tmpDir('timeout-reconcile');
+  pinAccount(dir); pinTarget(dir); seedItem(dir);
+  let submits = 0;
+  const adapter = {
+    openProfile: async () => ({ loggedIn: true, loginRequired: false, browser: fakeBrowser(), session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua' } }),
+    listMyReviews: async () => [{ alias: 'biz-1', encid: 'REV-TIMEOUT' }],
+    create: async (ctx, job) => {
+      submits++;
+      if (job.onPhase) await job.onPhase('submit');
+      throw new AppError(CODES.NETWORK_TIMEOUT, 'response lost after submit');
+    },
+    close() {},
+  };
+  const { res, row } = await runJobWith(dir, adapter);
+  assert.equal(submits, 1);
+  assert.equal(res.state, 'DONE');
+  assert.equal(res.verdict, 'already');
+  assert.equal(row.result.encid, 'REV-TIMEOUT');
+  assert.equal(row.drift_json, null);
+});
+
+
+test('a pre-submit proxy failure does not burn the target cooldown', async () => {
+  const dir = tmpDir('target-pace');
+  pinAccount(dir); pinTarget(dir); seedItem(dir);
+  const adapter = {
+    openProfile: async () => ({ loggedIn: true, loginRequired: false, browser: fakeBrowser(), session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua' } }),
+    create: async () => { throw new AppError(CODES.PROXY_DEAD, 'proxy died before submit', { status: 407 }); },
+    close() {},
+  };
+  const { res, row } = await runJobWith(dir, adapter);
+  assert.equal(res.state, 'PENDING');
+  assert.equal(row.error_code, CODES.PROXY_DEAD);
+  assert.equal(row.mutated, 0, 'a pre-submit failure is not a mutation');
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  try { assert.equal(b.getTarget('biz-1').last_action_at, null); } finally { b.close(); }
+});
+
+
+test('a dead pinned proxy fails fast and a cooling pin defers without an attempt', () => {
+  const { parseProxies, ProxyPool } = require('../src/state/proxies');
+  const dir = tmpDir('pinned-health');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = false;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const mkPool = () => new ProxyPool({ items: parseProxies('10.9.9.9:8080\n') });
+  try {
+    const deadPool = mkPool();
+    const deadPx = deadPool.all()[0];
+    deadPool.health[deadPx.key] = { dead: true, until: 0 };
+    const dead = new ExecuteEngine({ cfg, bridge, adapter: { close() {} }, proxies: deadPool, forensics: null, log: { debug() {}, info() {}, warn() {}, error() {} }, offline: false });
+    assert.throws(() => dead._proxyFor({ email: 'd@x.com', sticky_proxy_id: deadPx.key }), e => e.code === 'PINNED_PROXY_DEAD');
+
+    const coolPool = mkPool();
+    const coolPx = coolPool.all()[0];
+    coolPool.report(coolPx, false, '429');
+    const cool = new ExecuteEngine({ cfg, bridge, adapter: { close() {} }, proxies: coolPool, forensics: null, log: { debug() {}, info() {}, warn() {}, error() {} }, offline: false });
+    assert.throws(() => cool._proxyFor({ email: 'c@x.com', sticky_proxy_id: coolPx.key }), e => e.code === 'PINNED_PROXY_COOLDOWN' && e.meta.retryAfterMs > 0);
+  } finally { bridge.close(); }
+});
+
+
+test('hours are backfilled from the journey and timeVisited stays inside them', async () => {
+  const dir = tmpDir('hours');
+  pinAccount(dir); pinTarget(dir, 'biz-1', { hoursJson: null }); seedItem(dir);
+  const adapter = {
+    openProfile: async () => ({ loggedIn: true, loginRequired: false, browser: fakeBrowser(), session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua' } }),
+    create: async (ctx, job) => {
+      if (job.resolveVisit) job.resolveVisit('10 AM - 2 PM');
+      if (job.onPhase) await job.onPhase('submit');
+      return { status: 200, verdict: 'created', encid: 'REV-H', shape: {}, journey: { hours: '10 AM - 2 PM' } };
+    },
+    close() {},
+  };
+  const { res, row } = await runJobWith(dir, adapter);
+  assert.equal(res.state, 'DONE');
+  const hour = new Date(Number(row.result.timeVisited) * 1000).getUTCHours();
+  assert.ok(hour >= 10 && hour <= 13, `hour=${hour}`);
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const h = JSON.parse(b.getTarget('biz-1').hours_json);
+    assert.equal(h.open, 10);
+    assert.equal(h.close, 14);
+  } finally { b.close(); }
+});
+
+
+test('timeVisited falls back to 11:00-20:00 and schedules four observer cohorts', async () => {
+  const dir = tmpDir('hours-default');
+  pinAccount(dir); pinTarget(dir, 'biz-1', { hoursJson: null }); seedItem(dir);
+  const { res, row } = await runJobWith(dir, profileAdapter());
+  assert.equal(res.state, 'DONE');
+  const hour = new Date(Number(row.result.timeVisited) * 1000).getUTCHours();
+  assert.ok(hour >= 11 && hour <= 19);
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const checks = b.db.prepare('SELECT cohort_day, config_tag FROM observer_checks ORDER BY cohort_day').all();
+    assert.deepEqual(checks.map(c => Number(c.cohort_day)), [1, 3, 7, 30]);
+    assert.ok(checks.every(c => c.config_tag === 'browser|v2-single-engine'));
+  } finally { b.close(); }
+});
+
+
+test('magic link reaches the cap of 2: link_attempts stays 2, account needs_email, item DEAD', async () => {
+  const dir = tmpDir('link-cap');
+  pinAccount(dir, 'link@example.com', { city: 'Norfolk', tz: 'America/New_York', stickyProxyId: 'px0' });
+  pinTarget(dir, 'biz-link', { city: 'Norfolk', tz: 'America/New_York' });
+  const id = seedItem(dir, 'link@example.com', 'biz-link');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = false;
+  cfg.recon.linkMaxAttempts = 2;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const proxies = {
+    byId: id => ({ key: String(id), host: '10.0.0.1', port: 9000, kind: 'http', u: 'u', explicit: true }),
+    healthFor: () => ({ alive: true, dead: false, missing: false, until: 0 }),
+    report: () => {},
+    pickSameGeo: () => ({ key: 'px1', host: '10.0.0.2', port: 9000, kind: 'http', u: 'u2', explicit: true }),
+    pickByCountry: () => null,
+    pick: () => null,
+  };
+  const adapter = {
+    openProfile: async () => ({ loggedIn: false, loginRequired: true, reason: 'login_redirect', browser: fakeBrowser() }),
+    login: async () => ({ row: { state: 'link' }, browser: null }),
+    close() {},
+  };
+  try {
+    const engine = new ExecuteEngine({
+      cfg, bridge, adapter, proxies,
+      forensics: null, log: { debug() {}, info() {}, warn() {}, error() {} },
+      offline: false, exitGeo: { verify: async () => true },
+    });
+    const first = await engine.runJob(bridge.claim({ id }));
+    assert.equal(first.code, 'LINK_ROTATE_RETRY');
+    assert.equal(bridge.getAccount('link@example.com').link_attempts, 1);
+    assert.equal(bridge.getAccount('link@example.com').state, 'valid');
+    bridge.db.prepare('UPDATE items SET next_run_at=0 WHERE id=?').run(id);
+    const second = await engine.runJob(bridge.claim({ id }));
+    assert.equal(second.state, 'DEAD');
+    assert.equal(second.code, 'NEEDS_EMAIL');
+    const acc = bridge.getAccount('link@example.com');
+    assert.equal(acc.link_attempts, 2, 'the cap never resets itself');
+    assert.equal(acc.state, 'needs_email');
+  } finally { bridge.close(); }
+});
+
+
+test('a magic link with no verifiable exit parks as needs_email + DEAD immediately', async () => {
+  const dir = tmpDir('link-no-exit');
+  pinAccount(dir, 'noexit@example.com', { city: 'Norfolk', tz: 'America/New_York', stickyProxyId: 'px0' });
+  pinTarget(dir, 'biz-noexit', { city: 'Norfolk', tz: 'America/New_York' });
+  const id = seedItem(dir, 'noexit@example.com', 'biz-noexit');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = false;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const proxies = {
+    byId: id => ({ key: String(id), host: '10.0.0.1', port: 9000, kind: 'http', u: 'u', explicit: true }),
+    healthFor: () => ({ alive: true, dead: false, missing: false, until: 0 }),
+    report: () => {}, pickSameGeo: () => null, pickByCountry: () => null, pick: () => null,
+  };
+  const adapter = { openProfile: async () => ({ loggedIn: false, loginRequired: true, browser: fakeBrowser() }), login: async () => ({ row: { state: 'link' }, browser: null }), close() {} };
+  try {
+    const engine = new ExecuteEngine({ cfg, bridge, adapter, proxies, forensics: null, log: { debug() {}, info() {}, warn() {}, error() {} }, offline: false, exitGeo: { verify: async () => false } });
+    const res = await engine.runJob(bridge.claim({ id }));
+    assert.equal(res.state, 'DEAD');
+    assert.equal(res.code, 'NEEDS_EMAIL');
+    assert.equal(bridge.getAccount('noexit@example.com').state, 'needs_email');
+    assert.equal(bridge.getAccount('noexit@example.com').link_attempts, 1);
+  } finally { bridge.close(); }
+});
+
+
+test('infra failure streak stops at 5 and a success resets it', async () => {
+  const dir = tmpDir('infra');
+  pinAccount(dir); pinTarget(dir); seedItem(dir);
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  cfg.action.maxAttempts = 100;
+  cfg.action.retryBaseMs = 1;
+  cfg.action.retryMaxMs = 1;
+  let mode = 'fail';
+  const adapter = {
+    openProfile: async () => ({ loggedIn: true, loginRequired: false, browser: fakeBrowser(), session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua' } }),
+    create: async (ctx, job) => {
+      await sleep(5);
+      if (mode === 'fail') throw new AppError(CODES.NETWORK_TIMEOUT, 'down');
+      if (job.onPhase) await job.onPhase('submit');
+      return { status: 200, verdict: 'created', encid: 'OK-1', shape: {} };
+    },
+    close() {},
+  };
+  const runner = new Runner({ cfg, bridge, proxies: null, forensics: null, offline: true, log: { debug() {}, info() {}, warn() {}, error() {} }, adapterFactory: () => adapter });
+  try {
+    const four = await runner.run({ limit: 4, lock: false });
+    assert.equal(four.processed, 4);
+    assert.equal(runner.infraStreak, 4);
+    mode = 'ok';
+    await sleep(10);
+    const success = await runner.run({ limit: 1, lock: false });
+    assert.equal(success.done, 1);
+    assert.equal(runner.infraStreak, 0, 'success resets the in-RAM streak');
+    mode = 'fail';
+    bridge.db.prepare('UPDATE accounts SET last_action_at=0, last_review_at=0').run();
+    bridge.db.prepare('UPDATE targets SET last_action_at=0').run();
+    bridge.reset(bridge.db.prepare('SELECT id FROM items').get().id);
+    const five = await runner.run({ limit: 20, lock: false });
+    assert.equal(five.stopped, 'infra_failures');
+    assert.equal(five.processed, 5);
+    assert.equal(runner._infraFailure({ state: 'DONE' }), false);
+    assert.equal(runner._infraFailure({ state: 'PENDING', code: 'ACCOUNT_COOLDOWN' }), false);
+    assert.equal(runner._infraFailure({ state: 'PENDING', code: 'LINK_ROTATE_RETRY' }), false);
+    assert.equal(runner._infraFailure({ state: 'PENDING', code: 'NETWORK_TIMEOUT' }), true);
+  } finally { bridge.close(); }
+});
+
+
+test('an inconclusive profile check is retryable and closes the browser', async () => {
+  const dir = tmpDir('inconclusive');
+  pinAccount(dir); pinTarget(dir); seedItem(dir);
+  let closed = 0;
+  const browser = { close() { closed++; } };
+  const adapter = {
+    openProfile: async () => ({ loggedIn: false, loginRequired: false, browser, reason: 'profile_check_inconclusive' }),
+    login: async () => { throw new Error('must not log in'); },
+    close() {},
+  };
+  const { res, row } = await runJobWith(dir, adapter);
+  assert.equal(res.code, 'NETWORK_TIMEOUT');
+  assert.equal(res.state, 'PENDING');
+  assert.equal(closed, 1);
+  assert.equal(row.error_code, 'NETWORK_TIMEOUT');
+});
+
+
+test('review_share navigation result counts as a mutation and schedules cohorts', async () => {
+  const dir = tmpDir('nav-encid');
+  pinAccount(dir); pinTarget(dir, 'biz-n', { biz: '70CmRSDl5Tj6iVOdEIgn1A', city: 'Norfolk' }); seedItem(dir, 'user1@example.com', 'biz-n');
+  const url = 'https://www.yelp.com/review_share/70CmRSDl5Tj6iVOdEIgn1A/review/njsMsMqMDgR4-eylE-hTYA';
+  const adapter = {
+    openProfile: async () => ({ loggedIn: true, loginRequired: false, browser: fakeBrowser(), session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua' } }),
+    create: async (ctx, job) => {
+      if (job.onPhase) await job.onPhase('submit');
+      return { status: 200, code: 'OK', encid: 'njsMsMqMDgR4-eylE-hTYA', verdict: 'created', via: 'navigation', shape: { kind: 'navigation', url } };
+    },
+    close() {},
+  };
+  const { res, row } = await runJobWith(dir, adapter);
+  assert.equal(res.state, 'DONE');
+  assert.equal(row.mutated, 1);
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  try { assert.equal(b.db.prepare('SELECT COUNT(*) n FROM observer_checks').get().n, 4); } finally { b.close(); }
+});
+
+// ---------- CLI one-shot ----------
+
+
+test('Runner SIGINT releases agent.lock, closes the browser, and leaves the item PENDING with mutated preserved', async () => {
+  const dir = tmpDir('graceful-stop');
+  pinAccount(dir); pinTarget(dir); const id = seedItem(dir);
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  cfg.action.maxAttempts = 100;
+  cfg.action.retryBaseMs = 1;
+  cfg.action.retryMaxMs = 1;
+  let browserClosed = 0;
+  let seenMutated = false;
+  const browser = { chrome: { pid: 999999 }, close() { browserClosed++; } };
+  const adapter = {
+    openProfile: async () => ({ loggedIn: true, loginRequired: false, browser, session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua' } }),
+    create: async (ctx, job) => {
+      if (job.onPhase) await job.onPhase('submit');
+      seenMutated = true;
+      await sleep(150);
+      throw new AppError(CODES.NETWORK_TIMEOUT, 'aborted');
+    },
+    close() {},
+  };
+  const runner = new Runner({ cfg, bridge, proxies: null, forensics: null, offline: true, log: { debug() {}, info() {}, warn() {}, error() {} }, adapterFactory: () => adapter });
+  const p = runner.run({ limit: 1 });
+  const until = Date.now() + 3000;
+  while (!seenMutated && Date.now() < until) await sleep(20);
+  assert.ok(fs.existsSync(cfg.lockFile), 'runner must hold agent.lock while running');
+  runner._signalHandler();
+  await p;
+  const row = bridge.get(id);
+  assert.equal(row.state, 'PENDING');
+  assert.equal(row.mutated, 1);
+  assert.ok(browserClosed >= 1);
+  assert.equal(fs.existsSync(cfg.lockFile), false, 'SIGINT must release agent.lock');
+  bridge.close();
+});
+
+// ---------- daemon / ops ----------
+
+
+test('Runner uses action.ratePerSec when --rate is not passed (P1)', async () => {
+  const dir = tmpDir('runner-rate');
+  pinAccount(dir); pinTarget(dir); seedItem(dir);
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  cfg.action.ratePerSec = 10; // 100ms between jobs
+  const adapter = profileAdapter();
+  const runner = new Runner({ cfg, bridge, proxies: null, forensics: null, offline: true, log: { debug() {}, info() {}, warn() {}, error() {} }, adapterFactory: () => adapter });
+  try {
+    const t0 = Date.now();
+    const out = await runner.run({ limit: 1, lock: false });
+    const ms = Date.now() - t0;
+    assert.equal(out.done, 1);
+    assert.ok(ms >= 80, `expected the configured pacing delay, got ${ms}ms`);
+  } finally { bridge.close(); }
+});
+
+// ---------- P1 regression: execute closes a Chrome opened before login failed ----------
+
+
+test('a failed login still closes the Chrome opened by openProfile (P1)', async () => {
+  const dir = tmpDir('login-close');
+  pinAccount(dir); pinTarget(dir); seedItem(dir);
+  const browser = fakeBrowser();
+  const adapter = {
+    openProfile: async () => ({ loggedIn: false, loginRequired: true, browser, session: null }),
+    login: async () => { throw new AppError(CODES.NETWORK_TIMEOUT, 'login timeout'); },
+    create: async () => { throw new Error('must not create'); },
+    close() {},
+  };
+  const { res } = await runJobWith(dir, adapter);
+  assert.equal(res.state, 'PENDING');
+  assert.equal(browser.closed, true, 'the opened browser must be closed in finally');
+});
+
+// ---------- P1 regression: enrichment never downgrades a real review_count ----------
+

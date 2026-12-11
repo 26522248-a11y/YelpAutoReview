@@ -14,9 +14,11 @@ agent/src/engines/observer.js  # đọc bucket ẩn danh, enrich batch
 agent/src/state/bridge.js      # SQLite 4 bảng + kv
 agent/src/core/logger.js       # JSONL append-only (events/runs)
 agent/src/ops/hygiene.js       # kill cây Chrome, dọn cache/lock/log
-agent/src/adapters/yelp.js     # wire format + browser journey
-agent/src/browser/             # Chrome/CDP/login farm/proxy tunnel
-agent/test/agent.test.js       # test offline (mock adapter, DB tạm)
+agent/src/adapters/yelp.js     # YelpAdapter (facade re-export + class)
+agent/src/adapters/yelp/       # gql.js (wire format) + dom.js (DOM helpers)
+agent/src/browser/             # Chrome/CDP/login farm; tunnel qua net/pool openTunnel
+agent/test/helpers.js          # fixture dùng chung
+agent/test/*.test.js           # bridge, observer, policy-seed, execute-runner, adapter-yelp, cli-ops, integration
 config.yaml                    # cấu hình duy nhất (strict schema)
 _local/                        # proxy pool + archive lịch sử (gitignored)
 ```

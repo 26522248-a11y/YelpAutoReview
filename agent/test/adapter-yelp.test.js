@@ -1,0 +1,404 @@
+'use strict';
+// Split suite: shared helpers live in ./helpers.js.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { spawnSync } = require('child_process');
+const tls = require('tls');
+
+const { parse, usageText } = require('../src/cli/args');
+const { redactText, redactDeep, sanitizeHtml, maskScalar } = require('../src/core/redact');
+const { Bridge } = require('../src/state/bridge');
+const { sleep } = require('../src/core/util');
+const { load: loadConfig } = require('../src/core/config');
+const { Logger } = require('../src/core/log');
+const { DaemonEngine } = require('../src/engines/daemonEngine');
+const { ExecuteEngine } = require('../src/engines/execute');
+const { Runner } = require('../src/engines/runner');
+const { AgentDaemon } = require('../src/ops/daemon');
+const { RunLock } = require('../src/core/lock');
+const { isAgentChrome, pruneProfiles, launchStagger, removeProfileDir, isCdpDisconnectError } = require('../src/ops/chrome');
+const { tlsOptions, orderHeaders } = require('../src/net/fingerprint');
+const { YelpAdapter, classifyPageLoad, pickReviewCta, ctaKindOf, editorLengthVerdict, journeyProbeJs, createReviewEntry, findCreateReviewPayload, encidFromReviewShare } = require('../src/adapters/yelp');
+const { AppError, CODES } = require('../src/core/errors');
+const {
+  ROOT, CLI, tmpDir, runCli, HOURS, TEXT, pinAccount, pinTarget, seedItem,
+  fixture, readItem, fakeBrowser, profileAdapter, runJobWith,
+} = require('./helpers');
+
+
+test('HTTP 200 without review_id never becomes DONE', () => {
+  const dir = tmpDir('noreviewid');
+  const files = fixture(dir);
+  runCli(['seed', '--accounts', files.accounts, '--targets', files.targets, '--no-legacy', '--no-auto-enrich', '--all', '--data', dir, '--json']);
+  const res = runCli(['run', '--offline', '--limit', '1', '--rate', '20', '--data', dir, '--json'], { env: { AGENT_MOCK_MISSING_REVIEW: '1' } });
+  assert.equal(res.status, 3, res.stdout + res.stderr);
+  assert.equal(res.json.code, 'SCHEMA_DRIFT');
+  const status = runCli(['status', '--data', dir, '--json']);
+  assert.equal(status.json.data.counts.DONE, 0);
+  assert.equal(status.json.data.counts.DEAD, 1);
+});
+
+
+test('adapter rejects a 200 success payload without review_id', () => {
+  const a = Object.create(YelpAdapter.prototype);
+  const body = JSON.stringify([{ data: { createReview: { code: 'OK' } } }]);
+  assert.throws(() => a._classify(200, body, false, JSON.parse(body)), e => e.code === 'SCHEMA_DRIFT');
+  const good = JSON.stringify([{ data: { createReview: { code: 'OK', review: { encid: 'RID-1' } } } }]);
+  assert.equal(a._classify(200, good, false, JSON.parse(good)).verdict, 'created');
+});
+
+
+test('author engine never prechecks on the first attempt', () => {
+  const dir = tmpDir('no-precheck');
+  const files = fixture(dir);
+  runCli(['seed', '--accounts', files.accounts, '--targets', files.targets, '--no-legacy', '--no-auto-enrich', '--all', '--data', dir, '--json']);
+  const res = runCli(['run', '--offline', '--limit', '1', '--rate', '20', '--data', dir, '--json'], { env: { AGENT_MOCK_EXISTING: 'biz-1:EXIST-REVIEW-1' } });
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(res.json.data.done, 1);
+  assert.equal(res.json.data.already, 0);
+  assert.equal(res.json.data.mutated, 1);
+});
+
+
+test('per-target and per-proxy pacing reserve only one slot', () => {
+  const dir = tmpDir('pacing');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.upsertTarget({ alias: 'biz-pace', biz: 'BIZ', name: 'Pace' });
+    assert.equal(bridge.reserveTarget('biz-pace', 60000).reserved, true);
+    assert.ok(bridge.reserveTarget('biz-pace', 60000).waitMs > 0);
+    assert.equal(bridge.reserveProxy('proxy-a', 60000).reserved, true);
+    assert.ok(bridge.reserveProxy('proxy-a', 60000).waitMs > 0);
+  } finally { bridge.close(); }
+});
+
+
+test('a 200 OK Yelp page with the DataDome sensor is not a challenge', () => {
+  const body = 'x'.repeat(60000);
+  const html = `<!doctype html><html data-cookbook-theme="light"><head><title>Ling Ling's Dim Sum & Bakery - Norfolk, VA - Yelp</title><script src="https://js.datadome.co/tags.js"></script></head><body><div id="yelp-main">${body}</div></body></html>`;
+  assert.equal(classifyPageLoad({ status: 200, html, url: 'https://www.yelp.com/writeareview/biz/x' }).code, null);
+  const captcha = `<html><head><title>Access to this page has been denied</title></head><body><iframe src="https://geo.captcha-delivery.com/captcha/"></iframe></body></html>`;
+  assert.equal(classifyPageLoad({ status: 200, html: captcha }).code, 'CHALLENGE_BLOCKED');
+});
+
+
+test('journey probe JS runs without a double-IIFE and returns ctaCandidate', () => {
+  const vm = require('node:vm');
+  const el = (tagName, text, href) => ({ tagName, innerText: text, textContent: text, getAttribute: k => (k === 'href' ? href : (k === 'aria-label' ? '' : null)) });
+  const sandbox = {
+    window: {},
+    document: {
+      title: 'Ling Ling - Yelp', body: { innerText: '11:00 AM - 9:00 PM' },
+      querySelectorAll: () => [el('A', 'Write a review', '/writeareview'), el('A', 'Finish your draft', '/writeareview/biz/70CmRSDl5Tj6iVOdEIgn1A')],
+      querySelector: sel => (/review/.test(sel) ? el('A', 'Finish your draft', '/writeareview/biz/70CmRSDl5Tj6iVOdEIgn1A') : null),
+    },
+  };
+  const out = JSON.parse(vm.runInNewContext(journeyProbeJs(), sandbox));
+  assert.equal(out.origin, 'biz-details-war-button');
+  assert.equal(out.form.ctaKind, 'draft');
+  assert.match(out.form.ctaCandidate.href, /\/writeareview\/biz\//);
+});
+
+
+test('biz CTA is picked by href and draft/edit states are classified', () => {
+  const draft = pickReviewCta([
+    { text: 'Write a review', ariaLabel: '', href: '/writeareview' },
+    { text: 'Finish your draft', ariaLabel: '', href: '/writeareview/biz/70CmRSDl5Tj6iVOdEIgn1A' },
+  ]);
+  assert.equal(draft.kind, 'draft');
+  assert.equal(ctaKindOf('Edit review', ''), 'edit');
+  assert.equal(ctaKindOf('Add a photo', ''), '');
+  assert.equal(pickReviewCta([{ text: 'Write a review', ariaLabel: '', href: '/writeareview' }]), null);
+});
+
+
+test('editor length is bounded at 95%-105% and drafts are cleared first', () => {
+  assert.equal(editorLengthVerdict(100, 100), 'ok');
+  assert.equal(editorLengthVerdict(94, 100), 'short');
+  assert.equal(editorLengthVerdict(106, 100), 'overlong');
+  const src = fs.readFileSync(path.join(ROOT, 'agent', 'src', 'adapters', 'yelp.js'), 'utf8');
+  assert.ok(/modifiers: 2, key: 'a'/.test(src));
+  assert.ok(/editor_not_cleared/.test(src));
+});
+
+
+test('createReview is found across batch entries and before-click traffic is ignored', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const handlers = new Map();
+  const bodies = {
+    B1: JSON.stringify([{ data: { business: { encid: 'biz-1' } } }, { data: { other: {} } }]),
+    B2: JSON.stringify([{ data: { business: { encid: 'biz-1' } } }, { data: { createReview: { code: 'OK', review: { encid: 'rev-42' } } } }]),
+  };
+  const B = { on: (m, fn) => { handlers.set(m, fn); return () => handlers.delete(m); }, send: async (m, p) => ({ result: { body: bodies[p.requestId] } }) };
+  const emit = (m, p) => { const f = handlers.get(m); if (f) f(p); };
+  const tap = adapter._networkTap(B, 'S1');
+  emit('Network.requestWillBeSent', { requestId: 'OLD', request: { method: 'POST', url: 'https://www.yelp.com/gql/batch', postData: '{"operationName":"SaveDraft"}' } });
+  tap.reset();
+  emit('Network.requestWillBeSent', { requestId: 'B1', request: { method: 'POST', url: 'https://www.yelp.com/gql/batch', postData: '[{"operationName":"GetBusinessReviewFeed"}]' } });
+  emit('Network.responseReceived', { requestId: 'B1', response: { url: 'https://www.yelp.com/gql/batch', status: 200, mimeType: 'application/json' } });
+  emit('Network.loadingFinished', { requestId: 'B1' });
+  assert.equal(await adapter._tapResult(B, 'S1', tap), null);
+  emit('Network.requestWillBeSent', { requestId: 'B2', request: { method: 'POST', url: 'https://www.yelp.com/gql/batch', postData: '[{"operationName":"GetBusinessReviewFeed"},{"operationName":"CreateReview"}]' } });
+  emit('Network.responseReceived', { requestId: 'B2', response: { url: 'https://www.yelp.com/gql/batch', status: 200, mimeType: 'application/json' } });
+  emit('Network.loadingFinished', { requestId: 'B2' });
+  const res = await adapter._tapResult(B, 'S1', tap);
+  assert.equal(res.ok, true);
+  assert.equal(adapter._classify(200, res.body, false, res.json).encid, 'rev-42');
+});
+
+
+test('star rating is clicked with CDP mouse and verified against React state', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const sent = [];
+  const B = {
+    ev: async (lane, expr) => {
+      const s = String(expr);
+      if (s.includes('candidates')) return JSON.stringify({ matched: true, count: 5, ratingText: 'Select your rating', candidates: [{ tag: 'label', x: 100, y: 50, w: 20, h: 20, hitSummary: 'path.star' }] });
+      if (s.includes('aria-checked')) return JSON.stringify({ checked: true, ariaChecked: 'true', ratingTextAfter: 'Great' });
+      return null;
+    },
+    send: async (m, p) => { if (m === 'Input.dispatchMouseEvent') sent.push(p); return { result: {} }; },
+  };
+  const out = await adapter._selectStar(B, { sid: 'S1' }, 5);
+  assert.equal(out.selected, true);
+  assert.deepEqual(sent.map(e => e.type), ['mouseMoved', 'mousePressed', 'mouseReleased']);
+});
+
+
+test('review_share redirect yields the created encid and rejects a foreign biz', () => {
+  const url = 'https://www.yelp.com/review_share/70CmRSDl5Tj6iVOdEIgn1A/review/njsMsMqMDgR4-eylE-hTYA';
+  assert.equal(encidFromReviewShare(url, '70CmRSDl5Tj6iVOdEIgn1A'), 'njsMsMqMDgR4-eylE-hTYA');
+  assert.equal(encidFromReviewShare(url, 'OTHERBIZ'), null);
+});
+
+
+test('exit geo refuses a different region even when the timezone matches', async () => {
+  const { createExitGeo } = require('../src/net/exitGeo');
+  const cfg = loadConfig({ dataDir: tmpDir('exitgeo-unit') });
+  const noop = { debug() {}, info() {}, warn() {}, error() {} };
+  const florida = createExitGeo({ cfg, offline: false, log: noop, lookup: async () => ({ country: 'US', region: 'Florida', timezone: 'America/New_York' }) });
+  try { assert.equal(await florida.verify({ key: 'px-fl' }, { state: 'VA', tz: 'America/New_York' }), false); } finally { florida.close(); }
+  const noRegion = createExitGeo({ cfg, offline: false, log: noop, lookup: async () => ({ country: 'US', region: null, timezone: 'America/New_York' }) });
+  try { assert.equal(await noRegion.verify({ key: 'px-nr' }, { state: 'VA', tz: 'America/New_York' }), true); } finally { noRegion.close(); }
+});
+
+
+test('page shells and challenges are not classified as SCHEMA_DRIFT', () => {
+  assert.equal(classifyPageLoad({ status: 200, html: '<html data-cookbook-theme="light"><head></head></html>' }).code, 'PAGE_LOAD_INCOMPLETE');
+  assert.equal(classifyPageLoad({ status: 403, html: '<html><body>datadome captcha-delivery</body></html>' }).code, 'CHALLENGE_BLOCKED');
+  const big = '<html><body>' + 'x'.repeat(5000) + '<a>Write a review</a></body></html>';
+  assert.equal(classifyPageLoad({ status: 200, html: big }).code, null);
+});
+
+
+test('listMyReviews parses the author profile and returns alias/encid pairs', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  adapter.cfg = { timeouts: { profileMs: 1000 } };
+  adapter.log = { debug() {}, info() {}, warn() {}, error() {} };
+  const paths = [];
+  adapter._pool = () => ({
+    request: async (o) => {
+      paths.push(o.path);
+      if (o.path === '/profile') return { status: 200, headers: {}, text: '<a href="/user_details?userid=USER-1">Reviews</a>' };
+      return { status: 200, headers: {}, text: '<a href="/biz/biz-x?hrid=ENCID123456789012">review</a><a href="/biz/biz-y?hrid=ENCID098765432109">review2</a>' };
+    },
+  });
+  const rows = await adapter.listMyReviews({ cookies: [], user_agent: 'ua' });
+  assert.deepEqual(paths, ['/profile', '/user_details?userid=USER-1']);
+  assert.deepEqual(rows, [
+    { alias: 'biz-x', encid: 'ENCID123456789012' },
+    { alias: 'biz-y', encid: 'ENCID098765432109' },
+  ]);
+});
+
+
+test('_waitStable accepts an interactive document with a rendered body', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const state = JSON.stringify({ url: 'https://www.yelp.com/biz/x', title: 'X - Yelp', status: 200, readyState: 'interactive', bytes: 250000, hasBody: true, bodyLen: 4200 });
+  const B = { ev: async (lane, expr) => (/querySelector/.test(expr) ? true : state) };
+  const t0 = Date.now();
+  const last = await adapter._waitStable(B, {}, { timeoutMs: 5000, marker: 'h1' });
+  assert.equal(last.readyState, 'interactive');
+  assert.ok(Date.now() - t0 < 3000);
+});
+
+
+test('journey records the URL it was navigating to before a timeout', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  adapter.log = { debug() {}, info() {}, warn() {}, error() {} };
+  adapter.cfg = { chrome: { cdpNavMs: 1500, dwellMinMs: 0, dwellMaxMs: 1, stepWaitMs: 1000 } };
+  const B = { send: async () => { throw new Error('hard timeout after 20000ms'); }, ev: async () => null };
+  const out = await adapter._browseJourney(B, { sid: 's' }, 's', { id: 'x', alias: 'biz-x', city: 'Norfolk' }, 1500);
+  assert.equal(out.journey.ok, false);
+  assert.match(out.journey.steps[0].url, /\/search\?find_desc=biz%20x/);
+  assert.equal(out.journey.steps[0].readyState, 'navigate_failed');
+});
+
+
+test('a real DataDome interstitial is still a challenge', () => {
+  const captcha = `<html><head><title>Access to this page has been denied</title></head><body><iframe src="https://geo.captcha-delivery.com/captcha/?initialCid=abc"></iframe></body></html>`;
+  assert.equal(classifyPageLoad({ status: 200, html: captcha }).code, 'CHALLENGE_BLOCKED');
+  assert.equal(classifyPageLoad({ status: 403, html: 'x'.repeat(60000) }).code, 'CHALLENGE_BLOCKED');
+});
+
+
+test('a visible dialog is captured for the submit attempt', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const modal = { htmlClass: 'modal-visible__09f24__ZTVkY', dialogClass: 'modal__09f24__abc', text: 'Verify you are a human', buttons: ['Close'], iframes: ['https://geo.captcha-delivery.com/captcha/'], count: 1 };
+  const out = await adapter._modalState({ ev: async () => JSON.stringify(modal) }, {});
+  assert.equal(out.iframes.length, 1);
+  assert.ok(/human/i.test(out.text));
+  assert.equal(await adapter._modalState({ ev: async () => null }, {}), null);
+});
+
+
+test('_submitViaDom refuses to submit when the CTA is edit-only', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const B = {
+    ev: async (lane, expr) => (String(expr).includes('ctaKindOf') ? JSON.stringify({ found: true, kind: 'edit', text: 'Edit review', href: '/writeareview/biz/X' }) : null),
+    send: async () => { throw new Error('must not click/submit'); },
+  };
+  const res = await adapter._submitViaDom(B, { sid: 's1' }, { id: 'x', alias: 'biz-x', rating: 5, comment: 'A real review body long enough to pass the guard.' }, 1000);
+  assert.equal(res.ok, false);
+  assert.equal(res.error, 'cta_edit_existing_review');
+  assert.equal(res.ctaCandidate.kind, 'edit');
+});
+
+
+test('CANNOT_CREATE_REVIEW_UPDATE classifies as already without encid', () => {
+  const a = Object.create(YelpAdapter.prototype);
+  const body = JSON.stringify([{ data: { createReview: { code: 'CANNOT_CREATE_REVIEW_UPDATE' } } }]);
+  const r = a._classify(200, body, false, JSON.parse(body));
+  assert.equal(r.verdict, 'already');
+  assert.equal(r.encid, null);
+});
+
+
+test('a widget without a rating label accepts the checked radio state', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const sent = [];
+  const B = {
+    ev: async (lane, expr) => {
+      const s = String(expr);
+      if (s.includes('candidates')) return JSON.stringify({ matched: true, count: 5, ratingText: '', candidates: [{ tag: 'input', x: 364, y: 265, w: 32, h: 32, hitOk: true, hitSummary: 'INPUT.y-css' }] });
+      if (s.includes('aria-checked')) return JSON.stringify({ checked: true, ariaChecked: '', ratingTextAfter: '' });
+      return null;
+    },
+    send: async (m, p) => { if (m === 'Input.dispatchMouseEvent') sent.push(p); return { result: {} }; },
+  };
+  const out = await adapter._selectStar(B, { sid: 'S1' }, 4);
+  assert.equal(out.selected, true);
+  assert.equal(out.attempt.acceptedBy, 'checked');
+  assert.equal(sent.length, 3);
+});
+
+
+test('a rolled-back star rating fails loud instead of clicking Post', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const sent = [];
+  const B = {
+    ev: async (lane, expr) => {
+      const s = String(expr);
+      if (s.includes('candidates')) return JSON.stringify({ matched: true, count: 5, ratingText: 'Select your rating', candidates: [{ tag: 'label', x: 10, y: 10, w: 20, h: 20, hitSummary: 'x' }] });
+      if (s.includes('aria-checked')) return JSON.stringify({ checked: false, ariaChecked: 'false', ratingTextAfter: 'Select your rating' });
+      return null;
+    },
+    send: async (m, p) => { if (m === 'Input.dispatchMouseEvent') sent.push(p); return { result: {} }; },
+  };
+  const out = await adapter._selectStar(B, { sid: 'S1' }, 5);
+  assert.equal(out.selected, false);
+  assert.equal(out.attempt.retries, 1);
+  assert.equal(sent.length, 6);
+});
+
+
+test('resource exit preserves the original error code', () => {
+  const { decideExit } = require('../src/core/errors');
+  const { selectResourceCode } = require('../src/cli/commands');
+  const outcome = { errors: { SESSION_EXPIRED: 2 }, mutated: 1 };
+  assert.equal(decideExit(outcome), 4);
+  assert.equal(selectResourceCode(outcome.errors), 'SESSION_EXPIRED');
+  assert.equal(selectResourceCode({ PINNED_PROXY_DEAD: 1, PROXY_EXHAUSTED: 2 }), 'PINNED_PROXY_DEAD');
+  assert.equal(selectResourceCode({ AUTH_INVALID: 1 }), 'AUTH_INVALID');
+  assert.equal(decideExit({ errors: { NEEDS_EMAIL: 1 } }), 4);
+});
+
+
+test('YelpAdapter.create forwards biz and resolveVisit into _createInBrowser (P0)', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  adapter.cfg = {
+    adapters: { actionTransport: 'browser', reviewOrigin: 'biz-details-war-button' },
+    recon: { defaultTz: 'America/Los_Angeles' },
+    timeouts: { browserCreateMs: 5000 },
+  };
+  adapter.log = { debug() {}, info() {}, warn() {}, error() {} };
+  adapter.browserSem = { use: fn => fn() };
+  let captured = null;
+  adapter._createInBrowser = async (ctx, input) => {
+    captured = input;
+    return { status: 200, verdict: 'created', encid: 'ENCID1', shape: {} };
+  };
+  const resolveVisit = () => 1234567890;
+  const out = await adapter.create({}, {
+    biz: 'BIZ-XYZ', text: TEXT, rating: 5, alias: 'biz-1', id: 'item-1',
+    ts: 111, timeVisited: 222, resolveVisit,
+  });
+  assert.equal(out.verdict, 'created');
+  assert.equal(captured.biz, 'BIZ-XYZ');
+  assert.equal(captured.resolveVisit, resolveVisit);
+  assert.equal(captured.timeVisited, 222, 'sampled timeVisited must not be clamped');
+});
+
+// ---------- P0 regression: every Input.insertText carries the session id ----------
+
+
+test('every Input.insertText in _submitViaDom is sent with the lane session id (P0)', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  adapter._recoverReviewUrl = async () => false;
+  adapter._selectStar = async () => ({ matched: true, selected: true, attempt: null });
+  const inserts = [];
+  let typed = false;
+  const want = 'A review body that is long enough to pass every length guard.';
+  const B = {
+    ev: async (lane, expr) => {
+      const s = String(expr);
+      if (s.includes('ctaKindOf')) return JSON.stringify({ found: true, kind: 'write', text: 'Write a review', href: '/writeareview/biz/x' });
+      if (s.includes('__agentCta')) return 'clicked';
+      if (s.includes('document.readyState')) return 'complete';
+      if (s.includes('el.value !== undefined')) { if (typed) return want; return ''; }
+      if (s.includes('contenteditable') && s.includes('textarea')) return JSON.stringify({ t: true, c: true });
+      if (s.includes('el.focus();') && s.includes('return true')) return true;
+      if (s.includes('data-testid="post-button"')) return JSON.stringify({ found: false });
+      return null;
+    },
+    send: async (method, params, sid) => {
+      if (method === 'Input.insertText') { inserts.push({ params, sid }); typed = true; }
+      return { result: {} };
+    },
+  };
+  const res = await adapter._submitViaDom(B, { sid: 'S-LANE' }, { id: 'x', alias: 'biz-x', rating: 5, comment: want }, 1000);
+  assert.equal(res.ok, false);
+  assert.equal(res.error, 'submit_missing_or_disabled');
+  assert.ok(inserts.length >= 2, 'chunked typing must have happened');
+  assert.ok(inserts.every(i => i.sid === 'S-LANE'), 'every insert must carry the session id');
+});
+
+// ---------- Phu luc P0: one-shot post ignores the legacy queue ----------
+
+
+test('yelp wire format and DOM helpers live in their own modules (P2)', () => {
+  const gql = require('../src/adapters/yelp/gql');
+  const dom = require('../src/adapters/yelp/dom');
+  const yelp = require('../src/adapters/yelp');
+  assert.equal(typeof gql.createReviewEntry, 'function');
+  assert.equal(typeof gql.parseProfile, 'function');
+  assert.equal(typeof dom.classifyPageLoad, 'function');
+  assert.equal(typeof dom.timeVisitedFor, 'function');
+  assert.equal(yelp.parseProfile, gql.parseProfile);
+  assert.equal(yelp.classifyPageLoad, dom.classifyPageLoad);
+  assert.equal(yelp.createReviewEntry, gql.createReviewEntry);
+});
+

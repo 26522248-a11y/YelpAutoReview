@@ -87,12 +87,15 @@ class Bridge {
     }
     fs.mkdirSync(path.dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
-    this.db.exec('PRAGMA journal_mode=WAL');
+    // busy_timeout must be in effect BEFORE the first locking PRAGMA: two
+    // processes opening a fresh WAL database at the same instant otherwise race
+    // on journal_mode and one dies with "database is locked".
+    this.db.exec(`PRAGMA busy_timeout=${Math.max(1000, Number(opts.busyTimeoutMs || 5000))}`);
+    try { this.db.exec('PRAGMA journal_mode=WAL'); } catch (e) { /* another process already set WAL */ }
     this.db.exec('PRAGMA synchronous=NORMAL');
     this.db.exec('PRAGMA temp_store=MEMORY');
     this.db.exec('PRAGMA wal_autocheckpoint=1000');
     this.db.exec('PRAGMA journal_size_limit=67108864');
-    this.db.exec(`PRAGMA busy_timeout=${Math.max(1000, Number(opts.busyTimeoutMs || 5000))}`);
     this.db.exec('PRAGMA foreign_keys=ON');
     this.init();
     this.migrateV2();

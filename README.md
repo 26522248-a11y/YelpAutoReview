@@ -23,12 +23,14 @@ agent/
   src/cli/        parse args, commands, context, output
   src/engines/    execute.js, runner.js, observer.js, daemonEngine.js
   src/state/      bridge.js (SQLite 4 bảng), proxies.js, seed.js, legacy.js, importDone.js
-  src/adapters/   yelp.js (wire format + browser flow)
-  src/browser/    loginfarm.js, http.js, cookies.js, tunnel/ (CDP, login, proxy tunnel)
-  src/core/       config, errors, forensics, geo, log, logger, lock, schema, util
-  src/ops/        hygiene.js (Chrome/cache/log), chrome, control, daemon, maintenance
-  src/net/        pool.js (keep-alive H2/TLS), fingerprint, exitGeo, proxyUrl
-  test/           agent.test.js (offline, không mạng/Chrome thật)
+  src/adapters/   yelp.js (YelpAdapter), yelp/gql.js (wire format), yelp/dom.js (DOM helpers)
+  src/browser/    loginfarm.js, http.js, cookies.js (CDP + login; tunnel qua net/pool)
+  src/core/       config, errors, forensics, geo, log, logger, lock, redact, schema, util
+  src/ops/        hygiene.js (killTree + ProfilePolicy + cache), chrome, control, daemon
+  src/net/        pool.js (keep-alive H2/TLS + openTunnel), fingerprint, exitGeo, proxyUrl
+  test/           helpers.js + bridge/observer/policy-seed/execute-runner/adapter-yelp/
+                  cli-ops/integration .test.js (offline; integration dùng loopback 127.0.0.1)
+tools/            bridge-archive.js, staging-smoke.js (chạy tay sau staging, KHÔNG trong npm test)
 config.yaml       cấu hình duy nhất (strict schema)
 _local/           dữ liệu/proxy/archive (gitignored, không commit)
 ```
@@ -81,8 +83,13 @@ Không commit `agent/data/`, `_local/`, cookie/token hoặc bất kỳ file prox
 ## Test
 
 ```powershell
-npm test          # offline, DB tạm, mock adapter
+npm test          # offline suites + loopback/WAL/signal integration, DB tạm
+node tools/staging-smoke.js --confirm-live --data <tempDir> --accounts <file> --proxy-file <file> --alias <A>
 ```
+
+`staging-smoke.js` chỉ chạy tay sau T+3 trên môi trường staging thật: nó mở 1 Chrome qua
+exit observer để kiểm tra đăng nhập + đọc trang `/biz/<alias>` rồi đóng sạch, **tuyệt đối
+không bấm Post** và không ghi vào DB thật.
 
 ## Lịch sử
 
