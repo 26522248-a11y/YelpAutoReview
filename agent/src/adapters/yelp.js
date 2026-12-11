@@ -657,6 +657,49 @@ class YelpAdapter {
       }
       if (attempt.accepted) break;
     }
+    // Some Yelp builds render the stars as a radio group whose React state only
+    // updates from a synthetic DOM event (a raw CDP mouse click can set the DOM
+    // checked flag without firing the handler). Fall back to dispatching the
+    // full pointer/mouse/click sequence on the label, then input/change.
+    if (!attempt.accepted) {
+      const fallbackJs = `(() => {
+        const inputs = [...document.querySelectorAll('input[type="radio"]')].filter(i => /^rating-/.test(i.name || ''));
+        const el = inputs.find(i => Number(i.value) === ${want});
+        if (!el) return JSON.stringify({ ok: false });
+        const id = el.id || '';
+        const label = (id && document.querySelector('label[for="' + id + '"]')) || el.closest('label') || el.closest('li');
+        const fire = (n, type, Ctor) => { try { n.dispatchEvent(new Ctor(type, { bubbles: true, cancelable: true, view: window, button: 0 })); } catch (e) {} };
+        for (const n of [label, el.closest('li'), el]) {
+          if (!n) continue;
+          fire(n, 'pointerdown', PointerEvent);
+          fire(n, 'mousedown', MouseEvent);
+          fire(n, 'pointerup', PointerEvent);
+          fire(n, 'mouseup', MouseEvent);
+          try { n.click(); } catch (e) {}
+        }
+        el.checked = true;
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return JSON.stringify({ ok: true, checked: !!el.checked });
+      })()`;
+      await B.ev(lane, fallbackJs).catch(() => null);
+      await sleep(300);
+      const after = await readJson(verifyJs);
+      attempt.checkedAfter = !!(after && after.checked);
+      attempt.ariaChecked = (after && after.ariaChecked) || '';
+      attempt.ratingTextAfter = (after && after.ratingTextAfter) || '';
+      const selected = attempt.checkedAfter || attempt.ariaChecked === 'true';
+      if (attempt.ratingTextBefore) {
+        const labelChanged = !!attempt.ratingTextAfter
+          && attempt.ratingTextAfter !== attempt.ratingTextBefore
+          && !/select your rating/i.test(attempt.ratingTextAfter);
+        attempt.accepted = selected && labelChanged;
+        if (attempt.accepted) attempt.acceptedBy = 'dom-dispatch+label';
+      } else {
+        attempt.accepted = selected;
+        if (attempt.accepted) attempt.acceptedBy = 'dom-dispatch';
+      }
+    }
     return { matched: true, count: before.count, value: want, selected: attempt.accepted, attempt };
   }
 

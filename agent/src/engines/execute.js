@@ -135,7 +135,10 @@ class ExecuteEngine {
     if (state && typeof this.proxies.pickSameGeo === 'function') {
       const px = this.proxies.pickSameGeo({ state, country: 'us', excludeKey: current && current.key });
       if (px) {
-        if (this.exitGeo) {
+        // The username already proves country/state/city. Geo-IP lookup is only
+        // a second opinion: when disabled (or rate-limited) trust the token
+        // rather than parking the account as needs_email.
+        if (this.exitGeo && (!this.cfg.recon || this.cfg.recon.verifyExitGeoOnRotate !== false)) {
           const ok = await this.exitGeo.verify(px, { state: metro.state, tz: acc.tz });
           this.log.info('login_link_exit_geo', { account: acc.email, exit: px.key, ok });
           if (!ok) return null;

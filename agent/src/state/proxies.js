@@ -89,12 +89,15 @@ function parseProxyGeo(px) {
   const u = String((px && px.u) || '');
   if (!u) return null;
   const country = (u.match(/(?:^|-)country-([a-z]{2})(?=-|$)/i) || [])[1];
-  const state = (u.match(/(?:^|-)state-([a-z][a-z_]*?)(?=-asn-|-session-|-lifetime-|$)/i) || [])[1];
+  // state may be followed by -asn-, -city-, -session- or -lifetime-.
+  const state = (u.match(/(?:^|-)state-([a-z][a-z_]*?)(?=-asn-|-city-|-session-|-lifetime-|$)/i) || [])[1];
+  const city = (u.match(/(?:^|-)city-([a-z][a-z_-]*?)(?=-asn-|-session-|-lifetime-|$)/i) || [])[1];
   const session = (u.match(/(?:^|-)session-([A-Za-z0-9]+)/i) || [])[1];
   if (!country && !state) return null;
   return {
     country: country ? country.toLowerCase() : null,
     state: state ? state.toLowerCase().replace(/_/g, ' ') : null,
+    city: city ? city.toLowerCase().replace(/[-_]/g, ' ') : null,
     session: session || null,
   };
 }

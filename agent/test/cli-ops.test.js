@@ -752,3 +752,15 @@ test('ProfilePolicy keeps persistent session state and deletes only throwaway di
   assert.equal(fs.existsSync(farm), false);
 });
 
+
+test('parseProxyGeo understands state/city/session gateway usernames', () => {
+  const { parseProxyGeo } = require('../src/state/proxies');
+  const g = parseProxyGeo({ u: 'u-country-us-state-virginia-city-norfolk-session-abc123-lifetime-30' });
+  assert.equal(g.country, 'us');
+  assert.equal(g.state, 'virginia');
+  assert.equal(g.city, 'norfolk');
+  assert.equal(g.session, 'abc123');
+  const h = parseProxyGeo({ u: 'u-country-us-state-new_york-session-x-lifetime-30' });
+  assert.equal(h.state, 'new york');
+  assert.equal(h.city, null);
+});
