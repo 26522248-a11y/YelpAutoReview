@@ -325,39 +325,39 @@ class ReconEngine {
         throw new AppError(CODES.ACCOUNT_BANNED, `login rejected: ${st}`);
       }
       if (st === 'link') {
-        // A magic link is an exit-reputation signal, not an account verdict: the
-        // password path was closed on a dirty IP. Chase a fresh exit in the same
-        // metro and retry. The budget is per account (link_attempts) so a new
-        // item cannot reset it and an item hitting reconMax cannot wedge the
-        // account in `valid`. Only a spent budget marks needs_email.
+        // A magic link is an exit-reputation signal, not an account state. We
+        // never write `needs_email` here: the item simply stays retryable and
+        // chases another exit after the backoff. The counter is per account so a
+        // new item cannot reset it; after `linkMaxAttempts` the budget renews
+        // with a longer park instead of turning into a terminal verdict.
         const maxLink = Math.max(1, Number(this.cfg.recon.linkMaxAttempts) || 1);
-        const seen = typeof this.bridge.recordLinkAttempt === 'function'
+        let seen = typeof this.bridge.recordLinkAttempt === 'function'
           ? this.bridge.recordLinkAttempt(acc.email)
-          : maxLink; // no counter available: keep the conservative stop
-        if (seen < maxLink) {
-          const next = await this._rotateLoginExit(acc, proxy);
-          if (next) {
-            this.log.warn('login_link_rotate', {
-              account: acc.email, seen, maxLink,
-              from: proxy && proxy.key, to: next.key,
-            });
-            throw new AppError(CODES.LINK_ROTATE_RETRY, `magic link on a dirty exit; rotated within metro and will retry (${seen}/${maxLink})`, {
-              hint: 'The item parks on the link retry backoff; no action needed unless it repeats.',
-              rotated: true, retryAfterMs: this._linkRetryDelay(),
-            });
-          }
-          this.log.warn('login_link_no_exit', { account: acc.email, seen, maxLink, metro: acc.metro || acc.city || null });
+          : 1;
+        if (seen >= maxLink) {
+          try { this.bridge.clearLinkAttempts(acc.email); } catch (e) { /* best effort */ }
+          this.log.warn('login_link_budget_renew', { account: acc.email, seen, maxLink });
+          seen = 0;
+          throw new AppError(CODES.LINK_ROTATE_RETRY, `magic link persists after ${maxLink} exits; budget renewed and item parked`, {
+            hint: 'No account state is written; the item retries on the next scheduled pass.',
+            retryAfterMs: this._linkRetryDelay() * 3,
+          });
         }
-        // Budget spent (or no same-metro exit to try): mark the account and stop.
-        this.bridge.upsertAccount({ email: acc.email, state: 'needs_email', session: null });
-        try { this.bridge.touchAccountAction(acc.email); } catch (e) { /* best effort */ }
-        this.log.warn('ato_guard_stop', {
-          account: acc.email, reason: 'magic_link', proxy: proxy && proxy.key, noProxyRotation: true,
-          seen, maxLink,
-        });
-        throw new AppError(CODES.NEEDS_EMAIL, 'login requires an email magic link on every exit; account marked needs_email', {
-          hint: 'Confirm the email manually, or raise recon.linkMaxAttempts, then retry-dead --code NEEDS_EMAIL.',
-          noProxyRotation: true,
+        const next = await this._rotateLoginExit(acc, proxy);
+        if (next) {
+          this.log.warn('login_link_rotate', {
+            account: acc.email, seen, maxLink,
+            from: proxy && proxy.key, to: next.key,
+          });
+          throw new AppError(CODES.LINK_ROTATE_RETRY, `magic link on a dirty exit; rotated within metro and will retry (${seen}/${maxLink})`, {
+            hint: 'The item parks on the link retry backoff; no action needed.',
+            rotated: true, retryAfterMs: this._linkRetryDelay(),
+          });
+        }
+        this.log.warn('login_link_no_exit', { account: acc.email, seen, maxLink, metro: acc.metro || acc.city || null });
+        throw new AppError(CODES.LINK_ROTATE_RETRY, 'magic link; no verifiable same-metro exit is available right now', {
+          hint: 'The item parks and retries later; the account stays valid.',
+          retryAfterMs: this._linkRetryDelay(),
         });
       }
       if (st === 'tokfail' || st === 'noise' || st === 'block') {
@@ -494,7 +494,9 @@ class ReconEngine {
         if (drift || permanent) {
           this.bridge.failRecon(item.id, { code: info.code, message: info.message, quarantine: true });
         } else {
-          const next = now() + (linkRetry ? this._linkRetryDelay() : backoffMs(attempts, 800, 30000));
+          const requested = Number(e.meta && e.meta.retryAfterMs) || 0;
+          const wait = linkRetry ? Math.max(requested, this._linkRetryDelay()) : backoffMs(attempts, 800, 30000);
+          const next = now() + wait;
           this.bridge.failRecon(item.id, { code: info.code, message: info.message, nextRunAt: next });
         }
       } catch (e2) {

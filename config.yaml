@@ -39,7 +39,7 @@ agent:
     proxyTtlSec: 1800
     defaultTz: null                 # no implicit fallback; account city decides
     actionWatermark: 4              # stop recon when action backlog >= this
-    linkMaxAttempts: 2              # magic link = dirty exit: rotate IP up to 2 tries, then needs_email
+    linkMaxAttempts: 10             # magic link = dirty exit: rotate up to 10 tries, then renew budget (never a state)
     linkRotateMs: 600000            # 10 min backoff between magic-link exit rotations; never trips breaker:recon
     verifyExitGeoOnRotate: true     # pool without -state- token: geo-IP check before pinning a rotated exit
   action:

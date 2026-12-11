@@ -584,7 +584,7 @@ test('same account cannot be claimed by two workers at once', () => {
   }
 });
 
-test('a magic link rotates within the metro on a long backoff, then needs_email', async () => {
+test('a magic link rotates within the metro, renews its budget, never stops the account', async () => {
   const { ReconEngine } = require('../src/engines/recon');
   const { ProxyPool, parseProxies, parseProxyGeo } = require('../src/state/proxies');
   const dir = tmpDir('link-rotate');
@@ -645,9 +645,12 @@ test('a magic link rotates within the metro on a long backoff, then needs_email'
     assert.equal(parseProxyGeo(proxies.byId(acc1.sticky_proxy_id)).session, 'bbb');
 
     const second = await runTick();
-    assert.equal(second.res.code, 'NEEDS_EMAIL', 'budget spent -> stop instead of spinning');
-    assert.equal(bridge.getAccount('rotate@example.com').state, 'needs_email');
-    assert.equal(bridge.getAccount('rotate@example.com').link_attempts, 2);
+    assert.equal(second.res.code, 'LINK_ROTATE_RETRY', 'budget renews instead of becoming a state');
+    assert.equal(second.res.state, 'RECON_FAILED');
+    const acc2 = bridge.getAccount('rotate@example.com');
+    assert.equal(acc2.state, 'valid', 'magic link never writes needs_email');
+    assert.equal(acc2.link_attempts, 0, 'the budget renews after linkMaxAttempts');
+    assert.ok(Number(second.row.next_run_at) - Date.now() >= 900000 * 3 - 2000, 'renewal parks for 3x the backoff');
     assert.deepEqual(seen, [pinned0, proxies.items[1].key], 'each retry logs in on the exit it was pinned to');
   } finally { bridge.close(); }
 });
@@ -690,14 +693,15 @@ test('a new item cannot reset the account magic-link budget', async () => {
 
     bridge.seedItems([{ account: 'budget@example.com', target: 'biz-b', payload: { alias: 'biz-b', rating: 5, text } }]);
     const second = await engine.tick('w');
-    assert.equal(second.code, 'NEEDS_EMAIL', 'a fresh item must not grant a fresh budget');
-    assert.equal(bridge.get(second.id).state, 'QUARANTINE');
+    assert.equal(second.code, 'LINK_ROTATE_RETRY', 'a fresh item must not grant a fresh budget');
+    assert.equal(bridge.get(second.id).state, 'RECON_FAILED');
     assert.equal(bridge.get(first.id).state, 'RECON_FAILED', 'the first item is not sacrificed either');
-    assert.equal(bridge.getAccount('budget@example.com').state, 'needs_email', 'the account can never stay stuck in valid');
+    assert.equal(bridge.getAccount('budget@example.com').state, 'valid', 'magic link never becomes account state');
+    assert.equal(bridge.getAccount('budget@example.com').link_attempts, 0, 'the counter renews');
   } finally { bridge.close(); }
 });
 
-test('a magic link stops when no same-metro exit can be proven', async () => {
+test('a magic link parks as retryable when no same-metro exit can be proven', async () => {
   const { ReconEngine } = require('../src/engines/recon');
   const cases = [
     { label: 'explicit-static', byId: id => ({ key: String(id), host: '10.0.0.1', port: 9000, kind: 'http', u: 'u', explicit: true }), pick: () => ({ key: 'px-1', host: '10.0.0.1', port: 9000, kind: 'http', u: 's-1-city-norfolk' }) },
@@ -729,9 +733,10 @@ test('a magic link stops when no same-metro exit can be proven', async () => {
         offline: false, keepBrowser: false, browserSessions: new Map(),
       });
       const res = await engine.tick('w');
-      assert.equal(res.code, 'NEEDS_EMAIL', `${c.label}: never rotate without a metro guarantee`);
+      assert.equal(res.code, 'LINK_ROTATE_RETRY', `${c.label}: never rotate without a metro guarantee`);
+      assert.equal(res.state, 'RECON_FAILED', `${c.label}: the item stays retryable`);
       const acc = bridge.getAccount('nometro@example.com');
-      assert.equal(acc.state, 'needs_email');
+      assert.equal(acc.state, 'valid', `${c.label}: magic link is never an account state`);
       assert.equal(acc.sticky_proxy_id, 'px-0', `${c.label}: no unverifiable re-pin`);
     } finally { bridge.close(); }
   }
@@ -842,29 +847,21 @@ test('retry-dead is the explicit unlock for a needs_email account', () => {
   } finally { bridge.close(); }
 });
 
-test('magic links mark the account needs_email and quarantine the item', async () => {
+test('magic links never become an account state or quarantine the item', () => {
   const dir = tmpDir('linkcap');
   seed(dir, 1);
-  // The cap is operational config (agent.recon.linkMaxAttempts): read it instead
-  // of hardcoding a number, so tuning the exit-rotation budget does not break CI.
-  const maxAttempts = Math.max(1, Number(loadConfig({ dataDir: dir }).recon.linkMaxAttempts) || 2);
-  let status = null;
-  let quarantined = 0;
-  for (let i = 0; i < maxAttempts + 2 && !quarantined; i++) {
+  for (let i = 1; i <= 3; i++) {
     const run = runCli(['recon', '--offline', '--limit', '1', '--data', dir, '--json'], { env: { AGENT_MOCK_LINK: '1' } });
-    status = runCli(['status', '--data', dir, '--json']);
-    quarantined = status.json.data.counts.QUARANTINE;
-    if (!quarantined) {
-      assert.equal(status.json.data.counts.RECON_FAILED, 1);
-      await new Promise(resolve => setTimeout(resolve, 8000));
-    }
-  }
-  assert.equal(quarantined, 1, 'item must be quarantined once the link cap is reached');
-  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
-  try {
-    assert.equal(bridge.getAccount('user1@example.com').state, 'needs_email');
-  } finally {
-    bridge.close();
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    const status = runCli(['status', '--data', dir, '--json']);
+    assert.equal(status.json.data.counts.RECON_FAILED, 1, 'the item stays retryable');
+    assert.equal(status.json.data.counts.QUARANTINE, 0, 'magic link must never quarantine');
+    const b = new Bridge(path.join(dir, 'bridge.db'), {});
+    try {
+      b.db.prepare('UPDATE items SET next_run_at=0').run();
+      assert.equal(b.getAccount('user1@example.com').state, 'valid', 'magic link is not an account state');
+      assert.equal(b.getAccount('user1@example.com').link_attempts, i);
+    } finally { b.close(); }
   }
 });
 
@@ -2206,10 +2203,11 @@ test('magic-link rotation verifies exit geo for a country-only pool', async () =
         assert.equal(acc.sticky_proxy_id, 'px1', 'verified exit is pinned');
         assert.equal(acc.state, 'valid');
       } else {
-        assert.equal(res.code, 'NEEDS_EMAIL');
+        assert.equal(res.code, 'LINK_ROTATE_RETRY');
+        assert.equal(res.state, 'RECON_FAILED');
         assert.equal(verified, 1);
+        assert.equal(acc.state, 'valid', 'an unverified exit never becomes needs_email');
         assert.equal(acc.sticky_proxy_id, 'px0', 'unverified exit is never pinned');
-        assert.equal(acc.state, 'needs_email');
       }
     } finally { bridge.close(); }
   };
@@ -3406,7 +3404,7 @@ test('a review_share redirect with a foreign biz still fails loud', () => {
   assert.equal(err.meta.submitAttempt.navigatedTo, submitAttempt.navigatedTo);
 });
 
-test('magic-link stops on the pinned exit when no alternate exit exists', async () => {
+test('magic-link parks on the pinned exit without changing account state', async () => {
   const { ReconEngine } = require('../src/engines/recon');
   const dir = tmpDir('ato-guard');
   const cfg = loadConfig({ dataDir: dir });
@@ -3438,11 +3436,12 @@ test('magic-link stops on the pinned exit when no alternate exit exists', async 
       offline: true, keepBrowser: false, browserSessions: new Map(),
     });
     const res = await engine.tick('w');
-    assert.equal(res.code, 'NEEDS_EMAIL');
+    assert.equal(res.code, 'LINK_ROTATE_RETRY');
+    assert.equal(res.state, 'RECON_FAILED');
     assert.equal(calls, 1, 'must not retry the login on another exit');
     const acc = bridge.getAccount('ato@example.com');
-    assert.equal(acc.state, 'needs_email');
-    assert.ok(Number(acc.last_action_at || 0) > 0, 'a cooldown must be recorded on the pinned account');
+    assert.equal(acc.state, 'valid', 'magic link is not an account state');
+    assert.equal(Number(acc.link_attempts), 1);
   } finally { bridge.close(); }
 });
 
