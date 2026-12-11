@@ -98,12 +98,6 @@ class Bridge {
         priority INTEGER NOT NULL DEFAULT 0,
         attempts INTEGER NOT NULL DEFAULT 0,
         mutated INTEGER NOT NULL DEFAULT 0,
-        attempts_recon INTEGER NOT NULL DEFAULT 0,
-        attempts_action INTEGER NOT NULL DEFAULT 0,
-        lease_owner TEXT,
-        lease_until INTEGER,
-        lease_until_mono INTEGER,
-        lease_boot_id TEXT,
         next_run_at INTEGER NOT NULL DEFAULT 0,
         payload_json TEXT,
         session_json TEXT,
@@ -222,6 +216,19 @@ class Bridge {
     this._addColumn('targets', 'enriched_at', 'INTEGER');
     for (const [from, to] of Object.entries(LEGACY_STATE_MAP)) {
       this.db.prepare('UPDATE items SET state=? WHERE state=?').run(to, from);
+    }
+    // Lease clocks and the old hand-off markers are gone. Drop the indexes that
+    // reference them first, then the columns (best effort on very old SQLite).
+    try {
+      this.db.exec(`
+        DROP INDEX IF EXISTS idx_items_lease;
+        DROP INDEX IF EXISTS idx_items_lease_mono;
+        DROP INDEX IF EXISTS idx_items_account_lock;
+      `);
+    } catch (e) { /* index may not exist */ }
+    for (const col of ['lease_owner', 'lease_until', 'lease_until_mono', 'lease_boot_id']) {
+      if (!this._hasColumn('items', col)) continue;
+      try { this.db.exec(`ALTER TABLE items DROP COLUMN ${col}`); } catch (e) { /* keep for a legacy DB */ }
     }
     this.db.exec('PRAGMA user_version=7');
   }

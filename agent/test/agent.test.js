@@ -181,6 +181,10 @@ test('bridge: idempotent seed, exclusive claim, completion, reset', () => {
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
   try {
     assert.equal(bridge.schemaVersion(), 8);
+    const cols = bridge.db.prepare('PRAGMA table_info(items)').all().map(r => r.name);
+    for (const gone of ['lease_owner', 'lease_until', 'lease_until_mono', 'lease_boot_id']) {
+      assert.ok(!cols.includes(gone), `${gone} must be gone`);
+    }
     const items = [{ account: 'a@b.c', target: 'biz-1', payload: { text: TEXT } }];
     assert.deepEqual(bridge.seedItems(items), { added: 1, skipped: 0 });
     assert.deepEqual(bridge.seedItems(items), { added: 0, skipped: 1 });

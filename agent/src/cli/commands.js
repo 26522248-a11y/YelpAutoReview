@@ -231,7 +231,10 @@ async function cmdSeed(ctx) {
   let observer = null;
   if (autoEnrich) {
     const { Observer } = require('../engines/observer');
-    observer = new Observer({ cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log });
+    observer = new Observer({
+      cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log,
+      allowSharedGateway: !!f.allowSharedGateway,
+    });
   }
   const seeder = new Seeder({ cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log, observer });
   const enrich = await seeder.autoEnrich({
