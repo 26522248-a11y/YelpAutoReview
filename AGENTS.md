@@ -89,11 +89,12 @@ Nếu bước 1–3 lỗi: **dừng**, đọc `error.hint` + snapshot, sửa tay
 | `node agent/bin/alert.js` | hook cảnh báo cục bộ | ghi `ALERT.json` + beep Windows |
 | `node agent/bin/cli.js pause --reason "..."` / `resume` | dừng/tiếp | ghi khoá `PAUSED` trong bảng kv; worker đọc trước mỗi claim |
 | `node agent/bin/cli.js observe --verify --json` | chấm cohort đến hạn (ẩn danh) | đọc `observer_checks` |
+| `node agent/bin/cli.js observe --report --json` | tỷ lệ sống sót theo cohort/tag | read-only, không gọi mạng |
 | `node agent/bin/cli.js observe --enrich --alias <alias> --json` | enrich target | cần pool observer riêng |
 | `node agent/bin/daemon.js` | worker 24/7 | 1 SQLite, 1 vòng tuần tự |
 | `node agent/bin/cli.js health --json` | health daemon | fallback SQLite nếu daemon tắt |
 | `node agent/bin/soak.js --json --hours 24` | telemetry 24h | PASS/FAIL: RSS trend, lag <100ms, WAL drain |
-| `npm test` | 119 test offline | phải xanh trước khi commit |
+| `npm test` | 120 test offline | phải xanh trước khi commit |
 
 Flags chung: `--json --offline --data DIR --proxies FILE --config FILE --timeout-ms N --force-lock --allow-concurrent`.
 `--offline` dùng mock adapter, không mạng/Chrome — dùng để test logic.

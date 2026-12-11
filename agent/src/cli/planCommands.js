@@ -340,6 +340,21 @@ function cmdGuard(ctx) {
 
 function cmdObserve(ctx) {
   const f = ctx.args.flags;
+  if (f.report) {
+    const report = ctx.bridge.observerReport({ limit: f.limit || 20 });
+    return ok({
+      total: report.total,
+      checked: report.checked,
+      pending: report.pending,
+      due: report.due,
+      unknown: report.unknown,
+      overallSurvivalPct: report.overallSurvivalPct,
+      cohorts: report.byCohort.length,
+    }, report, [
+      'node agent/bin/cli.js observe --verify --limit 10 --json',
+      'node agent/bin/cli.js status --json',
+    ]);
+  }
   const obs = new Observer({ cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log });
   try {
     if (f.enrich) {

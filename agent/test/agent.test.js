@@ -2159,6 +2159,54 @@ test('observer cohort stays pending when the feed cannot be read', async () => {
   } finally { bridge.close(); }
 });
 
+test('observer report computes survival by cohort and excludes unknown', () => {
+  const dir = tmpDir('observer-report');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.scheduleObserverChecks('item-1', 'biz-a', 'E1', [1, 3], 'tagA');
+    bridge.scheduleObserverChecks('item-2', 'biz-b', 'E2', [1], 'tagA');
+    bridge.scheduleObserverChecks('item-3', 'biz-c', 'E3', [1], 'tagB');
+    bridge.db.prepare('UPDATE observer_checks SET due_at=0').run();
+    const rows = bridge.db.prepare('SELECT id, review_encid, cohort_day FROM observer_checks ORDER BY id').all();
+    const row = (encid, day) => rows.find(r => r.review_encid === encid && Number(r.cohort_day) === day);
+    bridge.completeObserverCheck(row('E1', 1).id, { bucket: 'recommended' });
+    bridge.completeObserverCheck(row('E1', 3).id, { bucket: 'removed' });
+    bridge.completeObserverCheck(row('E2', 1).id, { bucket: 'notRecommended' });
+    bridge.completeObserverCheck(row('E3', 1).id, { bucket: 'unknown' });
+
+    const report = bridge.observerReport({ limit: 10 });
+    assert.equal(report.total, 4);
+    assert.equal(report.checked, 4);
+    assert.equal(report.unknown, 1);
+    assert.equal(report.overallSurvivalPct, 0, 'latest E1 is removed, E2 is notRecommended; unknown excluded');
+    assert.equal(report.resolvedReviews, 2);
+    const day1 = report.byCohort.find(c => c.cohortDay === 1);
+    assert.equal(day1.total, 3);
+    assert.equal(day1.buckets.recommended, 1);
+    assert.equal(day1.buckets.notRecommended, 1);
+    assert.equal(day1.buckets.unknown, 1);
+    assert.equal(day1.survivalPct, 50);
+    const day3 = report.byCohort.find(c => c.cohortDay === 3);
+    assert.equal(day3.survivalPct, 0);
+    assert.ok(report.alerts.includes('unknown_buckets:1'));
+    assert.equal(report.reviews.find(r => r.encid === 'E1').status, 'removed');
+    assert.equal(report.reviews.find(r => r.encid === 'E2').status, 'notRecommended');
+
+    const cli = runCli(['observe', '--report', '--data', dir, '--json']);
+    assert.equal(cli.status, 0, cli.stdout + cli.stderr);
+    assert.equal(cli.json.data.overallSurvivalPct, 0);
+    assert.equal(cli.json.summary.cohorts, 2);
+
+    bridge.scheduleObserverChecks('item-4', 'biz-d', 'E4', [1], 'browser|leak@example.com');
+    bridge.db.prepare("UPDATE observer_checks SET due_at=0 WHERE review_encid='E4'").run();
+    const leakRow = bridge.db.prepare("SELECT id FROM observer_checks WHERE review_encid='E4'").get();
+    bridge.completeObserverCheck(leakRow.id, { bucket: 'recommended' });
+    const leak = bridge.observerReport({ limit: 10 });
+    assert.ok(!JSON.stringify(leak.byConfigTag).includes('@'), 'config_tag must not echo an email');
+    assert.ok(JSON.stringify(leak.byConfigTag).includes('<redacted>'));
+  } finally { bridge.close(); }
+});
+
 test('review form selectors are explicit (radio rating, post-button, editor check)', () => {
   const src = fs.readFileSync(path.join(ROOT, 'agent', 'src', 'adapters', 'yelp.js'), 'utf8');
   assert.ok(/radio/.test(src), 'rating must use the radio group');

@@ -1325,6 +1325,140 @@ class Bridge {
     return { total: Object.values(byBucket).reduce((a, b) => a + b, 0), byBucket, pending: Number(pending.n || 0), due: Number(due.n || 0) };
   }
 
+  // Survival report over the observer queue. Read-only: it never verifies a
+  // bucket and never touches the posting account. `unknown` is shown but
+  // excluded from survival because it is a failed read, not a lost review.
+  observerReport(opts = {}) {
+    const at = Number(opts.at) || now();
+    const limit = Math.max(1, Math.min(500, Number(opts.limit) || 20));
+    const rows = this.db.prepare('SELECT * FROM observer_checks ORDER BY due_at ASC').all();
+    const known = new Set(['recommended', 'notRecommended', 'removed', 'not_found']);
+    // Legacy rows used the account email inside config_tag. The report must
+    // never echo it; new schedules already use `browser|v1-anti-filter`.
+    const safeTag = value => String(value || 'untagged')
+      .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, '<redacted>');
+    const blank = day => ({
+      cohortDay: day == null ? null : Number(day), total: 0, checked: 0, pending: 0, due: 0,
+      unknown: 0, buckets: {}, survivalPct: null,
+    });
+    const byCohort = new Map();
+    const byTag = new Map();
+    const reviews = new Map();
+    let checked = 0;
+    let pending = 0;
+    let due = 0;
+    let unknown = 0;
+    let overdue = 0;
+
+    for (const row of rows) {
+      const day = Number(row.cohort_day);
+      const bucket = row.checked_at == null ? null : String(row.bucket || 'unknown');
+      const isChecked = row.checked_at != null;
+      const isDue = !isChecked && Number(row.due_at) <= at;
+      const tag = safeTag(row.config_tag);
+      if (!byCohort.has(day)) byCohort.set(day, blank(day));
+      if (!byTag.has(tag)) byTag.set(tag, { ...blank(null), configTag: tag });
+      for (const group of [byCohort.get(day), byTag.get(tag)]) {
+        group.total++;
+        if (isChecked) {
+          group.checked++;
+          group.buckets[bucket] = (group.buckets[bucket] || 0) + 1;
+          if (!known.has(bucket)) group.unknown++;
+        } else if (isDue) {
+          group.due++;
+        } else {
+          group.pending++;
+        }
+      }
+      if (isChecked) checked++;
+      else if (isDue) due++;
+      else pending++;
+      if (isChecked && !known.has(bucket)) unknown++;
+      if (!isChecked && isDue && Number(row.due_at) < at - 24 * 3600e3) overdue++;
+
+      const key = String(row.review_encid || `${row.item_id}:${day}`);
+      if (!reviews.has(key)) {
+        reviews.set(key, {
+          encid: row.review_encid || null,
+          itemId: row.item_id || null,
+          alias: row.business_alias || null,
+          configTag: tag,
+          cohorts: [],
+          latestBucket: null,
+          latestCohort: null,
+        });
+      }
+      const review = reviews.get(key);
+      review.cohorts.push({
+        cohortDay: day,
+        state: isChecked ? bucket : (isDue ? 'due' : 'pending'),
+        bucket,
+        dueAt: Number(row.due_at) || null,
+        checkedAt: Number(row.checked_at) || null,
+      });
+      if (isChecked && (review.latestCohort == null || day > review.latestCohort)) {
+        review.latestCohort = day;
+        review.latestBucket = bucket;
+      }
+    }
+
+    const pct = (group) => {
+      const resolved = Object.entries(group.buckets)
+        .filter(([b]) => known.has(b))
+        .reduce((sum, [, n]) => sum + Number(n), 0);
+      const survived = Number(group.buckets.recommended || 0);
+      return resolved ? Math.round((survived / resolved) * 1000) / 10 : null;
+    };
+    const cohorts = [...byCohort.values()].sort((a, b) => a.cohortDay - b.cohortDay);
+    const tags = [...byTag.values()].sort((a, b) => b.total - a.total);
+    for (const group of cohorts.concat(tags)) group.survivalPct = pct(group);
+
+    const list = [...reviews.values()].map(r => {
+      const knownCohorts = r.cohorts.filter(c => c.checkedAt);
+      const latest = knownCohorts.sort((a, b) => b.cohortDay - a.cohortDay)[0] || null;
+      const status = latest ? latest.bucket : (r.cohorts.some(c => c.state === 'due') ? 'due' : 'pending');
+      return {
+        encid: r.encid,
+        itemId: r.itemId,
+        alias: r.alias,
+        configTag: r.configTag,
+        status,
+        latestCohort: latest ? latest.cohortDay : null,
+        cohorts: r.cohorts.sort((a, b) => a.cohortDay - b.cohortDay),
+      };
+    }).sort((a, b) => {
+      const atA = Math.max(...a.cohorts.map(c => c.checkedAt || c.dueAt || 0));
+      const atB = Math.max(...b.cohorts.map(c => c.checkedAt || c.dueAt || 0));
+      return atB - atA;
+    });
+
+    const resolvedReviews = list.filter(r => known.has(String(r.status)));
+    const survivedReviews = resolvedReviews.filter(r => r.status === 'recommended').length;
+    const overallSurvivalPct = resolvedReviews.length
+      ? Math.round((survivedReviews / resolvedReviews.length) * 1000) / 10
+      : null;
+    const alerts = [];
+    if (due > 0) alerts.push(`due_checks:${due}`);
+    if (unknown > 0) alerts.push(`unknown_buckets:${unknown}`);
+    if (overdue > 0) alerts.push(`overdue_checks:${overdue}`);
+    if (checked > 0 && overallSurvivalPct == null) alerts.push('no_resolved_buckets');
+    return {
+      at: new Date(at).toISOString(),
+      total: rows.length,
+      checked,
+      pending,
+      due,
+      unknown,
+      overdue,
+      overallSurvivalPct,
+      resolvedReviews: resolvedReviews.length,
+      byCohort: cohorts,
+      byConfigTag: tags,
+      reviews: list.slice(0, limit),
+      alerts,
+    };
+  }
+
   // Pause is a row in kv, not a file: one writer, one source of truth, and a
   // worker that reads it before every claim cannot miss a toggle.
   setPaused(on, reason) {

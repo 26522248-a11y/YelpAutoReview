@@ -204,6 +204,7 @@ const COMMANDS = {
     flags: {
       enrich: { type: 'bool' },
       verify: { type: 'bool' },
+      report: { type: 'bool' },
       alias: { type: 'string' },
       limit: { type: 'int', min: 1, max: 500 },
       'dry-run': { type: 'bool' },
