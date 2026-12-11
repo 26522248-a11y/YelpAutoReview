@@ -68,6 +68,21 @@ node agent/bin/daemon.js
 `--dry-run` là plan-only: 0 Chrome, 0 mạng, 0 ghi DB, 0 lockfile. Mặc định mọi batch là
 `--limit 10`; `--all` phải chỉ định rõ.
 
+## Profile snapshot & Sheet
+
+Mỗi lần login, engine lưu tên/bạn bè/review/ảnh + home address vào `accounts`
+(`profile_json`, `home_address`). Sau khi job xong (Chrome đã đóng), `sheet.autoSync`
+đẩy các cột C/D/E/F/G/H + `Home address` lên Google Sheet; cookies KHÔNG bao giờ gửi lên.
+Sync thành công + `sheet.clearSessionAfterSync` → xoá `accounts.session_json` (giữ profile_dir).
+Secret sheet nằm ở `agent/data/sheet.json` (gitignored) hoặc env `SPREADSHEET_ID` /
+`GOOGLE_APPLICATION_CREDENTIALS`; `config.yaml` chỉ có `sheet.tab/autoSync/clearSessionAfterSync/configFile`.
+
+```powershell
+node agent/bin/cli.js profiles --json                     # xem snapshot
+node agent/bin/cli.js profiles --sync-sheet --json        # đẩy lên sheet
+node agent/bin/cli.js profiles --sync-sheet --append --json
+```
+
 ## Guard reconcile
 
 Mặc định bật: trước khi retry/mở lại form, `listMyReviews` phải chứng minh bài chưa lên.

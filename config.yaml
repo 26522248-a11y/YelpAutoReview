@@ -99,6 +99,12 @@ agent:
     port: 4789
     minFreeGb: 2.0
 
+  sheet:
+    tab: Tài khoản
+    autoSync: true                  # sync profile snapshot after the job, once Chrome is closed
+    clearSessionAfterSync: true     # drop accounts.session_json after a successful sheet write
+    configFile: agent/data/sheet.json   # gitignored: spreadsheetId + credentialsFile (or env)
+
   alerting:
     enabled: true                   # token/chat via env or agent/data/notify.json (gitignored)
     webhookEnv: AGENT_WEBHOOK_URL

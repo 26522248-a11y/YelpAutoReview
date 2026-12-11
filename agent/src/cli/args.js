@@ -111,6 +111,17 @@ const COMMANDS = {
     positional: 0,
     mutating: true,
   },
+  profiles: {
+    summary: 'account profile snapshots; --sync-sheet exports them (no cookies)',
+    flags: {
+      email: { type: 'string' },
+      'sync-sheet': { type: 'bool' },
+      'clear-session': { type: 'bool' },
+      append: { type: 'bool' },
+      limit: { type: 'int', min: 1, max: 10000 },
+    },
+    positional: 0,
+  },
   run: {
     summary: 'execute PENDING items, bounded by --limit (single engine)',
     flags: { ...LIMITS, rate: { type: 'float', min: 0.01, max: 20 }, guard: { type: 'bool' }, 'no-guard': { type: 'bool' } },

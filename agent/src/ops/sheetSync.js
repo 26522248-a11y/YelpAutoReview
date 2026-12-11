@@ -1,0 +1,240 @@
+'use strict';
+// Google Sheets export for account profile snapshots.
+//
+// Only non-secret profile data is written: name, class, reviews, photos,
+// friends, state and home address. Cookies (zss/ys) are NEVER sent to the sheet;
+// column K is never touched.
+//
+// Secrets live outside config.yaml (tracked): spreadsheetId + credentialsFile
+// come from agent/data/sheet.json (gitignored) or SPREADSHEET_ID /
+// GOOGLE_APPLICATION_CREDENTIALS env.
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const { now } = require('../core/util');
+
+const SCOPE = 'https://www.googleapis.com/auth/spreadsheets';
+const DEFAULT_TAB = 'Tài khoản';
+const API = 'https://sheets.googleapis.com/v4/spreadsheets';
+
+function readJson(file) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return null; }
+}
+
+function loadSheetConfig(cfg) {
+  const s = (cfg && cfg.sheet) || {};
+  const local = s.configFile ? readJson(s.configFile) : null;
+  return {
+    spreadsheetId: (local && local.spreadsheetId) || process.env.SPREADSHEET_ID || null,
+    credentialsFile: (local && local.credentialsFile) || process.env.GOOGLE_APPLICATION_CREDENTIALS || null,
+    tab: s.tab || DEFAULT_TAB,
+    autoSync: s.autoSync !== false,
+    clearSessionAfterSync: s.clearSessionAfterSync !== false,
+    configFile: s.configFile || null,
+  };
+}
+
+function b64url(buf) {
+  return Buffer.from(buf).toString('base64').replace(/=+$/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+async function getAccessToken(conf, fetchImpl = fetch) {
+  const creds = readJson(conf.credentialsFile);
+  if (!creds || !creds.client_email || !creds.private_key) {
+    throw new Error(`sheet credentials unreadable: ${conf.credentialsFile || '(unset)'}`);
+  }
+  const iat = Math.floor(Date.now() / 1000);
+  const tokenUri = creds.token_uri || 'https://oauth2.googleapis.com/token';
+  const header = b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const claim = b64url(JSON.stringify({ iss: creds.client_email, scope: SCOPE, aud: tokenUri, iat, exp: iat + 3600 }));
+  let sig = '';
+  try {
+    sig = crypto.createSign('RSA-SHA256').update(`${header}.${claim}`).sign(creds.private_key);
+  } catch (e) {
+    throw new Error(`sheet private key invalid: ${String(e.message || e).slice(0, 120)}`);
+  }
+  const body = new URLSearchParams({
+    grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+    assertion: `${header}.${claim}.${b64url(sig)}`,
+  });
+  const res = await fetchImpl(tokenUri, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+    signal: AbortSignal.timeout(7000),
+  });
+  if (!res.ok) throw new Error(`sheet token request failed: ${res.status}`);
+  const j = await res.json();
+  if (!j || !j.access_token) throw new Error('sheet token missing in response');
+  return j.access_token;
+}
+
+function columnLetter(index) {
+  let n = Number(index) + 1;
+  let out = '';
+  while (n > 0) {
+    const r = (n - 1) % 26;
+    out = String.fromCharCode(65 + r) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out;
+}
+
+async function sheetRequest({ token, spreadsheetId, pathname, method = 'GET', body, fetchImpl = fetch }) {
+  const res = await fetchImpl(`${API}/${spreadsheetId}${pathname}`, {
+    method,
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(7000),
+  });
+  if (!res.ok) {
+    let detail = '';
+    try { detail = (await res.text()).slice(0, 200); } catch (e) { /* ignore */ }
+    throw new Error(`sheets ${method} ${res.status} ${detail}`.trim());
+  }
+  return res.json();
+}
+
+function buildAddress(profile, account) {
+  if (account && account.home_address) return String(account.home_address);
+  if (!profile || !profile.location) return '';
+  const l = profile.location;
+  const parts = [];
+  if (l.city) parts.push(String(l.city));
+  const tail = [l.state, l.country].filter(Boolean).join(', ');
+  if (tail) parts.push(tail);
+  let addr = parts.join(', ');
+  if (l.zip) addr = addr ? `${addr} ${l.zip}` : String(l.zip);
+  return addr;
+}
+
+// Sync the given emails (or every account with a profile) into the sheet.
+// Returns { updated, skipped, appended, addressColumn, missing }.
+async function syncAccounts({ cfg, bridge, emails = null, append = false, log = null, fetchImpl = fetch, tokenProvider = null } = {}) {
+  const conf = loadSheetConfig(cfg);
+  if (!conf.spreadsheetId) throw new Error('sheet spreadsheetId is not configured (agent/data/sheet.json or SPREADSHEET_ID)');
+  if (!tokenProvider && (!conf.credentialsFile || !fs.existsSync(conf.credentialsFile))) {
+    throw new Error(`sheet credentials file not found: ${conf.credentialsFile || '(unset)'}`);
+  }
+  const token = tokenProvider ? await tokenProvider(conf) : await getAccessToken(conf, fetchImpl);
+  const tab = String(conf.tab || DEFAULT_TAB);
+  const q = `'${tab.replace(/'/g, "''")}'`;
+
+  const headerRes = await sheetRequest({ token, spreadsheetId: conf.spreadsheetId, pathname: `/values/${encodeURIComponent(`${q}!A1:Z1`)}`, fetchImpl });
+  const header = (headerRes.values && headerRes.values[0]) || [];
+
+  // Home-address column: reuse an existing header, otherwise the first empty
+  // column from L onward. Never overwrite a titled column.
+  let addrCol = header.findIndex(h => /home\s*address|địa chỉ/i.test(String(h || '')));
+  let headerWrite = null;
+  if (addrCol < 0) {
+    addrCol = 11; // L
+    while (addrCol < header.length && String(header[addrCol] || '').trim() !== '') addrCol++;
+    headerWrite = { col: addrCol, value: 'Home address' };
+  }
+  const addrLetter = columnLetter(addrCol);
+
+  const rowsRes = await sheetRequest({ token, spreadsheetId: conf.spreadsheetId, pathname: `/values/${encodeURIComponent(`${q}!A2:${addrLetter}`)}`, fetchImpl });
+  const rows = rowsRes.values || [];
+  const rowOf = new Map();
+  rows.forEach((r, i) => {
+    const email = String((r && r[0]) || '').trim().toLowerCase();
+    if (email) rowOf.set(email, i + 2);
+  });
+
+  const wanted = emails && emails.length
+    ? [...new Set(emails.map(e => String(e).trim()).filter(Boolean))]
+    : (bridge.db.prepare('SELECT email FROM accounts ORDER BY email').all().map(r => r.email));
+
+  const data = [];
+  const appendRows = [];
+  const missing = [];
+  const synced = [];
+  let updated = 0;
+  let skipped = 0;
+
+  for (const email of wanted) {
+    const key = email.toLowerCase();
+    const acc = bridge.getAccount(email);
+    if (!acc) { skipped++; missing.push(email); continue; }
+    const profile = acc.profile || null;
+    const name = profile && profile.name ? String(profile.name).trim() : '';
+    const reviews = profile && Number.isFinite(Number(profile.reviews)) ? Number(profile.reviews) : null;
+    const photos = profile && Number.isFinite(Number(profile.photos)) ? Number(profile.photos) : null;
+    const friends = profile && Number.isFinite(Number(profile.friends)) ? Number(profile.friends) : null;
+    const klass = acc.class ? String(acc.class) : '';
+    const state = acc.state ? String(acc.state) : '';
+    const addr = buildAddress(profile, acc);
+
+    const rowIndex = rowOf.get(key);
+    if (!rowIndex) {
+      if (!append) { skipped++; missing.push(email); continue; }
+      const row = [];
+      row[0] = email;
+      row[1] = acc.pass || '';
+      row[2] = name;
+      row[3] = klass;
+      row[4] = reviews == null ? '' : reviews;
+      row[5] = photos == null ? '' : photos;
+      row[6] = friends == null ? '' : friends;
+      row[7] = state;
+      row[8] = '';
+      row[9] = acc.review_count ? String(acc.review_count) : '';
+      row[10] = '';
+      row[addrCol] = addr;
+      appendRows.push(row);
+      updated++;
+      synced.push(email);
+      continue;
+    }
+
+    const put = (col, value) => {
+      if (value === '' || value === null || value === undefined) return;
+      data.push({ range: `${q}!${col}${rowIndex}`, values: [[value]] });
+    };
+    const before = data.length;
+    put('C', name);
+    put('D', klass);
+    put('E', reviews);
+    put('F', photos);
+    put('G', friends);
+    put('H', state);
+    put(addrLetter, addr);
+    // Only a row that actually produced at least one cell counts as synced.
+    if (data.length > before) {
+      updated++;
+      synced.push(email);
+    }
+  }
+
+  if (headerWrite) {
+    await sheetRequest({
+      token, spreadsheetId: conf.spreadsheetId,
+      pathname: `/values/${encodeURIComponent(`${q}!${addrLetter}1`)}?valueInputOption=RAW`,
+      method: 'PUT', body: { values: [[headerWrite.value]] }, fetchImpl,
+    });
+  }
+  if (data.length) {
+    await sheetRequest({
+      token, spreadsheetId: conf.spreadsheetId,
+      pathname: '/values:batchUpdate',
+      method: 'POST',
+      body: { valueInputOption: 'RAW', data },
+      fetchImpl,
+    });
+  }
+  for (const row of appendRows) {
+    await sheetRequest({
+      token, spreadsheetId: conf.spreadsheetId,
+      pathname: `/values/${encodeURIComponent(`${q}!A1`)}:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`,
+      method: 'POST', body: { values: [row] }, fetchImpl,
+    });
+  }
+  if (log) log.info('sheet_sync', { updated, skipped, appended: appendRows.length, addressColumn: addrLetter, at: new Date(now()).toISOString() });
+  return { updated, skipped, appended: appendRows.length, addressColumn: addrLetter, missing, synced };
+}
+
+module.exports = {
+  SCOPE, DEFAULT_TAB, loadSheetConfig, getAccessToken, columnLetter, syncAccounts, buildAddress,
+};

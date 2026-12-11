@@ -460,6 +460,63 @@ async function runExecution(ctx, opts = {}) {
   };
 }
 
+async function cmdProfiles(ctx) {
+  const f = ctx.args.flags;
+  const limit = f.limit || 50;
+  if (!f.syncSheet) {
+    const rows = ctx.bridge.db.prepare(
+      'SELECT email,state,class,review_count,age_days,hidden_rate,home_address,profile_synced_at,profile_json FROM accounts ORDER BY email LIMIT ?',
+    ).all(limit).map(r => {
+      let profile = null;
+      try { profile = r.profile_json ? JSON.parse(r.profile_json) : null; } catch (e) { profile = null; }
+      return {
+        email: r.email,
+        state: r.state,
+        class: r.class,
+        reviews: profile ? profile.reviews : r.review_count,
+        friends: profile ? profile.friends : null,
+        photos: profile ? profile.photos : null,
+        name: profile ? profile.name : null,
+        ageDays: r.age_days,
+        hiddenRate: r.hidden_rate,
+        homeAddress: r.home_address || null,
+        profileSyncedAt: r.profile_synced_at || null,
+        hasSession: !!ctx.bridge.getAccount(r.email).session,
+      };
+    });
+    return {
+      ok: true, code: CODES.OK, exit: EXIT.OK,
+      summary: { accounts: rows.length, withProfile: rows.filter(r => r.profileSyncedAt).length },
+      data: { rows },
+      next: ['node agent/bin/cli.js profiles --sync-sheet --json', 'node agent/bin/cli.js status --json'],
+    };
+  }
+
+  const sheetSync = require('../ops/sheetSync');
+  const emails = f.email ? [String(f.email)] : null;
+  const res = await sheetSync.syncAccounts({
+    cfg: ctx.cfg, bridge: ctx.bridge, emails, append: !!f.append, log: ctx.log,
+  });
+  for (const email of res.synced || []) ctx.bridge.kvSet(`sheet:synced:${email}`, String(now()));
+  let cleared = 0;
+  if (f.clearSession || (ctx.cfg.sheet && ctx.cfg.sheet.clearSessionAfterSync)) {
+    for (const email of res.synced || []) { ctx.bridge.clearSession(email); cleared++; }
+  }
+  return {
+    ok: true, code: CODES.OK, exit: EXIT.OK,
+    summary: {
+      mode: 'sheet',
+      updated: res.updated,
+      skipped: res.skipped,
+      appended: res.appended,
+      addressColumn: res.addressColumn,
+      clearedSessions: cleared,
+    },
+    data: { ...res, clearedSessions: cleared },
+    next: ['node agent/bin/cli.js profiles --json', 'node agent/bin/cli.js status --json'],
+  };
+}
+
 async function cmdRun(ctx) {
   const f = ctx.args.flags;
   return runExecution(ctx, {
@@ -1111,6 +1168,7 @@ const REGISTRY = {
     lockWhen: p => (p.flags.action || 'status') !== 'status' && !p.flags.dryRun,
   },
   run: { run: cmdRun, lock: false },
+  profiles: { run: cmdProfiles, lock: true, lockWhen: p => !!p.flags.syncSheet },
   post: { run: cmdPost, lock: false },
   batch: { run: cmdBatch, lock: false },
   'retry-dead': { run: cmdRetryDead, lock: true, lockUnlessDryRun: true },
@@ -1135,6 +1193,6 @@ function needsLock(parsed) {
 module.exports = {
   REGISTRY, needsLock, statusData, flatStatus,
   cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdPost, cmdBatch, cmdRetryDead, cmdClean, cmdBackup, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion,
-  cmdIdentity, cmdObserve,
+  cmdIdentity, cmdObserve, cmdProfiles,
   selectResourceCode,
 };

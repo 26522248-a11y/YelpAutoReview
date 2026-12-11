@@ -109,6 +109,14 @@ const DEFAULTS = {
     port: 4789,
     minFreeGb: 2.0,
   },
+  // Profile export to Google Sheets. spreadsheetId + credentials live in
+  // agent/data/sheet.json (gitignored); this section only holds behaviour.
+  sheet: {
+    tab: 'Tài khoản',
+    autoSync: true,
+    clearSessionAfterSync: true,
+    configFile: null,     // derived: <dataDir>/sheet.json
+  },
   alerting: {
     enabled: false,
     webhookEnv: 'AGENT_WEBHOOK_URL',
@@ -191,6 +199,7 @@ const SCHEMA = {
   },
   socksnode: { baseUrl: D.str, cooldownSec: D.num },
   daemon: { host: D.str, port: D.num, minFreeGb: D.num },
+  sheet: { tab: D.str, autoSync: D.bool, clearSessionAfterSync: D.bool, configFile: D.strNull },
   alerting: { enabled: D.bool, webhookEnv: D.str, telegramTokenEnv: D.str, telegramChatEnv: D.str, dedupeSec: D.num },
 };
 
@@ -340,6 +349,9 @@ function load(opts = {}) {
   cfg.cacheDir = path.join(cfg.dataDir, 'cache');
   cfg.tmpDir = path.join(cfg.dataDir, 'tmp');
   cfg.profiles.dir = path.join(cfg.dataDir, 'profiles');
+  cfg.sheet.configFile = cfg.sheet.configFile
+    ? (path.isAbsolute(cfg.sheet.configFile) ? cfg.sheet.configFile : path.resolve(ROOT, cfg.sheet.configFile))
+    : path.join(cfg.dataDir, 'sheet.json');
   if (cfg.observer && cfg.observer.proxyPoolPath && !path.isAbsolute(cfg.observer.proxyPoolPath)) {
     cfg.observer.proxyPoolPath = path.resolve(ROOT, cfg.observer.proxyPoolPath);
   }

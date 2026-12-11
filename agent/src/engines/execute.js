@@ -263,7 +263,11 @@ class ExecuteEngine {
     });
     if (proxy && this.proxies) this.proxies.report(proxy, true, '200');
     this.bridge.clearLinkAttempts(acc.email);
-    return { ctx, browser: (out && out.browser) || browser || null, profile: row.stats || null };
+    return {
+      ctx, browser: (out && out.browser) || browser || null,
+      profile: row.stats || null,
+      homeAddress: row.homeAddress || null,
+    };
   }
 
   async _handleMagicLink(acc, proxy) {
@@ -289,15 +293,25 @@ class ExecuteEngine {
   // One browser, opened once. Already authenticated -> reuse. Login required ->
   // cold login inside the same Chrome. A profile probe that cannot prove either
   // state is retryable and never damages the account.
+  // The /profile read costs one in-page request: only refresh when the account
+  // has never been synced or the snapshot is older than 24h.
+  _profileStale(acc) {
+    const at = Number(acc && acc.profile_synced_at || 0);
+    if (!acc || !acc.profile || !at) return true;
+    return now() - at > 24 * 3600e3;
+  }
+
   async _openSession(acc, proxy, profileDir) {
     let opened = null;
     let browser = null;
+    const readStats = this._profileStale(acc);
 
     if (typeof this.adapter.openProfile === 'function') {
       const checkMs = Math.max(5000, Number(this.cfg.timeouts.profileCheckMs || 45000));
       const opening = this.adapter.openProfile({
         proxy, tz: acc.tz, locale: acc.locale, profileDir, ip: proxy && proxy.key,
         timeoutMs: Math.max(5000, checkMs - 20000),
+        readStats,
       });
       try {
         opened = await withTimeout(opening, checkMs, CODES.NETWORK_TIMEOUT);
@@ -316,7 +330,10 @@ class ExecuteEngine {
         this.bridge.clearLinkAttempts(acc.email);
         if (proxy && this.proxies) this.proxies.report(proxy, true, '200');
         this.log.info('profile_session_reused', { account: acc.email, url: opened.url });
-        return { ctx, browser, profile: null };
+        return {
+          ctx, browser, profile: opened.stats || null,
+          homeAddress: opened.homeAddress || null,
+        };
       }
       if (opened && opened.loginRequired) {
         this.log.info('profile_login_required', { account: acc.email, url: opened.url, reason: opened.reason || 'login' });
@@ -357,6 +374,33 @@ class ExecuteEngine {
       const px = ctx && ctx.proxy ? ctx.proxy() : null;
       if (px) this.proxies.report(px, ok, code);
     } catch (e) { /* best effort */ }
+  }
+
+  // Best-effort profile export. Runs after the job's Chrome is closed, bounded
+  // to 8s, and only clears the local cookie jar when the sheet write succeeded.
+  async _syncAccountSheet(email) {
+    const s = this.cfg.sheet || {};
+    if (!s.autoSync || this.offline) return null;
+    try {
+      const sheetSync = require('../ops/sheetSync');
+      const res = await withTimeout(
+        sheetSync.syncAccounts({ cfg: this.cfg, bridge: this.bridge, emails: [email], log: this.log }),
+        8000,
+        CODES.TIMEOUT,
+      );
+      if (res && res.updated > 0) {
+        this.bridge.kvSet(`sheet:synced:${email}`, String(now()));
+        if (s.clearSessionAfterSync) {
+          this.bridge.clearSession(email);
+          this.log.info('account_session_cleared', { email, reason: 'sheet_synced' });
+        }
+      }
+      this.log.info('account_sheet_sync', { email, updated: res && res.updated, skipped: res && res.skipped });
+      return res;
+    } catch (e) {
+      this.log.warn('account_sheet_sync_failed', { email, err: truncate(e && e.message, 160) });
+      return null;
+    }
   }
 
   async _existingReview(ctx, item) {
@@ -415,6 +459,7 @@ class ExecuteEngine {
     let submitStarted = false;
     let visitTs = null;
     let profileDir = null;
+    let sheetSyncEmail = null;
     try {
       const payload = item.payload || {};
       const alias = payload.alias || item.target;
@@ -455,6 +500,16 @@ class ExecuteEngine {
       ctx = session.ctx;
       browser = session.browser;
       this.active = browser;
+      // Snapshot the profile locally first (DB only, no network); the sheet
+      // write is deferred to finally, after this Chrome is closed.
+      if (session.profile || session.homeAddress) {
+        const saved = this.bridge.saveProfile(item.account, {
+          profile: session.profile || undefined,
+          homeAddress: session.homeAddress || undefined,
+        });
+        const syncedKey = `sheet:synced:${item.account}`;
+        if (saved.changed || !this.bridge.kvGet(syncedKey)) sheetSyncEmail = item.account;
+      }
 
       const hours = policy.parseHours(target.hours_json);
       let visitTsValue = Number(payload.timeVisited || payload.ts || 0)
@@ -664,6 +719,8 @@ class ExecuteEngine {
       // `browser` may be null when _login failed after _openSession had already
       // opened one; this.active still points at it, so never leak that Chrome.
       await this._closeBrowser(browser || this.active, profileDir);
+      // Auto sheet sync happens only after the job is done and Chrome is closed.
+      if (sheetSyncEmail) await this._syncAccountSheet(sheetSyncEmail);
     }
   }
 }

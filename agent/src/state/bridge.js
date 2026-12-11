@@ -100,6 +100,7 @@ class Bridge {
     this.init();
     this.migrateV2();
     this.migrateV3();
+    this.migrateV4();
   }
 
   init() {
@@ -290,6 +291,22 @@ class Bridge {
     `);
   }
 
+  // v4: profile snapshot captured on login (name/friends/reviews/photos) plus
+  // the account's home address. Stored on the account row so it can be exported
+  // to the sheet and the local cookie jar cleared afterwards.
+  // Must stay readable by readOnly connections: a read-only Bridge never runs
+  // migrations, and the columns are additive.
+  migrateV4() {
+    if (this.schemaVersion() >= 9) return;
+    // Preserve a restore point for the whole v6 -> v7 -> v8 -> v9 chain.
+    const version = this.schemaVersion();
+    if (version > 0 && version < 9) this.autoBackupBeforeMigration('v3');
+    this._addColumn('accounts', 'profile_json', 'TEXT');
+    this._addColumn('accounts', 'home_address', 'TEXT');
+    this._addColumn('accounts', 'profile_synced_at', 'INTEGER');
+    this.db.exec('PRAGMA user_version=9');
+  }
+
   close() {
     try { this.db.close(); } catch (e) { /* already closed */ }
     // A read-only connection to a WAL database makes SQLite create empty -wal
@@ -375,18 +392,49 @@ class Bridge {
       age_days: acc.ageDays !== undefined ? num(acc.ageDays) : num(cur.age_days),
       hidden_rate: acc.hiddenRate !== undefined ? Number(acc.hiddenRate) : num(cur.hidden_rate),
       strikes: acc.strikes !== undefined ? num(acc.strikes) : num(cur.strikes),
+      profile_json: acc.profileJson !== undefined ? (acc.profileJson ? JSON.stringify(acc.profileJson) : null) : (cur.profile_json || null),
+      home_address: acc.homeAddress !== undefined ? acc.homeAddress : (cur.home_address || null),
+      profile_synced_at: acc.profileSyncedAt !== undefined ? acc.profileSyncedAt : (cur.profile_synced_at || null),
       updated_at: t,
     };
-    this.db.prepare(`INSERT INTO accounts(email,pass,state,class,session_json,cookie_at,last_login_at,last_ip,review_count,last_review_at,city,tz,locale,sticky_proxy_id,profile_dir,age_days,hidden_rate,metro,proxy_session,link_attempts,strikes,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    this.db.prepare(`INSERT INTO accounts(email,pass,state,class,session_json,cookie_at,last_login_at,last_ip,review_count,last_review_at,city,tz,locale,sticky_proxy_id,profile_dir,age_days,hidden_rate,metro,proxy_session,link_attempts,strikes,profile_json,home_address,profile_synced_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(email) DO UPDATE SET pass=excluded.pass,state=excluded.state,class=excluded.class,session_json=excluded.session_json,
         cookie_at=excluded.cookie_at,last_login_at=excluded.last_login_at,last_ip=excluded.last_ip,review_count=excluded.review_count,
         last_review_at=excluded.last_review_at,city=excluded.city,tz=excluded.tz,locale=excluded.locale,
         sticky_proxy_id=excluded.sticky_proxy_id,profile_dir=excluded.profile_dir,age_days=excluded.age_days,
         hidden_rate=excluded.hidden_rate,metro=excluded.metro,proxy_session=excluded.proxy_session,
-        link_attempts=excluded.link_attempts,strikes=excluded.strikes,updated_at=excluded.updated_at`)
-      .run(row.email, nul(row.pass), nul(row.state), nul(row.class), nul(row.session_json), nul(row.cookie_at), nul(row.last_login_at), nul(row.last_ip), row.review_count, nul(row.last_review_at), nul(row.city), nul(row.tz), nul(row.locale), nul(row.sticky_proxy_id), nul(row.profile_dir), row.age_days, row.hidden_rate, nul(row.metro), nul(row.proxy_session), row.link_attempts, row.strikes, row.updated_at);
+        link_attempts=excluded.link_attempts,strikes=excluded.strikes,profile_json=excluded.profile_json,
+        home_address=excluded.home_address,profile_synced_at=excluded.profile_synced_at,updated_at=excluded.updated_at`)
+      .run(row.email, nul(row.pass), nul(row.state), nul(row.class), nul(row.session_json), nul(row.cookie_at), nul(row.last_login_at), nul(row.last_ip), row.review_count, nul(row.last_review_at), nul(row.city), nul(row.tz), nul(row.locale), nul(row.sticky_proxy_id), nul(row.profile_dir), row.age_days, row.hidden_rate, nul(row.metro), nul(row.proxy_session), row.link_attempts, row.strikes, nul(row.profile_json), nul(row.home_address), nul(row.profile_synced_at), row.updated_at);
     return this.getAccount(row.email);
+  }
+
+  // Persist the profile snapshot captured on login. review_count only moves up:
+  // a profile read must never erase history already recorded by a submit.
+  // Returns { changed } so the caller only syncs the sheet when data moved.
+  saveProfile(email, { profile, homeAddress } = {}) {
+    const cur = this.getAccount(email) || {};
+    const patch = { email: String(email) };
+    let changed = false;
+    if (profile && typeof profile === 'object') {
+      const next = JSON.stringify(profile);
+      if (next !== String(cur.profile_json || '')) changed = true;
+      patch.profileJson = profile;
+      const n = Number(profile.reviews);
+      if (Number.isFinite(n) && n > Number(cur.review_count || 0)) { patch.reviewCount = n; changed = true; }
+    }
+    const addr = homeAddress ? String(homeAddress).trim().slice(0, 240) : '';
+    if (addr && addr !== String(cur.home_address || '')) { patch.homeAddress = addr; changed = true; }
+    if (!changed) return { changed: false, account: cur };
+    patch.profileSyncedAt = now();
+    return { changed: true, account: this.upsertAccount(patch) };
+  }
+
+  // After a successful sheet export the operator may drop the local cookie jar.
+  // The on-disk Chrome profile still holds the session, so this is not a logout.
+  clearSession(email) {
+    return this.upsertAccount({ email: String(email), session: null });
   }
 
   // Magic-link budget lives on the account, not the item: a fresh item must not
@@ -407,7 +455,14 @@ class Bridge {
     if (!row) return null;
     let session = null;
     try { session = row.session_json ? JSON.parse(row.session_json) : null; } catch (e) { session = null; }
-    return { ...row, session, review_count: Number(row.review_count || 0), link_attempts: Number(row.link_attempts || 0), strikes: Number(row.strikes || 0) };
+    let profile = null;
+    try { profile = row.profile_json ? JSON.parse(row.profile_json) : null; } catch (e) { profile = null; }
+    return {
+      ...row, session, profile,
+      review_count: Number(row.review_count || 0),
+      link_attempts: Number(row.link_attempts || 0),
+      strikes: Number(row.strikes || 0),
+    };
   }
 
   accountCounts() {

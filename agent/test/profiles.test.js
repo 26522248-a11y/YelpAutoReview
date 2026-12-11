@@ -1,0 +1,191 @@
+'use strict';
+// Profile snapshot + sheet export tests. No network: the sheet client is driven
+// by a fake fetch, and every login/handle is a stub.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+
+const { Bridge } = require('../src/state/bridge');
+const { load: loadConfig } = require('../src/core/config');
+const { ExecuteEngine } = require('../src/engines/execute');
+const { syncAccounts, columnLetter, loadSheetConfig } = require('../src/ops/sheetSync');
+const { tmpDir, pinAccount, pinTarget, seedItem, fakeBrowser, TEXT } = require('./helpers');
+
+function sheetsFetch(capture, { header, rows }) {
+  return async (url, opts = {}) => {
+    const method = String(opts.method || 'GET').toUpperCase();
+    const body = opts.body ? JSON.parse(opts.body) : null;
+    capture.push({ url, method, body });
+    if (method === 'GET' && url.includes(encodeURIComponent('A1:Z1'))) {
+      return { ok: true, json: async () => ({ values: [header] }) };
+    }
+    if (method === 'GET') {
+      return { ok: true, json: async () => ({ values: rows || [] }) };
+    }
+    if (url.includes(':append')) {
+      return { ok: true, json: async () => ({ updates: { updatedRows: 1 } }) };
+    }
+    return { ok: true, json: async () => ({ totalUpdatedCells: 1 }) };
+  };
+}
+
+const HEADER = ['Tài khoản', 'Mật khẩu', 'Tên profile', 'Phân loại', 'Review', 'Ảnh', 'Bạn bè', 'Trạng thái', 'Đã đăng', 'Đã review map', 'Phiên'];
+
+test('migrateV4 adds profile columns, backs up, and keeps v8 data', () => {
+  const dir = tmpDir('migrate-v4');
+  const file = path.join(dir, 'bridge.db');
+  const b = new Bridge(file, {});
+  try {
+    b.seedItems([{ account: 'p@example.com', target: 'biz-p', payload: { text: TEXT } }]);
+    b.upsertAccount({ email: 'p@example.com', pass: 'x', state: 'valid', reviewCount: 3, city: 'Norfolk' });
+    b.db.prepare('PRAGMA user_version=8').run();
+  } finally { b.close(); }
+
+  const b2 = new Bridge(file, {});
+  try {
+    assert.equal(b2.schemaVersion(), 9);
+    const cols = b2.db.prepare('PRAGMA table_info(accounts)').all().map(c => c.name);
+    for (const c of ['profile_json', 'home_address', 'profile_synced_at']) assert.ok(cols.includes(c), c);
+    const acc = b2.getAccount('p@example.com');
+    assert.equal(acc.review_count, 3);
+    assert.equal(acc.city, 'Norfolk');
+    assert.equal(b2.db.prepare('SELECT COUNT(*) n FROM items').get().n, 1);
+  } finally { b2.close(); }
+  assert.ok(fs.readdirSync(dir).some(f => /\.v3-backup-.*\.db$/.test(f)), 'pre-migration VACUUM INTO backup');
+});
+
+test('saveProfile merges stats/address and never lowers review_count (P)', () => {
+  const dir = tmpDir('save-profile');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.upsertAccount({ email: 's@example.com', pass: 'x', state: 'valid', reviewCount: 5 });
+    const first = bridge.saveProfile('s@example.com', {
+      profile: { name: 'Sally O.', reviews: 7, photos: 2, friends: 9, elite: true },
+      homeAddress: 'Norfolk, VA, US 23507',
+    });
+    assert.equal(first.changed, true);
+    const acc = bridge.getAccount('s@example.com');
+    assert.equal(acc.profile.name, 'Sally O.');
+    assert.equal(acc.review_count, 7, 'review_count moves up');
+    assert.equal(acc.home_address, 'Norfolk, VA, US 23507');
+
+    const again = bridge.saveProfile('s@example.com', { profile: { name: 'Sally O.', reviews: 7, photos: 2, friends: 9, elite: true } });
+    assert.equal(again.changed, false, 'unchanged snapshot is not resynced');
+
+    bridge.saveProfile('s@example.com', { profile: { name: 'Sally O.', reviews: 2 } });
+    assert.equal(bridge.getAccount('s@example.com').review_count, 7, 'never lowers');
+
+    bridge.clearSession('s@example.com');
+    assert.equal(bridge.getAccount('s@example.com').session, null);
+  } finally { bridge.close(); }
+});
+
+test('runJob persists the profile snapshot captured on a reused session (P)', async () => {
+  const dir = tmpDir('login-profile');
+  pinAccount(dir); pinTarget(dir); seedItem(dir);
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const adapter = {
+    openProfile: async () => ({
+      loggedIn: true, loginRequired: false, browser: fakeBrowser(),
+      session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua' },
+      stats: { name: 'Baldo L.', reviews: 4, photos: 1, friends: 6, avatar: true, elite: false },
+      homeAddress: 'Norfolk, VA, US 23507',
+    }),
+    create: async () => ({ status: 200, verdict: 'created', encid: 'REV-P', shape: {} }),
+    close() {},
+  };
+  try {
+    const engine = new ExecuteEngine({
+      cfg, bridge, adapter, proxies: null, forensics: null, offline: true,
+      log: { debug() {}, info() {}, warn() {}, error() {} },
+    });
+    const id = bridge.db.prepare('SELECT id FROM items').get().id;
+    const item = bridge.claim({ id });
+    const res = await engine.runJob(item);
+    assert.equal(res.state, 'DONE');
+    const acc = bridge.getAccount('user1@example.com');
+    assert.equal(acc.profile.name, 'Baldo L.');
+    assert.equal(acc.profile.friends, 6);
+    assert.equal(acc.home_address, 'Norfolk, VA, US 23507');
+    assert.ok(acc.profile_synced_at > 0);
+  } finally { bridge.close(); }
+});
+
+test('sheet sync writes C/D/E/F/G/H + a new Home address column, never cookies (P)', async () => {
+  const dir = tmpDir('sheet-sync');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.sheet.configFile = path.join(dir, 'sheet.json');
+  fs.writeFileSync(cfg.sheet.configFile, JSON.stringify({ spreadsheetId: 'SHEET-1', credentialsFile: '/tmp/cred.json' }));
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const capture = [];
+  try {
+    bridge.upsertAccount({
+      email: 'row@example.com', pass: 'secret', state: 'valid', class: 'VIP',
+      profileJson: { name: 'Row R.', reviews: 12, photos: 3, friends: 40 },
+      homeAddress: 'Norfolk, VA, US 23507',
+      session: { cookies: [{ name: 'zss', value: 'TOPSECRET' }] },
+    });
+    bridge.upsertAccount({ email: 'missing@example.com', pass: 'x', state: 'new' });
+    const res = await syncAccounts({
+      cfg, bridge, emails: ['row@example.com', 'missing@example.com'],
+      fetchImpl: sheetsFetch(capture, { header: HEADER, rows: [['row@example.com']] }),
+      tokenProvider: async () => 'tok',
+    });
+    assert.equal(res.updated, 1);
+    assert.equal(res.skipped, 1);
+    assert.deepEqual(res.missing, ['missing@example.com']);
+    assert.equal(res.addressColumn, 'L');
+
+    const batch = capture.find(c => c.url.includes('values:batchUpdate'));
+    assert.ok(batch, 'one batchUpdate');
+    const ranges = batch.body.data.map(d => d.range);
+    for (const col of ['C2', 'D2', 'E2', 'F2', 'G2', 'H2', 'L2']) {
+      assert.ok(ranges.some(r => r.endsWith('!' + col)), `missing ${col} in ${ranges.join(',')}`);
+    }
+    assert.ok(!JSON.stringify(batch.body).includes('TOPSECRET'), 'cookies never leave the process');
+    assert.ok(!ranges.some(r => r.endsWith('!K2')), 'column K untouched');
+    const hdr = capture.find(c => c.method === 'PUT');
+    assert.equal(hdr.body.values[0][0], 'Home address');
+  } finally { bridge.close(); }
+});
+
+test('sheet sync never overwrites a titled L1 and skips unknown emails (P)', async () => {
+  const dir = tmpDir('sheet-column');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.sheet.configFile = path.join(dir, 'sheet.json');
+  fs.writeFileSync(cfg.sheet.configFile, JSON.stringify({ spreadsheetId: 'SHEET-2', credentialsFile: '/tmp/cred.json' }));
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const capture = [];
+  try {
+    bridge.upsertAccount({ email: 'x@example.com', pass: 'p', state: 'valid', homeAddress: 'Norfolk, VA', profileJson: { name: 'X', reviews: 1, friends: 0, photos: 0 } });
+    const header = [...HEADER, 'Khác'];
+    const res = await syncAccounts({
+      cfg, bridge, emails: ['x@example.com', 'ghost@example.com'],
+      fetchImpl: sheetsFetch(capture, { header, rows: [['x@example.com']] }),
+      tokenProvider: async () => 'tok',
+    });
+    assert.equal(res.addressColumn, 'M');
+    assert.equal(res.updated, 1);
+    assert.equal(res.skipped, 1);
+    const hdr = capture.find(c => c.method === 'PUT');
+    assert.ok(hdr.url.includes(encodeURIComponent("M1")), hdr.url);
+    const ranges = capture.find(c => c.url.includes('values:batchUpdate')).body.data.map(d => d.range);
+    assert.ok(ranges.some(r => r.endsWith('!M2')));
+  } finally { bridge.close(); }
+});
+
+test('columnLetter and sheet config resolution', () => {
+  assert.equal(columnLetter(0), 'A');
+  assert.equal(columnLetter(11), 'L');
+  assert.equal(columnLetter(25), 'Z');
+  assert.equal(columnLetter(26), 'AA');
+  const dir = tmpDir('sheet-conf');
+  const cfg = loadConfig({ dataDir: dir });
+  const conf = loadSheetConfig(cfg);
+  assert.equal(conf.tab, 'Tài khoản');
+  assert.ok(conf.configFile.endsWith('sheet.json'));
+});

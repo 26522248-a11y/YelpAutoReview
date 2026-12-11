@@ -33,7 +33,7 @@ test('bridge: idempotent seed, exclusive claim, completion, reset', () => {
   const dir = tmpDir('bridge');
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
   try {
-    assert.equal(bridge.schemaVersion(), 8);
+    assert.equal(bridge.schemaVersion(), 9);
     const cols = bridge.db.prepare('PRAGMA table_info(items)').all().map(r => r.name);
     for (const gone of ['lease_owner', 'lease_until', 'lease_until_mono', 'lease_boot_id']) {
       assert.ok(!cols.includes(gone), `${gone} must be gone`);
@@ -215,7 +215,7 @@ test('bridge: 8 legacy states migrate to 4 with a VACUUM INTO backup', () => {
     const states = bridge.db.prepare('SELECT state, COUNT(*) n FROM items GROUP BY state ORDER BY state').all();
     const map = Object.fromEntries(states.map(r => [r.state, Number(r.n)]));
     assert.deepEqual(map, { DEAD: 1, DONE: 1, PENDING: 4, RUNNING: 2 });
-    assert.equal(bridge.schemaVersion(), 8);
+    assert.equal(bridge.schemaVersion(), 9);
     const backups = fs.readdirSync(dir).filter(f => /^bridge\.db\.v1-backup-.*\.db$/.test(f));
     assert.equal(backups.length, 1, 'pre-migration snapshot must exist');
     const old = new DatabaseSync(path.join(dir, backups[0]), { readOnly: true });

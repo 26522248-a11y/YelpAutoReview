@@ -248,6 +248,67 @@ const PROFILE_IN_PAGE = `(async()=>{ try {
   return JSON.stringify({s:r.status,reviews:num(/"reviewCount":(\\d+)/),photos:num(/"photoCount":(\\d+)/)||num(/"businessPhotoCount":(\\d+)/),friends:num(/"friendCount":(\\d+)/),name:(t.match(/"displayName":"([^"]+)"/)||[])[1]||'',avatar:(function(){var u=av?(av[1]||''):'';return !!u&&!/default|placeholder|anonymous/i.test(u);})(),elite:/Elite \\d{4}/i.test(t)});
 } catch(e){ return JSON.stringify({s:-1}); } })()`;
 
+// Profile snapshot used by the per-login sheet sync: identity stats plus the
+// home address rendered on /profile (falling back to /user_details). The
+// `location` cookie is deliberately NOT used here.
+const PROFILE_FULL_IN_PAGE = `(async()=>{ try {
+  const get = async (p) => { const r = await fetch(p,{credentials:'include'}); return { s:r.status, t:await r.text() }; };
+  const num = (t,re) => { const m=t.match(re); return m?+m[1]:0; };
+  const p = await get('/profile');
+  const t = p.t || '';
+  const av = t.match(/"avatarUrl":"(https?:[^"]+)"/) || t.match(/class="photo-box-img"[^>]*src="([^"]+)"/);
+  const out = {
+    s: p.s,
+    reviews: num(t,/"reviewCount":(\\d+)/),
+    photos: num(t,/"photoCount":(\\d+)/) || num(t,/"businessPhotoCount":(\\d+)/),
+    friends: num(t,/"friendCount":(\\d+)/),
+    name: (t.match(/"displayName":"([^"]+)"/)||[])[1]||'',
+    avatar: !!(av && av[1] && !/default|placeholder|anonymous/i.test(av[1])),
+    elite: /Elite \\d{4}/i.test(t),
+    homeAddress: '',
+  };
+  const readLoc = (src) => {
+    const grab = (k) => {
+      const m = src.match(new RegExp('"'+k+'"\\\\s*:\\\\s*"([^"]*)"'));
+      return m ? m[1] : '';
+    };
+    return { city: grab('city'), state: grab('state'), country: grab('country'), zip: grab('zip') };
+  };
+  let loc = null;
+  for (const m of t.matchAll(/"location"\\s*:\\s*\\{([^{}]*)\\}/g)) {
+    const l = readLoc(m[1]);
+    if (l.city || l.state) { loc = l; break; }
+  }
+  if (!loc && !/"location"/.test(t)) {
+    // Account settings page carries the home city for some account types.
+    const u = await get('/user_details');
+    const hometown = (u.t || '').match(/"hometown"\\s*:\\s*"([^"]+)"/);
+    if (hometown) loc = { city: hometown[1], state: '', country: '', zip: '' };
+  }
+  if (loc) {
+    const parts = [];
+    if (loc.city) parts.push(loc.city);
+    const tail = [loc.state, loc.country].filter(Boolean).join(', ');
+    if (tail) parts.push(tail);
+    let addr = parts.join(', ');
+    if (loc.zip) addr = addr ? addr + ' ' + loc.zip : loc.zip;
+    out.homeAddress = addr;
+  }
+  return JSON.stringify(out);
+} catch(e){ return JSON.stringify({s:-1,error:String((e&&e.message)||e).slice(0,120)}); } })()`;
+
+// "Norfolk, VA, US 23507" (or "Norfolk, VA" when the zip/country are absent).
+function formatAddress(loc) {
+  if (!loc) return null;
+  const parts = [];
+  if (loc.city) parts.push(String(loc.city));
+  const tail = [loc.state, loc.country].filter(Boolean).join(', ');
+  if (tail) parts.push(tail);
+  let addr = parts.join(', ');
+  if (loc.zip) addr = addr ? `${addr} ${loc.zip}` : String(loc.zip);
+  return addr || null;
+}
+
 async function setupTab(B, lane, o) {
   await B.sendS(lane, 'Page.enable');
   await B.sendS(lane, 'Network.enable', {});
@@ -310,7 +371,23 @@ async function captureSession(B, lane, ip) {
   const cookies = fromCdp(yelpOnly(all));
   const ua = await B.ev(lane, 'navigator.userAgent').catch(() => '');
   const tz = await B.ev(lane, 'Intl.DateTimeFormat().resolvedOptions().timeZone').catch(() => '');
-  return { cookies, ua: String(ua || ''), tz: String(tz || ''), ip: ip || '', savedAt: new Date().toISOString() };
+  return {
+    cookies, ua: String(ua || ''), tz: String(tz || ''), ip: ip || '',
+    location: locationFromCookies(cookies),
+    savedAt: new Date().toISOString(),
+  };
+}
+
+// The `location` cookie is only a fallback: it follows the last search/IP, so
+// the rendered profile page wins when it has an address.
+function locationFromCookies(cookies) {
+  const c = (cookies || []).find(x => x && x.name === 'location');
+  if (!c || !c.value) return null;
+  try {
+    const j = JSON.parse(decodeURIComponent(c.value));
+    if (!j || !(j.city || j.state || j.country)) return null;
+    return { city: j.city || null, state: j.state || null, country: j.country || null, zip: j.zip || null };
+  } catch (e) { return null; }
 }
 
 // Positive profile check. Only /user_details + an auth cookie counts as
@@ -330,8 +407,7 @@ function withDeadline(p, ms) {
   });
 }
 
-const PROFILE_STATE_JS = `(() => {
-  const nav = (performance.getEntriesByType('navigation')[0]) || {};
+const PROFILE_STATE_JS = `(() => {  const nav = (performance.getEntriesByType('navigation')[0]) || {};
   return JSON.stringify({
     url: location.href,
     title: document.title,
@@ -410,7 +486,32 @@ async function checkProfileSession(B, o = {}) {
     const session = await withDeadline(captureSession(B, lane, o.ip), Math.min(3000, Math.max(500, left())));
 
     if (last && last.userDetails && state.hasZss && session) {
-      return { loggedIn: true, loginRequired: false, session, url: state.url, state: snapshot() };
+      let stats = null;
+      let homeAddress = null;
+      if (o.readStats) {
+        // One fetch of /profile (+ /user_details fallback) per session sync;
+        // the caller throttles this to stale/missing profiles only.
+        const raw = await withDeadline(B.ev(lane, PROFILE_FULL_IN_PAGE), Math.min(8000, Math.max(1000, left())));
+        try {
+          const j = JSON.parse(raw || 'null');
+          if (j && j.s === 200) {
+            stats = {
+              name: String(j.name || ''),
+              reviews: Number(j.reviews) || 0,
+              photos: Number(j.photos) || 0,
+              friends: Number(j.friends) || 0,
+              avatar: !!j.avatar,
+              elite: !!j.elite,
+            };
+            homeAddress = j.homeAddress || null;
+          }
+        } catch (e) { /* profile stats are best effort */ }
+      }
+      if (!homeAddress && session.location) homeAddress = formatAddress(session.location);
+      return {
+        loggedIn: true, loginRequired: false, session, stats, homeAddress,
+        url: state.url, state: snapshot(),
+      };
     }
     if (last && last.login) {
       return { loggedIn: false, loginRequired: true, reason: 'login_redirect', url: state.url, state: snapshot() };
@@ -563,6 +664,7 @@ async function loginFarm(o = {}) {
         }
         if (row.state === 'ok') {
           success++;
+          row.homeAddress = row.homeAddress || formatAddress(row.session.location);
           if (o.profile) {
             const pr = await B.ev(lane, PROFILE_IN_PAGE);
             try { row.stats = JSON.parse(pr); } catch (e) { row.stats = { s: -1 }; }
@@ -605,4 +707,4 @@ async function createInPage(B, lane, payload) {
   return { status: o.s || 0, text: String(o.b || '') };
 }
 
-module.exports = { loginFarm, openBrowser, createInPage, captureSession, setupTab, hydrate, arm, mint, csrfOf, checkProfileSession, classifyLoginResponse, relay, PROFILE_IN_PAGE, DEFAULT_POST };
+module.exports = { loginFarm, openBrowser, createInPage, captureSession, setupTab, hydrate, arm, mint, csrfOf, checkProfileSession, classifyLoginResponse, relay, locationFromCookies, formatAddress, PROFILE_IN_PAGE, PROFILE_FULL_IN_PAGE, DEFAULT_POST };
