@@ -2046,3 +2046,220 @@ test('a stale runner.pid is removed, a live one is kept', () => {
   assert.equal(cleanStalePidFile({ pidFile: file }).removed, false);
   assert.equal(pidAlive(999999), false);
 });
+
+// ---------- P0 regression: seed account preservation ----------
+
+test('seed never blanks real account history (P0)', () => {
+  const dir = tmpDir('seed-preserve');
+  pinAccount(dir, 'keep@example.com', { reviewCount: 7, ageDays: 400, hiddenRate: 0.12 });
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    b.db.prepare('UPDATE accounts SET last_review_at=?, last_login_at=?, last_ip=?, session_json=? WHERE email=?')
+      .run(1111, 2222, '9.9.9.9', JSON.stringify({ cookies: [{ name: 'zss', value: 'x' }], ua: 'ua' }), 'keep@example.com');
+    b.upsertTarget({ alias: 'biz-1', biz: 'BIZ-1', name: 'Biz', city: 'San Francisco', hoursJson: HOURS, reviewCount: 200 });
+  } finally { b.close(); }
+  const accounts = path.join(dir, 'accounts.txt');
+  const targets = path.join(dir, 'targets.txt');
+  fs.writeFileSync(accounts, 'keep@example.com:pass1\n');
+  fs.writeFileSync(targets, `biz-1|1|5|${TEXT}\n`);
+  const res = runCli(['seed', '--accounts', accounts, '--targets', targets, '--no-legacy', '--no-auto-enrich', '--limit', '1', '--data', dir, '--json']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const chk = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const acc = chk.getAccount('keep@example.com');
+    assert.equal(acc.review_count, 7);
+    assert.equal(acc.last_review_at, 1111);
+    assert.equal(acc.last_login_at, 2222);
+    assert.equal(acc.last_ip, '9.9.9.9');
+    assert.equal(acc.session.cookies[0].name, 'zss');
+    assert.equal(acc.age_days, 400);
+    assert.equal(acc.hidden_rate, 0.12);
+  } finally { chk.close(); }
+});
+
+// ---------- P0 regression: observer lifecycle ----------
+
+test('cmdObserve closes the pool only after awaited work settles (P0)', async () => {
+  const { cmdObserve } = require('../src/cli/planCommands');
+  const { Observer } = require('../src/engines/observer');
+  const dir = tmpDir('observe-order');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const order = [];
+  const origEnrich = Observer.prototype.enrichPending;
+  const origClose = Observer.prototype.close;
+  try {
+    Observer.prototype.enrichPending = async () => { await sleep(80); order.push('enrich'); return []; };
+    Observer.prototype.close = function () { order.push('close'); };
+    const ctx = {
+      cfg: loadConfig({ dataDir: dir }),
+      bridge,
+      log: { info() {}, warn() {}, error() {}, debug() {} },
+      args: { flags: { enrich: true, limit: 2 } },
+    };
+    const out = await cmdObserve(ctx);
+    assert.equal(out.ok, true);
+    assert.deepEqual(order, ['enrich', 'close']);
+  } finally {
+    Observer.prototype.enrichPending = origEnrich;
+    Observer.prototype.close = origClose;
+    bridge.close();
+  }
+});
+
+// ---------- P0 regression: second review for an alias that already has DONE ----------
+
+test('post schedules a second account when the alias already has a DONE review (P0)', () => {
+  const dir = tmpDir('post-second');
+  pinAccount(dir, 'first@example.com');
+  pinAccount(dir, 'second@example.com');
+  pinTarget(dir, 'biz-1');
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    b.seedItems([{ account: 'first@example.com', target: 'biz-1', payload: { alias: 'biz-1', rating: 5, text: TEXT + ' first visit' } }]);
+    const id = b.db.prepare('SELECT id FROM items WHERE account=? AND target=?').get('first@example.com', 'biz-1').id;
+    b.claim({ id });
+    b.complete(id, { verdict: 'created', encid: 'ENCID1' });
+  } finally { b.close(); }
+  const accounts = path.join(dir, 'accounts.txt');
+  fs.writeFileSync(accounts, 'first@example.com:pass1\nsecond@example.com:pass1\n');
+  const res = runCli(['post', '--alias', 'biz-1', '--rating', '5', '--text', TEXT + ' second visit', '--accounts', accounts, '--no-auto-enrich', '--no-legacy', '--offline', '--rate', '20', '--data', dir, '--json']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(res.json.data.done, 1, res.stdout);
+  const chk = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const rows = chk.db.prepare("SELECT account, state FROM items WHERE target='biz-1' ORDER BY account").all();
+    assert.equal(rows.length, 2);
+    assert.equal(rows[0].account, 'first@example.com');
+    assert.equal(rows[0].state, 'DONE');
+    assert.equal(rows[1].account, 'second@example.com');
+    assert.equal(rows[1].state, 'DONE');
+  } finally { chk.close(); }
+});
+
+test('post never reports a stale DONE row for another account as success (P0)', () => {
+  const dir = tmpDir('post-stale');
+  pinAccount(dir, 'first@example.com');
+  pinTarget(dir, 'biz-1');
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    b.seedItems([{ account: 'first@example.com', target: 'biz-1', payload: { alias: 'biz-1', rating: 5, text: TEXT } }]);
+    const id = b.db.prepare("SELECT id FROM items WHERE target='biz-1'").get().id;
+    b.claim({ id });
+    b.complete(id, { verdict: 'created', encid: 'ENCID1' });
+  } finally { b.close(); }
+  const accounts = path.join(dir, 'accounts.txt');
+  // Only a brand-new account with no pinned geo: seeding cannot pair it.
+  fs.writeFileSync(accounts, 'fresh@example.com:pass1\n');
+  const res = runCli(['post', '--alias', 'biz-1', '--rating', '5', '--text', TEXT + ' new', '--accounts', accounts, '--no-auto-enrich', '--no-legacy', '--offline', '--rate', '20', '--data', dir, '--json']);
+  assert.notEqual(res.json && res.json.summary && res.json.summary.state, 'DONE', res.stdout);
+  assert.equal(res.json.ok, false, res.stdout);
+});
+
+// ---------- P0 regression: adapter forwards biz + resolveVisit ----------
+
+test('YelpAdapter.create forwards biz and resolveVisit into _createInBrowser (P0)', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  adapter.cfg = {
+    adapters: { actionTransport: 'browser', reviewOrigin: 'biz-details-war-button' },
+    recon: { defaultTz: 'America/Los_Angeles' },
+    timeouts: { browserCreateMs: 5000 },
+  };
+  adapter.log = { debug() {}, info() {}, warn() {}, error() {} };
+  adapter.browserSem = { use: fn => fn() };
+  let captured = null;
+  adapter._createInBrowser = async (ctx, input) => {
+    captured = input;
+    return { status: 200, verdict: 'created', encid: 'ENCID1', shape: {} };
+  };
+  const resolveVisit = () => 1234567890;
+  const out = await adapter.create({}, {
+    biz: 'BIZ-XYZ', text: TEXT, rating: 5, alias: 'biz-1', id: 'item-1',
+    ts: 111, timeVisited: 222, resolveVisit,
+  });
+  assert.equal(out.verdict, 'created');
+  assert.equal(captured.biz, 'BIZ-XYZ');
+  assert.equal(captured.resolveVisit, resolveVisit);
+  assert.equal(captured.timeVisited, 222, 'sampled timeVisited must not be clamped');
+});
+
+// ---------- P0 regression: every Input.insertText carries the session id ----------
+
+test('every Input.insertText in _submitViaDom is sent with the lane session id (P0)', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  adapter._recoverReviewUrl = async () => false;
+  adapter._selectStar = async () => ({ matched: true, selected: true, attempt: null });
+  const inserts = [];
+  let typed = false;
+  const want = 'A review body that is long enough to pass every length guard.';
+  const B = {
+    ev: async (lane, expr) => {
+      const s = String(expr);
+      if (s.includes('ctaKindOf')) return JSON.stringify({ found: true, kind: 'write', text: 'Write a review', href: '/writeareview/biz/x' });
+      if (s.includes('__agentCta')) return 'clicked';
+      if (s.includes('document.readyState')) return 'complete';
+      if (s.includes('el.value !== undefined')) { if (typed) return want; return ''; }
+      if (s.includes('contenteditable') && s.includes('textarea')) return JSON.stringify({ t: true, c: true });
+      if (s.includes('el.focus();') && s.includes('return true')) return true;
+      if (s.includes('data-testid="post-button"')) return JSON.stringify({ found: false });
+      return null;
+    },
+    send: async (method, params, sid) => {
+      if (method === 'Input.insertText') { inserts.push({ params, sid }); typed = true; }
+      return { result: {} };
+    },
+  };
+  const res = await adapter._submitViaDom(B, { sid: 'S-LANE' }, { id: 'x', alias: 'biz-x', rating: 5, comment: want }, 1000);
+  assert.equal(res.ok, false);
+  assert.equal(res.error, 'submit_missing_or_disabled');
+  assert.ok(inserts.length >= 2, 'chunked typing must have happened');
+  assert.ok(inserts.every(i => i.sid === 'S-LANE'), 'every insert must carry the session id');
+});
+
+// ---------- Phu luc P0: one-shot post ignores the legacy queue ----------
+
+test('post only seeds the requested alias and never mixes in the legacy queue (P0)', () => {
+  const dir = tmpDir('post-legacy');
+  const files = fixture(dir);
+  pinTarget(dir, 'biz-legacy');
+  const legacy = path.join(dir, 'legacy');
+  fs.mkdirSync(legacy, { recursive: true });
+  const { DatabaseSync } = require('node:sqlite');
+  const db = new DatabaseSync(path.join(legacy, 'state.db'));
+  try {
+    db.exec('CREATE TABLE records (id INTEGER PRIMARY KEY AUTOINCREMENT, store TEXT, json TEXT)');
+    db.prepare('INSERT INTO records(store,json) VALUES(?,?)').run('queue', JSON.stringify({
+      alias: 'biz-legacy', need: 1, rating: 5, texts: [{ text: TEXT + ' legacy text', rating: 5 }],
+    }));
+  } finally { db.close(); }
+  const res = runCli(
+    ['post', '--alias', 'biz-1', '--rating', '5', '--text', TEXT, '--accounts', files.accounts, '--no-auto-enrich', '--offline', '--rate', '20', '--data', dir, '--json'],
+    { env: { YAR_DATA: legacy } },
+  );
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const chk = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    assert.equal(chk.db.prepare("SELECT COUNT(*) n FROM items WHERE target='biz-legacy'").get().n, 0, 'legacy target must not be seeded');
+    assert.equal(chk.db.prepare("SELECT COUNT(*) n FROM items WHERE target='biz-1'").get().n, 1);
+  } finally { chk.close(); }
+});
+
+// ---------- Phu luc P0: identity import keeps hiddenRate for new accounts ----------
+
+test('identity import applies hiddenRate/reviews for a brand-new account (P0)', () => {
+  const { cmdIdentity } = require('../src/cli/planCommands');
+  const dir = tmpDir('identity-new');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const cfg = loadConfig({ dataDir: dir });
+    const csv = path.join(dir, 'ids.csv');
+    fs.writeFileSync(csv, 'email,city,proxy,ageDays,reviews,hiddenRate,social\nnew@example.com,San Francisco,127.0.0.1:9000,400,12,0.25,\n');
+    const ctx = { cfg, bridge, log: { info() {}, warn() {}, debug() {} }, args: { flags: { action: 'import', email: csv } } };
+    const out = cmdIdentity(ctx);
+    assert.equal(out.ok, true);
+    const acc = bridge.getAccount('new@example.com');
+    assert.equal(acc.hidden_rate, 0.25);
+    assert.equal(acc.review_count, 12);
+    assert.equal(acc.age_days, 400);
+  } finally { bridge.close(); }
+});
+

@@ -101,6 +101,10 @@ function inlineTarget(alias, text, rating) {
     texts: text ? [{ text: String(text), rating: r, owner: true }] : [],
     priority: '',
     status: 'pending',
+    // A one-shot `post`/`seed --alias` always schedules a NEW review with an
+    // account that has not reviewed this alias yet, even when the alias already
+    // has a DONE review from another account.
+    incremental: true,
   };
 }
 
@@ -163,8 +167,12 @@ class Seeder {
       ? [...parseTargetsFile(opts.targetsFile, opts.text, opts.rating), ...inline]
       : parseTargetsFile(opts.targetsFile, opts.text, opts.rating);
 
+    // Accounts are merged from three sources with different column names: the
+    // SQLite table uses snake_case, legacy/file rows may use camelCase. Normalize
+    // on read and only forward keys that actually carry a value, so a seed run
+    // can never blank out real history (review_count, last_*, session_json).
     const accounts = new Map();
-    for (const row of this.bridge.db.prepare('SELECT * FROM accounts').all()) accounts.set(row.email, row);
+    for (const row of this.bridge.db.prepare('SELECT * FROM accounts').all()) accounts.set(row.email, { ...row });
     for (const a of legacy.accounts) {
       const cur = accounts.get(a.email) || {};
       accounts.set(a.email, { ...cur, ...a, email: a.email, pass: a.pass || cur.pass, state: a.state || cur.state || 'new' });
@@ -186,6 +194,7 @@ class Seeder {
     // Persist account/target identity rows first: planning reads geo columns from
     // the same tables the action engine will use. Dry-run never writes.
     if (!opts.dryRun) {
+      const both = (row, snake, camel) => (row[snake] !== undefined ? row[snake] : row[camel]);
       for (const a of accounts.values()) {
         if (!a.pass) continue;
         const state = String(a.state || '');
@@ -197,14 +206,19 @@ class Seeder {
           state: /dead|banned|closed|removed/i.test(state) ? state
             : /needs_email/i.test(state) ? state
               : (state === 'new' ? 'new' : 'valid'),
-          class: a.class || null,
-          session: a.session || null,
-          lastLoginAt: a.lastLoginAt || null,
-          lastIp: a.lastIp || null,
-          reviewCount: a.reviewCount || 0,
-          lastReviewAt: a.lastReviewAt || null,
-          city: a.city, tz: a.tz, locale: a.locale, stickyProxyId: a.sticky_proxy_id,
-          profileDir: a.profile_dir, ageDays: a.age_days, hiddenRate: a.hidden_rate,
+          class: a.class !== undefined ? a.class : undefined,
+          // DB rows keep their session_json; only a genuinely new session from
+          // the legacy source is forwarded (undefined => bridge keeps current).
+          session: a.session,
+          lastLoginAt: both(a, 'last_login_at', 'lastLoginAt'),
+          lastIp: both(a, 'last_ip', 'lastIp'),
+          reviewCount: both(a, 'review_count', 'reviewCount'),
+          lastReviewAt: both(a, 'last_review_at', 'lastReviewAt'),
+          city: a.city, tz: a.tz, locale: a.locale,
+          stickyProxyId: both(a, 'sticky_proxy_id', 'stickyProxyId'),
+          profileDir: both(a, 'profile_dir', 'profileDir'),
+          ageDays: both(a, 'age_days', 'ageDays'),
+          hiddenRate: both(a, 'hidden_rate', 'hiddenRate'),
         });
       }
       for (const q of live) this.bridge.upsertTarget({ alias: q.alias, name: q.name || undefined });
@@ -275,7 +289,11 @@ class Seeder {
       if (!meta || !meta.biz) { skipped.notEnriched += Math.max(1, Number(q.need || 1)); continue; }
 
       const done = Math.max(Number(q.done) || 0, bridgeDone.get(q.alias) || 0);
-      const left = Math.max(0, Number(q.need || 1) - done);
+      // Incremental one-shots always schedule `need` NEW reviews; file-based
+      // queues keep the "top up to need" semantics.
+      const left = q.incremental === true
+        ? Math.max(1, Number(q.need || 1))
+        : Math.max(0, Number(q.need || 1) - done);
       if (!left) continue;
 
       // Same target cooldown function the action engine calls.

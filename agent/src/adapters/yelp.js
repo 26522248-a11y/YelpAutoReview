@@ -514,7 +514,10 @@ class YelpAdapter {
     };
     if (job.timeVisited !== false) {
       const tz = job.tz || (this.cfg && this.cfg.recon && this.cfg.recon.defaultTz) || null;
-      input.timeVisited = timeVisitedFor(job.ts, tz, job.id);
+      // ExecuteEngine samples timeVisited from the target's hours_json. Respect
+      // it verbatim; timeVisitedFor() is only the no-hours fallback.
+      const direct = Number(job.timeVisited);
+      input.timeVisited = Number.isFinite(direct) && direct > 0 ? direct : timeVisitedFor(job.ts, tz, job.id);
     }
     return input;
   }
@@ -654,6 +657,7 @@ class YelpAdapter {
           const work = this._createInBrowser(ctx, {
             ...input,
             alias: job.alias || null,
+            biz: job.biz || input.businessEncid || null,
             city: job.city || null,
             ts: job.ts,
             id: job.id,
@@ -662,6 +666,7 @@ class YelpAdapter {
             locale: job.locale || 'en-US',
             tz: job.tz || null,
             onPhase: job.onPhase || null,
+            resolveVisit: job.resolveVisit || null,
             signal: ac.signal,
           });
           work.catch(() => {});
@@ -1214,7 +1219,7 @@ class YelpAdapter {
         const chunk = text.slice(i, i + size);
         i += chunk.length;
         // eslint-disable-next-line no-await-in-loop
-        await B.send('Input.insertText', { text: chunk }).catch(() => {});
+        await B.send('Input.insertText', { text: chunk }, sid).catch(() => {});
         // eslint-disable-next-line no-await-in-loop
         await sleep(60 + rng.int(0, 140));
       }
@@ -1391,6 +1396,7 @@ class YelpAdapter {
     const input = {
       ...this._createInput(job),
       alias: job.alias || null,
+      biz: job.biz || null,
       city: job.city || null,
       ts: job.ts,
       id: job.id,
@@ -1399,6 +1405,7 @@ class YelpAdapter {
       tz: job.tz || null,
       dryRun: true,
       handle: job.handle || null,
+      resolveVisit: job.resolveVisit || null,
     };
     return this.browserSem.use(() => withTimeout(
       this._createInBrowser(ctx, input),
@@ -1581,7 +1588,7 @@ class YelpAdapter {
             const ts = input.resolveVisit(journey.hours);
             if (Number(ts)) {
               input.ts = Number(ts);
-              input.timeVisited = timeVisitedFor(Number(ts), journey.tz || input.tz, input.id);
+              input.timeVisited = Number(ts);
             }
           } catch (e) { /* hours are soft: keep the sampled fallback */ }
         }

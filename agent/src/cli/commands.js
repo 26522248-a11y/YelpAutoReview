@@ -274,49 +274,53 @@ async function cmdSeed(ctx) {
     });
   }
   const seeder = new Seeder({ cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log, observer });
-  const enrich = await seeder.autoEnrich({
-    aliases: [...aliasSet], targets: inlineTargets, offline: !!ctx.cfg.offline,
-    autoEnrich: autoEnrich,
-  });
-  const plan = seeder.plan({
-    accountsFile: f.accounts,
-    targetsFile: f.targets,
-    inlineTargets,
-    fromLegacy,
-    accountsOnly: !!f.accountsOnly,
-    onlyTargets: !!f.targetsOnly,
-    text: f.text,
-    rating: f.rating,
-    limit: f.limit || ctx.cfg.limits.default,
-    all: !!f.all,
-    dryRun: !!f.dryRun,
-  });
-  plan.enrich = enrich;
-  const failedEnrich = enrich.rows.filter(r => !r.complete);
-  const ok = plan.items > 0 || plan.dryRun;
-  return {
-    ok,
-    code: CODES.OK,
-    exit: EXIT.OK,
-    summary: {
-      mode: plan.dryRun ? 'dry-run' : 'applied',
-      added: plan.items,
-      skippedExists: plan.skipped.exists,
-      skippedNoText: plan.skipped.noText,
-      skippedNoAccount: plan.skipped.noAccount,
-      notEnriched: plan.skipped.notEnriched,
-      enriched: enrich.enriched,
-      enrichFailed: failedEnrich.length,
-      source: plan.source,
-      limitHit: plan.limitHit ? 'yes' : 'no',
-    },
-    data: plan,
-    next: plan.items > 0
-      ? ['node agent/bin/cli.js run --limit 1 --json', 'node agent/bin/cli.js status --json']
-      : (failedEnrich.length
-        ? ['node agent/bin/cli.js observe --enrich --alias ' + failedEnrich[0].alias + ' --json']
-        : ['node agent/bin/cli.js status --json']),
-  };
+  try {
+    const enrich = await seeder.autoEnrich({
+      aliases: [...aliasSet], targets: inlineTargets, offline: !!ctx.cfg.offline,
+      autoEnrich: autoEnrich,
+    });
+    const plan = seeder.plan({
+      accountsFile: f.accounts,
+      targetsFile: f.targets,
+      inlineTargets,
+      fromLegacy,
+      accountsOnly: !!f.accountsOnly,
+      onlyTargets: !!f.targetsOnly,
+      text: f.text,
+      rating: f.rating,
+      limit: f.limit || ctx.cfg.limits.default,
+      all: !!f.all,
+      dryRun: !!f.dryRun,
+    });
+    plan.enrich = enrich;
+    const failedEnrich = enrich.rows.filter(r => !r.complete);
+    const ok = plan.items > 0 || plan.dryRun;
+    return {
+      ok,
+      code: CODES.OK,
+      exit: EXIT.OK,
+      summary: {
+        mode: plan.dryRun ? 'dry-run' : 'applied',
+        added: plan.items,
+        skippedExists: plan.skipped.exists,
+        skippedNoText: plan.skipped.noText,
+        skippedNoAccount: plan.skipped.noAccount,
+        notEnriched: plan.skipped.notEnriched,
+        enriched: enrich.enriched,
+        enrichFailed: failedEnrich.length,
+        source: plan.source,
+        limitHit: plan.limitHit ? 'yes' : 'no',
+      },
+      data: plan,
+      next: plan.items > 0
+        ? ['node agent/bin/cli.js run --limit 1 --json', 'node agent/bin/cli.js status --json']
+        : (failedEnrich.length
+          ? ['node agent/bin/cli.js observe --enrich --alias ' + failedEnrich[0].alias + ' --json']
+          : ['node agent/bin/cli.js status --json']),
+    };
+  } finally {
+    if (observer) { try { observer.close(); } catch (e) { /* ignore */ } }
+  }
 }
 
 function buildAdapterFactory(ctx) {
@@ -342,22 +346,29 @@ async function seedOneShot(ctx, f) {
     });
   }
   const seeder = new Seeder({ cfg: ctx.cfg, bridge: ctx.bridge, log: ctx.log, observer });
-  const enrich = await seeder.autoEnrich({
-    aliases: [...aliasSet], targets: inlineTargets, offline: !!ctx.cfg.offline, autoEnrich,
-  });
-  const plan = seeder.plan({
-    accountsFile: f.accounts,
-    targetsFile: f.targets,
-    inlineTargets,
-    fromLegacy: !f.noLegacy,
-    text: f.text,
-    rating: f.rating,
-    limit: f.limit || ctx.cfg.limits.default,
-    all: !!f.all,
-    dryRun: !!f.dryRun,
-  });
-  plan.enrich = enrich;
-  return { plan, enrich, failedEnrich: enrich.rows.filter(r => !r.complete) };
+  try {
+    const enrich = await seeder.autoEnrich({
+      aliases: [...aliasSet], targets: inlineTargets, offline: !!ctx.cfg.offline, autoEnrich,
+    });
+    const plan = seeder.plan({
+      accountsFile: f.accounts,
+      targetsFile: f.targets,
+      inlineTargets,
+      fromLegacy: !f.noLegacy,
+      // An explicit --alias/--targets one-shot must never mix the legacy queue
+      // into the plan: `post` would run a stale, unrelated target.
+      onlyTargets: !!(f.alias || f.targets),
+      text: f.text,
+      rating: f.rating,
+      limit: f.limit || ctx.cfg.limits.default,
+      all: !!f.all,
+      dryRun: !!f.dryRun,
+    });
+    plan.enrich = enrich;
+    return { plan, enrich, failedEnrich: enrich.rows.filter(r => !r.complete) };
+  } finally {
+    if (observer) { try { observer.close(); } catch (e) { /* ignore */ } }
+  }
 }
 
 async function runExecution(ctx, opts = {}) {
@@ -457,6 +468,19 @@ async function cmdRun(ctx) {
   });
 }
 
+// A one-shot post/batch must not enrich or write while the worker owns the DB or
+// the operator has paused the agent. Checked BEFORE seedOneShot.
+async function guardOneShot(ctx) {
+  const daemon = await controlRequest(ctx.cfg, '/health');
+  if (daemon && daemon.ok) {
+    throw new AppError(CODES.LOCKED, 'daemon is running; stop it before a one-shot run', {
+      hint: 'Stop the daemon/service first; status/health remain available.',
+    });
+  }
+  const paused = readPause(ctx.cfg);
+  return paused.active ? paused : null;
+}
+
 async function cmdPost(ctx) {
   const f = ctx.args.flags;
   if (!f.alias) throw new AppError(CODES.USAGE_ERROR, 'post requires --alias');
@@ -464,6 +488,17 @@ async function cmdPost(ctx) {
   if (f.text != null) {
     const chk = require('../core/policy').checkText(f.text);
     if (!chk.ok) throw new AppError(CODES.NO_TEXT, chk.reason);
+  }
+  if (!f.dryRun) {
+    const paused = await guardOneShot(ctx);
+    if (paused) {
+      return {
+        ok: true, code: CODES.OK, exit: EXIT.OK,
+        summary: { paused: paused.kind, reason: paused.reason, processed: 0 },
+        data: { paused },
+        next: ['node agent/bin/cli.js resume --json', 'node agent/bin/cli.js status --json'],
+      };
+    }
   }
   const seeded = await seedOneShot(ctx, { ...f, limit: 1 });
   if (f.dryRun) {
@@ -478,7 +513,11 @@ async function cmdPost(ctx) {
   const sample = (seeded.plan.sample || [])[0];
   let itemId = sample && sample.id;
   if (!itemId) {
-    const row = ctx.bridge.db.prepare('SELECT id FROM items WHERE target=? ORDER BY updated_at DESC LIMIT 1').get(String(f.alias));
+    // Only reuse a genuinely outstanding job for this exact alias. Never fall
+    // back to a DONE row of another account and report a fake success.
+    const row = ctx.bridge.db.prepare(
+      "SELECT id FROM items WHERE target=? AND state IN ('PENDING','DEAD') ORDER BY updated_at DESC LIMIT 1",
+    ).get(String(f.alias));
     itemId = row && row.id;
   }
   if (!itemId) {
@@ -510,6 +549,17 @@ async function cmdPost(ctx) {
 
 async function cmdBatch(ctx) {
   const f = ctx.args.flags;
+  if (!f.dryRun) {
+    const paused = await guardOneShot(ctx);
+    if (paused) {
+      return {
+        ok: true, code: CODES.OK, exit: EXIT.OK,
+        summary: { paused: paused.kind, reason: paused.reason, processed: 0 },
+        data: { paused },
+        next: ['node agent/bin/cli.js resume --json', 'node agent/bin/cli.js status --json'],
+      };
+    }
+  }
   const seeded = await seedOneShot(ctx, { ...f, all: !!f.all });
   if (f.dryRun) {
     return {

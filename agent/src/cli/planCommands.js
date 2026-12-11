@@ -87,7 +87,7 @@ function pickLeastUsedProxy(ctx, city) {
   return candidates[0];
 }
 
-function syncAccountGeo(ctx, row) {
+function syncAccountGeo(ctx, row, isNew = false) {
   const email = String(row.email);
   const account = ctx.bridge.getAccount(email) || {};
   const hadPin = !!(account.metro || account.sticky_proxy_id);
@@ -115,8 +115,11 @@ function syncAccountGeo(ctx, row) {
     locale: p.locale,
     profileDir: path.join(ctx.cfg.profiles.dir, sha1(email)),
     ageDays: hadPin ? undefined : numOr(row.ageDays),
-    hiddenRate: account.hidden_rate == null ? numOr(row.hiddenRate) : undefined,
-    reviewCount: Number(account.review_count || 0) > 0 ? undefined : numOr(row.reviews),
+    // A brand-new row defaults hidden_rate to 0.0, so `== null` is false even
+    // though the CSV value was never applied. Use the explicit isNew flag for
+    // fresh rows and keep the non-laundering rule for known accounts.
+    hiddenRate: (isNew || account.hidden_rate == null) ? numOr(row.hiddenRate) : undefined,
+    reviewCount: (isNew || Number(account.review_count || 0) <= 0) ? numOr(row.reviews) : undefined,
   };
   if (proxy) {
     patch.stickyProxyId = proxy;
@@ -188,10 +191,11 @@ function cmdIdentity(ctx) {
       for (const r of rows) {
         // CSV is a geo map, not a password file: create a pass-less account row
         // when missing, but never reset state/link_attempts/strikes/hidden_rate.
-        if (!ctx.bridge.getAccount(r.email)) ctx.bridge.upsertAccount({ email: r.email, state: 'new' });
+        const isNew = !ctx.bridge.getAccount(r.email);
+        if (isNew) ctx.bridge.upsertAccount({ email: r.email, state: 'new' });
         imported++;
         if (!r.city) continue;
-        const out = syncAccountGeo(ctx, r);
+        const out = syncAccountGeo(ctx, r, isNew);
         if (out.error) { errors.push(`${r.email}:${out.error}`); continue; }
         if (out.skipped) { keptPin++; continue; }
         synced++;
@@ -210,7 +214,7 @@ function cmdIdentity(ctx) {
   return bad(`unknown identity action: ${action}`);
 }
 
-function cmdObserve(ctx) {
+async function cmdObserve(ctx) {
   const f = ctx.args.flags;
   if (f.report) {
     const report = ctx.bridge.observerReport({ limit: f.limit || 20 });
@@ -234,21 +238,24 @@ function cmdObserve(ctx) {
   try {
     if (f.enrich) {
       if (f.alias) {
-        return obs.enrichTarget(f.alias).then(row => ok({ alias: row.alias, complete: row.complete, city: row.city }, row,
-          ['node agent/bin/cli.js observe --verify --limit 50 --json']));
+        const row = await obs.enrichTarget(f.alias);
+        return ok({ alias: row.alias, complete: row.complete, city: row.city }, row,
+          ['node agent/bin/cli.js observe --verify --limit 50 --json']);
       }
-      return obs.enrichPending(f.limit || 10).then(rows => {
-        const complete = rows.filter(r => r.complete).length;
-        return ok({ enriched: rows.length, complete }, { rows }, ['node agent/bin/cli.js seed --dry-run --json']);
-      });
+      const rows = await obs.enrichPending(f.limit || 10);
+      const complete = rows.filter(r => r.complete).length;
+      return ok({ enriched: rows.length, complete }, { rows }, ['node agent/bin/cli.js seed --dry-run --json']);
     }
     if (f.verify) {
-      return obs.runDueChecks(f.limit || 50).then(r => ok(r, r, ['node agent/bin/cli.js observe --verify --limit 50 --json']));
+      const r = await obs.runDueChecks(f.limit || 50);
+      return ok(r, r, ['node agent/bin/cli.js observe --verify --limit 50 --json']);
     }
     const st = ctx.bridge.observerStats();
     return ok(st, st, ['node agent/bin/cli.js observe --enrich --limit 10 --json', 'node agent/bin/cli.js observe --verify --limit 50 --json']);
   } finally {
-    setImmediate(() => { try { obs.close(); } catch (e) { /* ignore */ } });
+    // Close only after every await above has settled. A setImmediate here would
+    // tear down keep-alive sockets mid-request.
+    try { obs.close(); } catch (e) { /* ignore */ }
   }
 }
 
