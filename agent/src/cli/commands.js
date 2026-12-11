@@ -460,6 +460,11 @@ async function cmdPost(ctx) {
       next: ['node agent/bin/cli.js status --json'],
     };
   }
+  if (existing && existing.state === 'DEAD') {
+    throw new AppError(CODES.USAGE_ERROR, `item ${itemId} is DEAD (${existing.error_code || 'blocked'})`, {
+      hint: `Inspect it, then unlock deliberately: node agent/bin/cli.js retry-dead --id ${itemId} --json`,
+    });
+  }
   const res = await runExecution(ctx, { limit: 1, id: itemId });
   res.summary.alias = f.alias;
   res.summary.itemId = itemId;

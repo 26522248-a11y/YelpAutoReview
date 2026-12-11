@@ -4,6 +4,7 @@
 // Pause is a kv row checked before every claim.
 
 const { sleep, jitter, now } = require('../core/util');
+const hygiene = require('../ops/hygiene');
 const { ExecuteEngine } = require('./execute');
 
 class DaemonEngine {
@@ -101,6 +102,7 @@ class DaemonEngine {
   async run() {
     try {
       this.bridge.recoverRunning();
+      try { hygiene.pruneRuntimeFiles(this.cfg, { log: this.log }); } catch (e) { /* best effort */ }
       while (!this.stopped && !(this.signal && this.signal.aborted)) {
         if (this.paused || this.bridge.isPaused()) {
           await sleep(jitter(Math.max(200, Number(this.cfg.timeouts.idlePollMs) * 4), 0.3), this.signal || undefined).catch(() => {});

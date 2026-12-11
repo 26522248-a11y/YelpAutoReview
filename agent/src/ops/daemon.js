@@ -159,10 +159,6 @@ class AgentDaemon {
     if (!this._lockGuardOnce()) return;
     const ok = this._diskGuardOnce();
     if (!ok) return;
-    try {
-      const swept = this.runtime && this.runtime.sweepBrowsers ? this.runtime.sweepBrowsers() : 0;
-      if (swept && this.log) this.log.info('browser_sessions_swept', { closed: swept });
-    } catch (e) { /* ignore */ }
     try { this._telemetryOnce(); } catch (e) { /* ignore */ }
     const day = new Date().toISOString().slice(0, 10);
     const hour = new Date().getHours();

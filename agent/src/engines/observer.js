@@ -298,6 +298,9 @@ class Observer {
     const found = new Map();
     const resolveRes = await this._batchRequest(chunk.map(a => this._resolveOp(a)), exitIndex);
     const resolveEntries = Array.isArray(resolveRes && resolveRes.json) ? resolveRes.json : [];
+    if (resolveEntries.some(e => e && e.errors)) {
+      throw new AppError(CODES.UNKNOWN_ERROR, 'gql batch resolve returned per-alias errors');
+    }
     for (let i = 0; i < chunk.length; i++) {
       const node = this._nodeOf(resolveEntries[i]);
       if (node && (node.encid || node.biz)) {
@@ -315,6 +318,9 @@ class Observer {
     if (feedable.length) {
       const feedRes = await this._batchRequest(feedable.map(([, v]) => this._feedOp(v.biz)), exitIndex);
       const feedEntries = Array.isArray(feedRes && feedRes.json) ? feedRes.json : [];
+      if (feedEntries.some(e => e && e.errors)) {
+        throw new AppError(CODES.UNKNOWN_ERROR, 'gql batch feed returned per-alias errors');
+      }
       for (let i = 0; i < feedable.length; i++) {
         const [alias, row] = feedable[i];
         const node = this._nodeOf(feedEntries[i]);
@@ -364,11 +370,11 @@ class Observer {
       const fusionKey = process.env[(this.cfg.observer && this.cfg.observer.fusionApiKeyEnv) || 'YELP_FUSION_API_KEY'];
       if (fusionKey) {
         const limit = Math.min(this._exitCount(), 5);
-        const out = await this._workerPool(missing, limit, async (alias, i) => {
+        const out = await this._workerPool(missing, limit, async (alias, i, slot) => {
           await new Promise(r => setTimeout(r, 100 + Math.floor(Math.random() * 200)));
           let parsed = await this._fusionBusiness(alias).catch(() => null);
           if (!parsed || !parsed.biz || !parsed.city) {
-            const gql = await this._gqlBusiness(alias, this._ctx(i)).catch(() => null);
+            const gql = await this._gqlBusiness(alias, this._ctx(slot)).catch(() => null);
             if (gql) parsed = { ...(parsed || {}), ...gql, source: 'gql' };
           }
           return [alias, parsed];
@@ -561,11 +567,11 @@ class Observer {
   // recommended must be *seen* in the public feed; everything else is not_found
   // only when both reads completed. A failed read leaves the encid unknown so
   // the cohort is retried instead of being closed as a missing review.
-  async verifyEncids(alias, encids) {
+  async verifyEncids(alias, encids, opts = {}) {
     this.init();
     const list = (Array.isArray(encids) ? encids : []).filter(Boolean);
     if (!list.length) return [];
-    const ctx = this._ctx();
+    const ctx = this._ctx(opts.exitIndex || 0);
     const out = new Map();
     const row = this.bridge.getTarget(alias);
     let biz = row && row.biz;
@@ -615,7 +621,7 @@ class Observer {
       let raw = null;
       let retryable = false;
       try {
-        const list = await this.verifyEncids(row.business_alias, [row.review_encid]);
+        const list = await this.verifyEncids(row.business_alias, [row.review_encid], { exitIndex: slot });
         const hit = (Array.isArray(list) ? list : []).find(x => x && x.encid === row.review_encid);
         if (hit) {
           raw = hit.state;

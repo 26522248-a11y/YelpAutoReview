@@ -37,6 +37,7 @@ class Runner {
     this.engine = null;
     this.stopping = false;
     this.timedOut = false;
+    this.infraStreak = 0;
     this._signalHandler = null;
     this.counters = this._blankCounters();
   }
@@ -115,6 +116,7 @@ class Runner {
     if (opts.id) filter.id = String(opts.id);
     this.stopping = false;
     this.timedOut = false;
+    this.infraStreak = 0;
     this.counters = this._blankCounters();
     this._installSignals();
 
@@ -148,7 +150,6 @@ class Runner {
 
       const { adapter, engine } = this._makeEngine();
       this.engine = engine;
-      let infraStreak = 0;
       let processed = 0;
       let stopped = 'no_work';
       try {
@@ -168,12 +169,12 @@ class Runner {
             try { this.bridge.retry(item.id, { code: res.code, message: String(e.message || e), nextRunAt: now() + 2000 }); } catch (x) { /* ignore */ }
           }
           this._record(res);
-          if (res.state === 'DONE') infraStreak = 0;
-          else if (this._infraFailure(res)) infraStreak++;
-          else infraStreak = 0;
-          if (infraStreak >= 5) {
+          if (res.state === 'DONE') this.infraStreak = 0;
+          else if (this._infraFailure(res)) this.infraStreak++;
+          else this.infraStreak = 0;
+          if (this.infraStreak >= 5) {
             stopped = 'infra_failures';
-            this.log.warn('runner_infra_stop', { streak: infraStreak, last: res.code });
+            this.log.warn('runner_infra_stop', { streak: this.infraStreak, last: res.code });
             break;
           }
           if (opts.rate) {

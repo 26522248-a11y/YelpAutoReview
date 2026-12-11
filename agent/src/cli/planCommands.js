@@ -115,7 +115,7 @@ function syncAccountGeo(ctx, row) {
     locale: p.locale,
     profileDir: path.join(ctx.cfg.profiles.dir, sha1(email)),
     ageDays: hadPin ? undefined : numOr(row.ageDays),
-    hiddenRate: hadPin ? undefined : numOr(row.hiddenRate),
+    hiddenRate: account.hidden_rate == null ? numOr(row.hiddenRate) : undefined,
     reviewCount: Number(account.review_count || 0) > 0 ? undefined : numOr(row.reviews),
   };
   if (proxy) {
@@ -179,27 +179,30 @@ function cmdIdentity(ctx) {
     if (!file) bad('identity --action import requires --email <file.csv>');
     if (!fs.existsSync(file)) bad(`identity file not found: ${file}`);
     const { rows, errors } = parseIdentityCsv(fs.readFileSync(file, 'utf8'));
-    let imported = 0;
-    let synced = 0;
-    let keptPin = 0;
-    let repinned = 0;
-    let autoPinned = 0;
-    for (const r of rows) {
-      // CSV is a geo map, not a password file: create a pass-less account row
-      // when missing, but never reset state/link_attempts/strikes.
-      if (!ctx.bridge.getAccount(r.email)) ctx.bridge.upsertAccount({ email: r.email, state: 'new' });
-      imported++;
-      if (!r.city) continue;
-      const out = syncAccountGeo(ctx, r);
-      if (out.error) { errors.push(`${r.email}:${out.error}`); continue; }
-      if (out.skipped) { keptPin++; continue; }
-      synced++;
-      if (out.hadPin && f.repin) repinned++;
-      if (out.autoPinned) autoPinned++;
-    }
+    const stats = ctx.bridge._tx(() => {
+      let imported = 0;
+      let synced = 0;
+      let keptPin = 0;
+      let repinned = 0;
+      let autoPinned = 0;
+      for (const r of rows) {
+        // CSV is a geo map, not a password file: create a pass-less account row
+        // when missing, but never reset state/link_attempts/strikes/hidden_rate.
+        if (!ctx.bridge.getAccount(r.email)) ctx.bridge.upsertAccount({ email: r.email, state: 'new' });
+        imported++;
+        if (!r.city) continue;
+        const out = syncAccountGeo(ctx, r);
+        if (out.error) { errors.push(`${r.email}:${out.error}`); continue; }
+        if (out.skipped) { keptPin++; continue; }
+        synced++;
+        if (out.hadPin && f.repin) repinned++;
+        if (out.autoPinned) autoPinned++;
+      }
+      return { imported, synced, keptPin, repinned, autoPinned };
+    });
     return ok(
-      { imported, synced, keptPin, repinned, autoPinned, errors: errors.length },
-      { imported, synced, keptPin, repinned, autoPinned, errors: errors.slice(0, 10) },
+      { ...stats, errors: errors.length },
+      { ...stats, errors: errors.slice(0, 10) },
       ['node agent/bin/cli.js identity --action summary --json'],
     );
   }

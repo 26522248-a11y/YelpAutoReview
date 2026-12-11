@@ -1083,7 +1083,7 @@ test('a magic link with no verifiable exit parks as needs_email + DEAD immediate
   } finally { bridge.close(); }
 });
 
-test('infra failure streak stops at 5 and success resets it', async () => {
+test('infra failure streak stops at 5 and a success resets it', async () => {
   const dir = tmpDir('infra');
   pinAccount(dir); pinTarget(dir); seedItem(dir);
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
@@ -1092,16 +1092,34 @@ test('infra failure streak stops at 5 and success resets it', async () => {
   cfg.action.maxAttempts = 100;
   cfg.action.retryBaseMs = 1;
   cfg.action.retryMaxMs = 1;
+  let mode = 'fail';
   const adapter = {
     openProfile: async () => ({ loggedIn: true, loginRequired: false, browser: fakeBrowser(), session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua' } }),
-    create: async () => { await sleep(5); throw new AppError(CODES.NETWORK_TIMEOUT, 'down'); },
+    create: async (ctx, job) => {
+      await sleep(5);
+      if (mode === 'fail') throw new AppError(CODES.NETWORK_TIMEOUT, 'down');
+      if (job.onPhase) await job.onPhase('submit');
+      return { status: 200, verdict: 'created', encid: 'OK-1', shape: {} };
+    },
     close() {},
   };
   const runner = new Runner({ cfg, bridge, proxies: null, forensics: null, offline: true, log: { debug() {}, info() {}, warn() {}, error() {} }, adapterFactory: () => adapter });
   try {
-    const out = await runner.run({ limit: 20, lock: false });
-    assert.equal(out.stopped, 'infra_failures');
-    assert.equal(out.processed, 5);
+    const four = await runner.run({ limit: 4, lock: false });
+    assert.equal(four.processed, 4);
+    assert.equal(runner.infraStreak, 4);
+    mode = 'ok';
+    await sleep(10);
+    const success = await runner.run({ limit: 1, lock: false });
+    assert.equal(success.done, 1);
+    assert.equal(runner.infraStreak, 0, 'success resets the in-RAM streak');
+    mode = 'fail';
+    bridge.db.prepare('UPDATE accounts SET last_action_at=0, last_review_at=0').run();
+    bridge.db.prepare('UPDATE targets SET last_action_at=0').run();
+    bridge.reset(bridge.db.prepare('SELECT id FROM items').get().id);
+    const five = await runner.run({ limit: 20, lock: false });
+    assert.equal(five.stopped, 'infra_failures');
+    assert.equal(five.processed, 5);
     assert.equal(runner._infraFailure({ state: 'DONE' }), false);
     assert.equal(runner._infraFailure({ state: 'PENDING', code: 'ACCOUNT_COOLDOWN' }), false);
     assert.equal(runner._infraFailure({ state: 'PENDING', code: 'LINK_ROTATE_RETRY' }), false);
