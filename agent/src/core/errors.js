@@ -132,7 +132,7 @@ function decideExit(outcome) {
   if (errors.CONFIG_ERROR || errors.USAGE_ERROR || errors.LOCKED) return EXIT.CONFIG;
   if (outcome.timedOut) return errors.CONFIG_ERROR ? EXIT.CONFIG : EXIT.TRANSIENT;
   if ((outcome.drift && outcome.drift.length) || errors.SCHEMA_DRIFT) return EXIT.DRIFT;
-  if (errors.PROXY_EXHAUSTED || errors.PROXY_DEAD || errors.PINNED_PROXY_DEAD || errors.NEEDS_EMAIL || errors.ACCOUNT_BANNED || outcome.resourceExhausted) return EXIT.RESOURCE;
+  if (errors.PROXY_EXHAUSTED || errors.PROXY_DEAD || errors.PINNED_PROXY_DEAD || errors.NEEDS_EMAIL || errors.ACCOUNT_BANNED || errors.SESSION_EXPIRED || errors.AUTH_INVALID || outcome.resourceExhausted) return EXIT.RESOURCE;
   if (errors.PINNED_PROXY_COOLDOWN) return EXIT.TRANSIENT;
   if ((outcome.proxyDead || 0) >= 3) return EXIT.RESOURCE;
   if (errors.RATE_LIMITED || (outcome.rateLimited || 0) > 0) return EXIT.TRANSIENT;

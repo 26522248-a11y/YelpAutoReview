@@ -1004,6 +1004,7 @@ test('a pre-submit proxy failure does not burn the target cooldown', async () =>
   const { res, row } = await runJobWith(dir, adapter);
   assert.equal(res.state, 'PENDING');
   assert.equal(row.error_code, CODES.PROXY_DEAD);
+  assert.equal(row.mutated, 0, 'a pre-submit failure is not a mutation');
   const b = new Bridge(path.join(dir, 'bridge.db'), {});
   try { assert.equal(b.getTarget('biz-1').last_action_at, null); } finally { b.close(); }
 });
@@ -1781,6 +1782,75 @@ test('a rolled-back star rating fails loud instead of clicking Post', async () =
   assert.equal(out.selected, false);
   assert.equal(out.attempt.retries, 1);
   assert.equal(sent.length, 6);
+});
+
+test('resource exit preserves the original error code', () => {
+  const { decideExit } = require('../src/core/errors');
+  const { selectResourceCode } = require('../src/cli/commands');
+  const outcome = { errors: { SESSION_EXPIRED: 2 }, mutated: 1 };
+  assert.equal(decideExit(outcome), 4);
+  assert.equal(selectResourceCode(outcome.errors), 'SESSION_EXPIRED');
+  assert.equal(selectResourceCode({ PINNED_PROXY_DEAD: 1, PROXY_EXHAUSTED: 2 }), 'PINNED_PROXY_DEAD');
+  assert.equal(selectResourceCode({ AUTH_INVALID: 1 }), 'AUTH_INVALID');
+  assert.equal(decideExit({ errors: { NEEDS_EMAIL: 1 } }), 4);
+});
+
+test('identity pin writes exactly the accounts row used by seed and execute', () => {
+  const dir = tmpDir('pin-geo');
+  const res = runCli(['identity', '--action', 'pin', '--email', 'pin@example.com', '--city', 'Seattle', '--proxy', '10.0.0.5:8080', '--age', '200', '--data', dir, '--json']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(res.json.data.account.city, 'Seattle');
+  assert.equal(res.json.data.account.tz, 'America/Los_Angeles');
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const row = b.getAccount('pin@example.com');
+    assert.equal(row.city, 'Seattle');
+    assert.equal(row.tz, 'America/Los_Angeles');
+    assert.equal(row.sticky_proxy_id, '10.0.0.5:8080');
+    assert.ok(row.profile_dir.includes('profiles'));
+  } finally { b.close(); }
+});
+
+test('a metro change is refused as geo-jumping before any browser opens', () => {
+  const dir = tmpDir('geo-jump');
+  const cfg = loadConfig({ dataDir: dir });
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.upsertAccount({ email: 'geo@example.com', pass: 'p', state: 'valid', city: 'Chicago', tz: 'America/Chicago', stickyProxyId: '127.0.0.1:9001', metro: 'New York' });
+    const engine = new ExecuteEngine({ cfg, bridge, adapter: { close() {} }, proxies: null, forensics: null, log: { debug() {}, info() {}, warn() {}, error() {} }, offline: true });
+    assert.throws(() => engine._loadAccount({ account: 'geo@example.com' }), e => e.code === 'ACCOUNT_GEO_UNPINNED');
+  } finally { bridge.close(); }
+});
+
+test('observer refuses the posting pool path and a missing observer pool', () => {
+  const { Observer } = require('../src/engines/observer');
+  const dir = tmpDir('observer-pool-guards');
+  const pool = path.join(dir, 'posting.txt');
+  fs.writeFileSync(pool, '127.0.0.1:9000\n');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    assert.throws(() => new Observer({ cfg: { proxiesFile: pool, observer: { proxyPoolPath: pool }, recon: {}, timeouts: {} }, bridge }), /must differ/);
+    const o = new Observer({ cfg: { proxiesFile: pool, observer: { proxyPoolPath: path.join(dir, 'missing.txt') }, recon: {}, timeouts: {} }, bridge, adapter: { close() {} } });
+    assert.throws(() => o.init(), /not found/);
+  } finally { bridge.close(); }
+});
+
+test('a target with biz+city but no hours is not re-enriched', async () => {
+  const { Observer } = require('../src/engines/observer');
+  const dir = tmpDir('enrich-skip-hours');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.observer.proxyPoolPath = path.join(dir, 'observers.txt');
+  fs.writeFileSync(cfg.observer.proxyPoolPath, '127.0.0.1:9000\n');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const noop = { debug() {}, info() {}, warn() {}, error() {} };
+  try {
+    bridge.upsertTarget({ alias: 'biz-hours', biz: 'BIZ', name: 'B', city: 'Norfolk', hoursJson: null });
+    const obs = new Observer({ cfg, bridge, log: noop, adapter: {}, proxies: { all: () => [], pick: () => null } });
+    let calls = 0;
+    obs.enrichTarget = async alias => { calls++; return { alias }; };
+    assert.deepEqual(await obs.enrichPending(10), []);
+    assert.equal(calls, 0);
+  } finally { bridge.close(); }
 });
 
 test('gateway proxies keep distinct full user identities for sticky pins', () => {
