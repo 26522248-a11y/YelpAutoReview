@@ -294,7 +294,7 @@ class ExecuteEngine {
       try {
         opened = await withTimeout(opening, checkMs, CODES.NETWORK_TIMEOUT);
       } catch (e) {
-        opening.then(late => { try { late && late.browser && late.browser.close(); } catch (x) { /* ignore */ } }).catch(() => {});
+        opening.then(late => { try { if (late && late.browser) hygiene.closeBrowser(late.browser, { log: this.log }); } catch (x) { /* ignore */ } }).catch(() => {});
         if (e && e.code && e.code !== CODES.NETWORK_TIMEOUT) throw e;
         throw new AppError(CODES.NETWORK_TIMEOUT, `profile check did not resolve in ${checkMs}ms`, {
           hint: 'Re-run later with a different proxy; do not delete cookies or re-auth by hand.',
@@ -652,7 +652,9 @@ class ExecuteEngine {
         return { id: item.id, state: 'ERROR', code: info.code, ms: now() - t0, mutated };
       }
     } finally {
-      await this._closeBrowser(browser, profileDir);
+      // `browser` may be null when _login failed after _openSession had already
+      // opened one; this.active still points at it, so never leak that Chrome.
+      await this._closeBrowser(browser || this.active, profileDir);
     }
   }
 }

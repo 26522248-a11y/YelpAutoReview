@@ -14,7 +14,7 @@ const ROOT = path.resolve(__dirname, '..', '..');
 const CLI = path.join(ROOT, 'agent', 'bin', 'cli.js');
 
 const { parse, usageText } = require('../src/cli/args');
-const { redactText, redactDeep, sanitizeHtml } = require('../src/core/redact');
+const { redactText, redactDeep, sanitizeHtml, maskScalar } = require('../src/core/redact');
 const { Bridge } = require('../src/state/bridge');
 const { sleep } = require('../src/core/util');
 const { load: loadConfig } = require('../src/core/config');
@@ -664,7 +664,7 @@ test('deleted engine files stay deleted and the new engine has no session handof
   ]) assert.equal(fs.existsSync(path.join(ROOT, rel)), false, rel);
   const exec = fs.readFileSync(path.join(ROOT, 'agent', 'src', 'engines', 'execute.js'), 'utf8');
   assert.ok(!/SessionContext/.test(exec));
-  assert.ok(/_closeBrowser\(browser, profileDir\)/.test(exec));
+  assert.ok(/_closeBrowser\(browser \|\| this\.active, profileDir\)/.test(exec));
   assert.ok(/markMutated/.test(exec));
   const yelp = fs.readFileSync(path.join(ROOT, 'agent', 'src', 'adapters', 'yelp.js'), 'utf8');
   assert.ok(!/Math\.random\(/.test(yelp));
@@ -1455,13 +1455,24 @@ test('policy.checkGraph blocks small-page overlap, 72h lockstep and near-bicliqu
     const lock96 = policy.checkGraph(bridge.db, 'a@x.com', 'lockstep-target');
     assert.ok(!lock96.blockers.includes('lockstep:72h'), '96h outside the 72h window');
 
-    // Near-biclique: three accounts on one target is a density block.
+    // Near-biclique: three INDEPENDENT accounts on one target have no shared
+    // small page, so density is 0 and the pair is allowed.
     bridge.upsertTarget({ alias: 'dense-target', biz: 'B6', reviewCount: 60 });
     add('c1@x.com', 'dense-target', 'DONE');
     add('c2@x.com', 'dense-target', 'DONE');
     add('c3@x.com', 'dense-target', 'DONE');
     const dense = policy.checkGraph(bridge.db, 'new@x.com', 'dense-target');
-    assert.ok(dense.blockers.some(x => x.startsWith('density:')), JSON.stringify(dense));
+    assert.ok(!dense.blockers.some(x => x.startsWith('density:')), JSON.stringify(dense));
+    assert.equal(dense.density, 0);
+
+    // ...but three accounts that also share small pages are a real biclique.
+    for (const acc of ['c1@x.com', 'c2@x.com', 'c3@x.com']) {
+      add(acc, 'shared-1', 'DONE');
+      add(acc, 'shared-2', 'DONE');
+    }
+    const biclique = policy.checkGraph(bridge.db, 'new@x.com', 'dense-target');
+    assert.ok(biclique.blockers.some(x => x.startsWith('density:')), JSON.stringify(biclique));
+    assert.ok(biclique.density > 0.5);
   } finally { bridge.close(); }
 });
 
@@ -2244,7 +2255,6 @@ test('post only seeds the requested alias and never mixes in the legacy queue (P
 });
 
 // ---------- Phu luc P0: identity import keeps hiddenRate for new accounts ----------
-
 test('identity import applies hiddenRate/reviews for a brand-new account (P0)', () => {
   const { cmdIdentity } = require('../src/cli/planCommands');
   const dir = tmpDir('identity-new');
@@ -2262,4 +2272,191 @@ test('identity import applies hiddenRate/reviews for a brand-new account (P0)', 
     assert.equal(acc.age_days, 400);
   } finally { bridge.close(); }
 });
+
+// ---------- P1 regression: redaction never leaks secret fragments ----------
+
+test('redactDeep masks a long secret completely and keeps ISO timestamps (P1)', () => {
+  assert.equal(maskScalar('abcdefghijklmnopqrstuvwx'), '***');
+  assert.equal(redactDeep({ password: 'abcdefghijklmnopqrstuvwx' }).password, '***');
+  const stamp = '2026-12-11T13:29:40.123Z';
+  const out = redactText(`at ${stamp} login for user@example.com:s3cretPass`);
+  assert.ok(out.includes(stamp), out);
+  assert.ok(!out.includes('s3cretPass'), out);
+  assert.ok(!out.includes('user@example.com:s3cretPass'), out);
+  const proxied = redactText('proxy alice:hunter2 applied');
+  assert.ok(!proxied.includes('hunter2'), proxied);
+});
+
+// ---------- P1 regression: zero-write read-only commands ----------
+
+test('status/health on a pristine v1 dir create no files and keep the DB byte-identical (P1)', () => {
+  const crypto = require('crypto');
+  const dir = tmpDir('zero-write');
+  const file = path.join(dir, 'bridge.db');
+  const b = new Bridge(file, {});
+  try {
+    b.seedItems([{ account: 'z@example.com', target: 'biz-z', payload: { text: TEXT } }]);
+    // Simulate a v1 row that v2 would call PENDING.
+    b.db.prepare("UPDATE items SET state='NEW', next_run_at=0").run();
+    b.db.prepare('PRAGMA user_version=6').run();
+  } finally { b.close(); }
+  const hash = () => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  const listing = () => {
+    const out = [];
+    const walk = d => {
+      for (const name of fs.readdirSync(d)) {
+        const p = path.join(d, name);
+        out.push(path.relative(dir, p));
+        if (fs.statSync(p).isDirectory()) walk(p);
+      }
+    };
+    walk(dir);
+    return out.sort();
+  };
+  const beforeHash = hash();
+  const beforeFiles = listing();
+  const st = runCli(['status', '--data', dir, '--json']);
+  const he = runCli(['health', '--data', dir, '--json']);
+  assert.equal(st.status, 0, st.stdout + st.stderr);
+  assert.equal(he.status, 0, he.stdout + he.stderr);
+  assert.equal(st.json.data.ready.pending, 1, 'v1 NEW rows count as ready');
+  assert.deepEqual(listing(), beforeFiles, 'no new files/dirs');
+  assert.equal(hash(), beforeHash, 'DB must not change');
+});
+
+// ---------- P1 regression: claim(id) keeps the per-account RUNNING guard ----------
+
+test('claim by explicit id still refuses a second RUNNING item for the same account (P1)', () => {
+  const dir = tmpDir('claim-id-guard');
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    b.seedItems([
+      { account: 'same@example.com', target: 'biz-1', payload: { text: TEXT } },
+      { account: 'same@example.com', target: 'biz-2', payload: { text: TEXT + ' two' } },
+      { account: 'other@example.com', target: 'biz-3', payload: { text: TEXT + ' three' } },
+    ]);
+    const id1 = b.db.prepare("SELECT id FROM items WHERE target='biz-1'").get().id;
+    const id2 = b.db.prepare("SELECT id FROM items WHERE target='biz-2'").get().id;
+    const id3 = b.db.prepare("SELECT id FROM items WHERE target='biz-3'").get().id;
+    assert.ok(b.claim({ id: id1 }));
+    assert.equal(b.claim({ id: id2 }), null, 'same account already runs');
+    assert.ok(b.claim({ id: id3 }), 'another account may still be claimed');
+  } finally { b.close(); }
+});
+
+// ---------- P1 regression: autoEnrich issues one batched call ----------
+
+test('Seeder.autoEnrich batches every missing alias into one enrichMany call (P1)', async () => {
+  const { Seeder } = require('../src/state/seed');
+  const dir = tmpDir('autoenrich-batch');
+  const cfg = loadConfig({ dataDir: dir });
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  let calls = 0;
+  let seen = null;
+  const observer = {
+    enrichMany: async (aliases) => {
+      calls++;
+      seen = aliases.slice();
+      return aliases.map(a => ({ alias: a, complete: true, city: 'Norfolk', source: 'stub' }));
+    },
+  };
+  try {
+    const seeder = new Seeder({ cfg, bridge, observer, log: { info() {}, warn() {}, debug() {} } });
+    const out = await seeder.autoEnrich({ aliases: ['biz-a', 'biz-b', 'biz-c'] });
+    assert.equal(calls, 1);
+    assert.deepEqual(seen.sort(), ['biz-a', 'biz-b', 'biz-c']);
+    assert.equal(out.checked, 3);
+    assert.equal(out.enriched, 3);
+  } finally { bridge.close(); }
+});
+
+// ---------- P1 regression: Runner honours action.ratePerSec by default ----------
+
+test('Runner uses action.ratePerSec when --rate is not passed (P1)', async () => {
+  const dir = tmpDir('runner-rate');
+  pinAccount(dir); pinTarget(dir); seedItem(dir);
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = true;
+  cfg.action.ratePerSec = 10; // 100ms between jobs
+  const adapter = profileAdapter();
+  const runner = new Runner({ cfg, bridge, proxies: null, forensics: null, offline: true, log: { debug() {}, info() {}, warn() {}, error() {} }, adapterFactory: () => adapter });
+  try {
+    const t0 = Date.now();
+    const out = await runner.run({ limit: 1, lock: false });
+    const ms = Date.now() - t0;
+    assert.equal(out.done, 1);
+    assert.ok(ms >= 80, `expected the configured pacing delay, got ${ms}ms`);
+  } finally { bridge.close(); }
+});
+
+// ---------- P1 regression: execute closes a Chrome opened before login failed ----------
+
+test('a failed login still closes the Chrome opened by openProfile (P1)', async () => {
+  const dir = tmpDir('login-close');
+  pinAccount(dir); pinTarget(dir); seedItem(dir);
+  const browser = fakeBrowser();
+  const adapter = {
+    openProfile: async () => ({ loggedIn: false, loginRequired: true, browser, session: null }),
+    login: async () => { throw new AppError(CODES.NETWORK_TIMEOUT, 'login timeout'); },
+    create: async () => { throw new Error('must not create'); },
+    close() {},
+  };
+  const { res } = await runJobWith(dir, adapter);
+  assert.equal(res.state, 'PENDING');
+  assert.equal(browser.closed, true, 'the opened browser must be closed in finally');
+});
+
+// ---------- P1 regression: enrichment never downgrades a real review_count ----------
+
+test('observer enrichMany keeps the existing review_count when the feed omits it (P1)', async () => {
+  const { Observer } = require('../src/engines/observer');
+  const dir = tmpDir('observer-count');
+  const posting = path.join(dir, 'posting.txt');
+  const observing = path.join(dir, 'observer.txt');
+  fs.writeFileSync(posting, '127.0.0.1:9000\n');
+  fs.writeFileSync(observing, '127.0.0.1:9100\n');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const adapter = {
+    _gqlBatch: async (ctx, ops) => ({
+      json: ops.map(op => op.operationName === 'NotRecommendedReviewsPageData'
+        ? { data: { businessByEncidOrAlias: { encid: 'BIZ-K', name: 'K' } } }
+        : { data: { business: { city: 'Norfolk', reviewCount: undefined } } }),
+    }),
+    close() {},
+  };
+  const proxies = { all: () => [{ host: '127.0.0.1', port: 9100 }], pick: () => ({ host: '127.0.0.1', port: 9100, kind: 'http', key: 'k' }) };
+  const cfg = { proxiesFile: posting, observer: { proxyPoolPath: observing, cohortsDays: [1] }, recon: { proxyTtlSec: 60 }, timeouts: { resolveMs: 1000 } };
+  const oldKey = process.env.YELP_FUSION_API_KEY;
+  delete process.env.YELP_FUSION_API_KEY;
+  try {
+    bridge.upsertTarget({ alias: 'biz-keep', biz: null, city: null, reviewCount: 55 });
+    const o = new Observer({ cfg, bridge, adapter, proxies });
+    await o.enrichMany(['biz-keep']);
+    assert.equal(bridge.getTarget('biz-keep').review_count, 55, 'COALESCE must keep the old count');
+    assert.equal(bridge.getTarget('biz-keep').city, 'Norfolk');
+  } finally {
+    if (oldKey === undefined) delete process.env.YELP_FUSION_API_KEY; else process.env.YELP_FUSION_API_KEY = oldKey;
+    bridge.close();
+  }
+});
+
+// ---------- P1 regression: relay never sends plaintext HTTP from the VPS IP ----------
+
+test('relay returns 502 for plain http when a proxy is pinned (P1)', async () => {
+  const { relay } = require('../src/browser/loginfarm');
+  const live = new Set();
+  const server = relay({ px: { host: '127.0.0.1', port: 9999 } }, live);
+  await new Promise((res, rej) => { server.once('error', rej); server.listen(0, '127.0.0.1', res); });
+  const port = server.address().port;
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/anything`);
+    assert.equal(res.status, 502);
+    await res.text();
+  } finally {
+    await new Promise(r => server.close(r));
+  }
+});
+
+
 

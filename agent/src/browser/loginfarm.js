@@ -18,6 +18,13 @@ function relay(ref, live) {
   const s = http.createServer((q, rs) => {
     rs.on('error', () => {}); q.on('error', () => {});
     try {
+      // Fail closed: with a pinned exit, a plaintext request must never leave
+      // from the VPS IP. CONNECT (https) is tunnelled in the 'connect' handler.
+      if (ref.px) {
+        rs.writeHead(502, { 'content-type': 'text/plain' });
+        rs.end('Bad Gateway');
+        return;
+      }
       const u = new URL(q.url);
       const pr = http.request({ host: u.hostname, port: u.port || 80, method: q.method, path: u.pathname + u.search, headers: { ...q.headers, host: u.host } }, r => { rs.writeHead(r.statusCode, r.headers); r.pipe(rs); });
       pr.on('error', () => rs.destroy()); q.pipe(pr);
@@ -98,6 +105,7 @@ async function openBrowser(o = {}) {
 
   let id = 0;
   const pend = new Map();
+  const evPending = new Set();
   // CDP event fan-out. Network.requestWillBeSent / responseReceived /
   // Page.frameNavigated are needed by the submit path; responses are not enough.
   const listeners = new Map();
@@ -107,6 +115,15 @@ async function openBrowser(o = {}) {
     listeners.set(method, set);
     return () => { try { set.delete(fn); } catch (e) { /* ignore */ } };
   };
+  // A closed socket must release every promise still waiting on a reply; a hung
+  // pend entry would keep the process (and a fake "keep-alive") alive forever.
+  const abortPending = () => {
+    for (const [mid, f] of [...pend.entries()]) { pend.delete(mid); try { f({ error: { message: 'cdp connection closed' } }); } catch (e) { /* ignore */ } }
+    for (const f of [...evPending]) { try { f(null); } catch (e) { /* ignore */ } }
+    evPending.clear();
+  };
+  ws.addEventListener('close', abortPending);
+  ws.addEventListener('error', abortPending);
   ws.addEventListener('message', e => {
     let m; try { m = JSON.parse(e.data); } catch (x) { return; }
     if (m.method === 'Fetch.requestPaused') {
@@ -123,10 +140,22 @@ async function openBrowser(o = {}) {
   const sendS = (lane, m, p) => send(m, p, lane.sid);
   const ev = (lane, expr) => new Promise(res => {
     const mid = Math.floor(Math.random() * 1e9);
-    const h = x => { try { const m = JSON.parse(x.data); if (m.id === mid) { ws.removeEventListener('message', h); res(m.result && m.result.result ? m.result.result.value : null); } } catch (e) {} };
+    let timer = null;
+    let done = false;
+    const finish = v => {
+      if (done) return;
+      done = true;
+      if (timer) clearTimeout(timer);
+      try { ws.removeEventListener('message', h); } catch (e) { /* ignore */ }
+      evPending.delete(finish);
+      res(v);
+    };
+    const h = x => { try { const m = JSON.parse(x.data); if (m.id === mid) finish(m.result && m.result.result ? m.result.result.value : null); } catch (e) { /* ignore */ } };
+    evPending.add(finish);
     ws.addEventListener('message', h);
-    try { ws.send(JSON.stringify({ id: mid, method: 'Runtime.evaluate', params: { expression: expr, returnByValue: true, awaitPromise: true }, sessionId: lane.sid })); } catch (e) {}
-    setTimeout(() => { try { ws.removeEventListener('message', h); } catch (e) {} res(null); }, 45000);
+    try { ws.send(JSON.stringify({ id: mid, method: 'Runtime.evaluate', params: { expression: expr, returnByValue: true, awaitPromise: true }, sessionId: lane.sid })); } catch (e) { finish(null); }
+    timer = setTimeout(() => finish(null), 45000);
+    if (timer.unref) timer.unref();
   });
 
   let first = null;
@@ -556,4 +585,4 @@ async function createInPage(B, lane, payload) {
   return { status: o.s || 0, text: String(o.b || '') };
 }
 
-module.exports = { loginFarm, openBrowser, createInPage, captureSession, setupTab, hydrate, arm, mint, csrfOf, checkProfileSession, classifyLoginResponse, PROFILE_IN_PAGE, DEFAULT_POST };
+module.exports = { loginFarm, openBrowser, createInPage, captureSession, setupTab, hydrate, arm, mint, csrfOf, checkProfileSession, classifyLoginResponse, relay, PROFILE_IN_PAGE, DEFAULT_POST };

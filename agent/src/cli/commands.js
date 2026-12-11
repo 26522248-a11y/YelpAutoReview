@@ -1094,8 +1094,8 @@ function cmdVersion(ctx) {
 // Registry consumed by the command context.
 const REGISTRY = {
   status: { run: cmdStatus, lock: false, readOnly: true },
-  health: { run: cmdHealth, lock: false },
-  inspect: { run: cmdInspect, lock: false },
+  health: { run: cmdHealth, lock: false, readOnly: true },
+  inspect: { run: cmdInspect, lock: false, readOnly: true },
   seed: { run: cmdSeed, lock: true, lockUnlessDryRun: true },
   identity: { run: cmdIdentity, lock: false },
   observe: { run: cmdObserve, lock: false },
@@ -1114,9 +1114,9 @@ const REGISTRY = {
   pause: { run: cmdPause, lock: false },
   resume: { run: cmdResume, lock: false },
   doctor: { run: cmdDoctor, lock: false },
-  snapshot: { run: cmdSnapshot, lock: false },
-  help: { run: cmdHelp, lock: false },
-  version: { run: cmdVersion, lock: false },
+  snapshot: { run: cmdSnapshot, lock: false, readOnly: true },
+  help: { run: cmdHelp, lock: false, readOnly: true },
+  version: { run: cmdVersion, lock: false, readOnly: true },
 };
 
 function needsLock(parsed) {

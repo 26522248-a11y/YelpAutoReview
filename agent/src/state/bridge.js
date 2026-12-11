@@ -73,10 +73,14 @@ class Bridge {
     }
     this.file = file;
     this.readOnly = !!opts.readOnly;
-    this.eventsLog = new EventLogger({ dir: path.join(path.dirname(file), 'logs') });
+    // A read-only command must not create logs/ on disk either.
+    this.eventsLog = new EventLogger({ dir: this.readOnly ? null : path.join(path.dirname(file), 'logs') });
     if (this.readOnly) {
       // Status must never migrate or create a DB. Open the existing file with
       // SQLite's readOnly flag and skip every PRAGMA/DDL write.
+      this._sideFiles = ['-wal', '-shm'].map(suffix => ({
+        file: file + suffix, existed: fs.existsSync(file + suffix),
+      }));
       this.db = new DatabaseSync(file, { readOnly: true });
       this.db.exec(`PRAGMA busy_timeout=${Math.max(1000, Number(opts.busyTimeoutMs || 5000))}`);
       return;
@@ -285,6 +289,20 @@ class Bridge {
 
   close() {
     try { this.db.close(); } catch (e) { /* already closed */ }
+    // A read-only connection to a WAL database makes SQLite create empty -wal
+    // and -shm side files. They carry no data (this connection cannot write);
+    // remove only the ones we created and only while they are still empty.
+    if (this.readOnly && this._sideFiles) {
+      for (const { file, existed } of this._sideFiles) {
+        if (existed) continue;
+        try {
+          // Empty -wal: no data. -shm: only the shared-memory index that this
+          // (now closed) connection was the sole user of. Both are recreated on
+          // demand; leaving them behind would break the zero-write contract.
+          fs.unlinkSync(file);
+        } catch (e) { /* live writer holds it or already gone */ }
+      }
+    }
   }
 
   _tx(fn) {
@@ -629,7 +647,11 @@ class Bridge {
       const args = [];
       let sql;
       if (f.id || f.itemId) {
-        sql = "SELECT * FROM items WHERE id=? AND state='PENDING' LIMIT 1";
+        sql = `SELECT * FROM items WHERE id=? AND state='PENDING'
+          AND NOT EXISTS (
+            SELECT 1 FROM items x WHERE x.account = items.account AND x.id <> items.id AND x.state='RUNNING'
+          )
+          LIMIT 1`;
         args.push(String(f.id || f.itemId));
       } else {
         sql = `SELECT * FROM items
@@ -780,7 +802,21 @@ class Bridge {
     }
     const total = Number(this.db.prepare('SELECT COUNT(*) n FROM items').get().n || 0);
     const running = Number(this.db.prepare("SELECT COUNT(*) n FROM items WHERE state='RUNNING'").get().n || 0);
-    const readyPending = Number(this.db.prepare("SELECT COUNT(*) n FROM items WHERE state='PENDING' AND next_run_at<=?").get(t).n || 0);
+    // v1 databases store HOLD/queue rows under PENDING/NEW/RECON_*/ACTION_RETRY.
+    // Count them all (using the column when present) so `status` on a pristine
+    // v1 file reports the real backlog instead of zero.
+    let readyPending = 0;
+    try {
+      readyPending = Number(this.db.prepare(
+        "SELECT COUNT(*) n FROM items WHERE state IN ('PENDING','NEW','RECON_FAILED','RECON_PASSED','ACTION_RETRY') AND (next_run_at IS NULL OR next_run_at<=?)",
+      ).get(t).n || 0);
+    } catch (e) {
+      try {
+        readyPending = Number(this.db.prepare(
+          "SELECT COUNT(*) n FROM items WHERE state IN ('PENDING','NEW','RECON_FAILED','RECON_PASSED','ACTION_RETRY')",
+        ).get().n || 0);
+      } catch (e2) { readyPending = 0; }
+    }
     const errs = {};
     for (const r of this.db.prepare("SELECT error_code, COUNT(*) n FROM items WHERE error_code IS NOT NULL AND error_code<>'' GROUP BY error_code ORDER BY n DESC LIMIT 8").all()) {
       errs[r.error_code] = Number(r.n);

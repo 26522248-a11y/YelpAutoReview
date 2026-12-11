@@ -14,9 +14,9 @@ const SECRET_KEY = /(^|[_-])(pass(word|wd)?|pwd|cookie|cookies|token|authorizati
 const COOKIE_NAMES = 'zss|ys|csrftok|hcaptcha_response|session|sessionid|_csrf|xsrf';
 
 function maskScalar(v) {
-  if (typeof v !== 'string') return '***';
-  if (v.length <= 8) return '***';
-  return v.slice(0, 2) + '***' + v.slice(-2);
+  // A secret is never partially revealed: no prefix/suffix of the value leaves
+  // this boundary.
+  return '***';
 }
 
 function redactText(input, max = 4000) {
@@ -33,6 +33,14 @@ function redactText(input, max = 4000) {
   t = t.replace(/\b((?:https?|socks5h?):\/\/)[^\s/@:]+:[^\s/@]+@/gi, '$1***@');
   // proxy file format host:port:user:pass
   t = t.replace(/\b([a-z0-9.-]+:\d{2,5}):[^\s:]+:[^\s:]+/gi, '$1:***:***');
+  // credential context: "proxy user:pass", "auth=user:pass", "account ...:..."
+  t = t.replace(
+    /\b(proxy|auth|cred|credential|account|login)\b(\s*[:=]?\s*)("?)[^\s,;"']{2,}:[^\s,;"']+(\3)/gi,
+    '$1$2***:***',
+  );
+  // bare email:password (never an ISO timestamp: the left side must be an email)
+  t = t.replace(/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}:[^\s,;"']+/g,
+    m => m.slice(0, m.lastIndexOf(':')) + ':***');
   // key=value / "key": "value"
   t = t.replace(/\b(password|passwd|pwd|token|authorization|api[_-]?key|secret|zss|csrf)\b\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;}]+)/gi, '$1=***');
   return t.length > max ? t.slice(0, max) + '…' : t;

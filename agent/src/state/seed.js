@@ -126,17 +126,32 @@ class Seeder {
     if (!this.observer || opts.autoEnrich === false || opts.offline) return result;
     const aliases = new Set(opts.aliases || []);
     for (const q of (opts.targets || [])) if (q && q.alias) aliases.add(q.alias);
+    const missing = [];
     for (const alias of aliases) {
       const row = this.bridge.getTarget(alias);
       if (row && row.biz && row.city) continue;
-      result.checked++;
-      try {
-        const out = await this.observer.enrichTarget(alias);
-        result.rows.push({ alias, complete: !!(out && out.complete), error: (out && out.error) || null, source: (out && out.source) || null });
-        if (out && out.complete) result.enriched++;
-      } catch (e) {
-        result.rows.push({ alias, complete: false, error: String((e && e.message) || e).slice(0, 160) });
-      }
+      missing.push(alias);
+    }
+    result.checked = missing.length;
+    if (!missing.length) return result;
+    // One batched call: enrichMany reuses one exit per worker and issues one
+    // resolve + one feed request per chunk instead of one round-trip per alias.
+    let rows = [];
+    try {
+      rows = await this.observer.enrichMany(missing);
+    } catch (e) {
+      rows = missing.map(alias => ({ alias, complete: false, error: String((e && e.message) || e).slice(0, 160) }));
+    }
+    const byAlias = new Map((rows || []).map(r => [String(r && r.alias), r]));
+    for (const alias of missing) {
+      const out = byAlias.get(alias);
+      result.rows.push({
+        alias,
+        complete: !!(out && out.complete),
+        error: (out && out.error) || (out ? null : 'not_found'),
+        source: (out && out.source) || null,
+      });
+      if (out && out.complete) result.enriched++;
     }
     return result;
   }

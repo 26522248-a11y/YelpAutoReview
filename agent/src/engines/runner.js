@@ -114,6 +114,11 @@ class Runner {
     const filter = {};
     if (opts.accountId) filter.accountId = String(opts.accountId);
     if (opts.id) filter.id = String(opts.id);
+    // The configured pacing is the default; --rate still overrides it and
+    // --rate 0 disables the delay explicitly.
+    const rate = opts.rate !== undefined
+      ? opts.rate
+      : Number((this.cfg.action && this.cfg.action.ratePerSec) || 0);
     this.stopping = false;
     this.timedOut = false;
     this.infraStreak = 0;
@@ -177,8 +182,8 @@ class Runner {
             this.log.warn('runner_infra_stop', { streak: this.infraStreak, last: res.code });
             break;
           }
-          if (opts.rate) {
-            const delay = Math.max(0, Math.round(1000 / Math.max(0.01, Number(opts.rate))));
+          if (rate) {
+            const delay = Math.max(0, Math.round(1000 / Math.max(0.01, Number(rate))));
             if (delay) await sleep(jitter(delay, 0.1)).catch(() => {});
           }
         }

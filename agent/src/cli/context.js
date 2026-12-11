@@ -181,20 +181,23 @@ async function runCli(argv) {
         offline: !!parsed.flags.offline,
       });
       if (parsed.flags.logLevel) cfg.log.level = parsed.flags.logLevel;
-      ensureDirs(cfg);
-      // Force every child (Chrome profile, temp files) under agent/data/tmp so
-      // orphan reaping can target our own processes precisely.
-      process.env.TMP = cfg.tmpDir;
-      process.env.TEMP = cfg.tmpDir;
-      process.env.TMPDIR = cfg.tmpDir;
-      log = createLogger(cfg, { cmd: parsed.cmd, level: cfg.log.level, verbose: !!parsed.flags.verbose });
-      // A dead PID left by a crashed daemon must not look like a live lock.
-      try {
-        if (!readOnlyCmd) {
+      if (readOnlyCmd) {
+        // Zero-write contract: no directories, no log files, no pid cleanup.
+        log = { file: null, info() {}, warn() {}, error() {}, debug() {} };
+      } else {
+        ensureDirs(cfg);
+        // Force every child (Chrome profile, temp files) under agent/data/tmp so
+        // orphan reaping can target our own processes precisely.
+        process.env.TMP = cfg.tmpDir;
+        process.env.TEMP = cfg.tmpDir;
+        process.env.TMPDIR = cfg.tmpDir;
+        log = createLogger(cfg, { cmd: parsed.cmd, level: cfg.log.level, verbose: !!parsed.flags.verbose });
+        // A dead PID left by a crashed daemon must not look like a live lock.
+        try {
           const { cleanStalePidFile } = require('../ops/daemon');
           cleanStalePidFile(cfg, { log });
-        }
-      } catch (e) { /* cleanup is best effort */ }
+        } catch (e) { /* cleanup is best effort */ }
+      }
     } catch (e) {
       const env = errorEnvelope(parsed.cmd, e, startedAt);
       emit(env, jsonMode);
@@ -218,7 +221,7 @@ async function runCli(argv) {
             return ro;
           }
         } catch (e) { /* unreadable v1 DB: report an empty read-only view */ }
-        return new Bridge(':memory:', {});
+        return new Bridge(':memory:', { readOnly: true });
       })()
       : new Bridge(cfg.bridge.file, {
         busyTimeoutMs: cfg.timeouts.dbBusyMs,

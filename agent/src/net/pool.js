@@ -106,52 +106,63 @@ function connectTcp(host, port, timeoutMs, signal) {
 
 async function httpConnect(proxy, host, port, timeoutMs, signal) {
   const sock = await connectTcp(proxy.host, proxy.port, timeoutMs, signal);
-  const auth = proxy.u || proxy.p
-    ? `Proxy-Authorization: Basic ${Buffer.from(`${proxy.u || ''}:${proxy.p || ''}`).toString('base64')}\r\n`
-    : '';
-  sock.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n${auth}Proxy-Connection: keep-alive\r\n\r\n`);
-  const head = await readUntil(sock, Buffer.from('\r\n\r\n'), { timeoutMs, signal, max: 16384 });
-  const text = head.toString('latin1');
-  const m = /^HTTP\/\d\.\d\s+(\d{3})/.exec(text);
-  if (!m) throw taggedError('bad proxy CONNECT response', CODES.PROXY_DEAD);
-  const status = Number(m[1]);
-  if (status !== 200) {
-    const e = taggedError(`proxy CONNECT rejected with ${status}`, status === 407 ? CODES.PROXY_DEAD : CODES.NETWORK_TIMEOUT, status);
+  try {
+    const auth = proxy.u || proxy.p
+      ? `Proxy-Authorization: Basic ${Buffer.from(`${proxy.u || ''}:${proxy.p || ''}`).toString('base64')}\r\n`
+      : '';
+    sock.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n${auth}Proxy-Connection: keep-alive\r\n\r\n`);
+    const head = await readUntil(sock, Buffer.from('\r\n\r\n'), { timeoutMs, signal, max: 16384 });
+    const text = head.toString('latin1');
+    const m = /^HTTP\/\d\.\d\s+(\d{3})/.exec(text);
+    if (!m) throw taggedError('bad proxy CONNECT response', CODES.PROXY_DEAD);
+    const status = Number(m[1]);
+    if (status !== 200) {
+      const e = taggedError(`proxy CONNECT rejected with ${status}`, status === 407 ? CODES.PROXY_DEAD : CODES.NETWORK_TIMEOUT, status);
+      throw e;
+    }
+    return sock;
+  } catch (e) {
+    // Never leak a TCP socket when the proxy refuses (407) or times out.
+    try { sock.destroy(); } catch (x) { /* ignore */ }
     throw e;
   }
-  return sock;
 }
 
 async function socks5Connect(proxy, host, port, timeoutMs, signal) {
   const sock = await connectTcp(proxy.host, proxy.port, timeoutMs, signal);
-  const end = now() + timeoutMs;
-  const left = () => Math.max(1, end - now());
-  const needAuth = !!(proxy.u || proxy.p);
-  sock.write(Buffer.from(needAuth ? [0x05, 0x02, 0x00, 0x02] : [0x05, 0x01, 0x00]));
-  const greeting = await readExact(sock, 2, left(), signal);
-  if (greeting[0] !== 0x05) throw taggedError('not a socks5 proxy', CODES.PROXY_DEAD);
-  if (greeting[1] === 0x02) {
-    const u = Buffer.from(proxy.u || '');
-    const p = Buffer.from(proxy.p || '');
-    sock.write(Buffer.concat([Buffer.from([0x01, u.length]), u, Buffer.from([p.length]), p]));
-    const authRes = await readExact(sock, 2, left(), signal);
-    if (authRes[1] !== 0x00) throw taggedError('socks5 auth rejected', CODES.PROXY_DEAD, 407);
-  } else if (greeting[1] !== 0x00) {
-    throw taggedError('socks5: no acceptable auth method', CODES.PROXY_DEAD);
+  try {
+    const end = now() + timeoutMs;
+    const left = () => Math.max(1, end - now());
+    const needAuth = !!(proxy.u || proxy.p);
+    sock.write(Buffer.from(needAuth ? [0x05, 0x02, 0x00, 0x02] : [0x05, 0x01, 0x00]));
+    const greeting = await readExact(sock, 2, left(), signal);
+    if (greeting[0] !== 0x05) throw taggedError('not a socks5 proxy', CODES.PROXY_DEAD);
+    if (greeting[1] === 0x02) {
+      const u = Buffer.from(proxy.u || '');
+      const p = Buffer.from(proxy.p || '');
+      sock.write(Buffer.concat([Buffer.from([0x01, u.length]), u, Buffer.from([p.length]), p]));
+      const authRes = await readExact(sock, 2, left(), signal);
+      if (authRes[1] !== 0x00) throw taggedError('socks5 auth rejected', CODES.PROXY_DEAD, 407);
+    } else if (greeting[1] !== 0x00) {
+      throw taggedError('socks5: no acceptable auth method', CODES.PROXY_DEAD);
+    }
+    const hostBuf = Buffer.from(host);
+    const portBuf = Buffer.from([(port >> 8) & 0xff, port & 0xff]);
+    sock.write(Buffer.concat([Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]), hostBuf, portBuf]));
+    const head = await readExact(sock, 4, left(), signal);
+    if (head[0] !== 0x05 || head[1] !== 0x00) {
+      throw taggedError(`socks5 CONNECT failed (code ${head[1]})`, head[1] === 0x02 ? CODES.PROXY_DEAD : CODES.NETWORK_TIMEOUT);
+    }
+    if (head[3] === 0x01) await readExact(sock, 4 + 2, left(), signal);
+    else if (head[3] === 0x03) {
+      const len = await readExact(sock, 1, left(), signal);
+      await readExact(sock, len[0] + 2, left(), signal);
+    } else if (head[3] === 0x04) await readExact(sock, 16 + 2, left(), signal);
+    return sock;
+  } catch (e) {
+    try { sock.destroy(); } catch (x) { /* ignore */ }
+    throw e;
   }
-  const hostBuf = Buffer.from(host);
-  const portBuf = Buffer.from([(port >> 8) & 0xff, port & 0xff]);
-  sock.write(Buffer.concat([Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]), hostBuf, portBuf]));
-  const head = await readExact(sock, 4, left(), signal);
-  if (head[0] !== 0x05 || head[1] !== 0x00) {
-    throw taggedError(`socks5 CONNECT failed (code ${head[1]})`, head[1] === 0x02 ? CODES.PROXY_DEAD : CODES.NETWORK_TIMEOUT);
-  }
-  if (head[3] === 0x01) await readExact(sock, 4 + 2, left(), signal);
-  else if (head[3] === 0x03) {
-    const len = await readExact(sock, 1, left(), signal);
-    await readExact(sock, len[0] + 2, left(), signal);
-  } else if (head[3] === 0x04) await readExact(sock, 16 + 2, left(), signal);
-  return sock;
 }
 
 async function openTunnel(proxy, host, port, timeoutMs, signal) {

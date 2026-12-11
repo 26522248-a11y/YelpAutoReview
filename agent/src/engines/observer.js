@@ -411,13 +411,17 @@ class Observer {
       }
       const parsed = got.get(alias);
       if (parsed) {
+        const count = Number(parsed.reviewCount);
         writes.push({
           alias, biz: parsed.biz || null, name: parsed.name || null, city: parsed.city || null, tz: null,
           hoursJson: parsed.hours ? JSON.stringify(parsed.hours) : null,
-          reviewCount: parsed.reviewCount || 0, enrichedAt: now(),
+          // null (not 0) so COALESCE(excluded.review_count, targets.review_count)
+          // never overwrites a real review_count with an unread value.
+          reviewCount: Number.isFinite(count) && count > 0 ? count : null,
+          enrichedAt: now(),
         });
       } else {
-        writes.push({ alias, biz: null, name: null, city: null, tz: null, hoursJson: null, reviewCount: 0, enrichedAt: now() });
+        writes.push({ alias, biz: null, name: null, city: null, tz: null, hoursJson: null, reviewCount: null, enrichedAt: now() });
       }
     }
     if (writes.length) this.bridge.upsertTargetsBatch(writes);

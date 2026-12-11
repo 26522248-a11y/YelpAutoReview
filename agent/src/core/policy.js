@@ -189,7 +189,7 @@ function preflight({ cfg, account, target, alias, text, nowMs, bridge }) {
 // One SQL gate for all three graph rules. The target is skipped when it is a
 // large page (>=100 reviews): sharing a popular restaurant is not a coupling
 // signal. For smaller pages the same query checks overlap (<=2 shared small
-// pages), 72h lockstep and near-biclique density.
+// pages), the 72h lockstep and near-biclique link density.
 function checkGraph(db, account, target, legacyData = null) {
   const alias = typeof target === 'string' ? target : (target && (target.alias || target.target));
   if (!db || !account || !alias) return { ok: false, wouldBlock: false, blockers: ['graph_missing_input'], warnings: [] };
@@ -202,13 +202,17 @@ function checkGraph(db, account, target, legacyData = null) {
   }
   const small = reviewCount < 50;
   const since = now() - 72 * 3600e3;
-  let counts = { overlap: 0, lockstep: 0, deg: 0, on_alias: 0 };
+  let counts = { overlap: 0, lockstep: 0, k: 0 };
   try {
     counts = db.prepare(`
-      WITH peers AS (
+      WITH small_targets AS (
+        SELECT alias FROM targets WHERE COALESCE(review_count, 0) < 50
+      ),
+      peers AS (
         SELECT i.account AS peer,
                COUNT(DISTINCT i.target) AS shared
         FROM items i
+        JOIN small_targets st ON st.alias = i.target
         WHERE i.account <> ?
           AND i.state = 'DONE'
           AND i.target IN (SELECT target FROM items WHERE account = ? AND state = 'DONE')
@@ -228,11 +232,6 @@ function checkGraph(db, account, target, legacyData = null) {
           AND peer.updated_at >= ?
           AND now2.updated_at >= ?
         LIMIT 1
-      ),
-      density AS (
-        SELECT COUNT(*) AS deg,
-               COUNT(DISTINCT CASE WHEN state IN ('DONE','RUNNING','PENDING') THEN account END) AS on_alias
-        FROM items WHERE target = ?
       )
       SELECT
         COALESCE((SELECT MAX(shared + CASE WHEN EXISTS (
@@ -240,44 +239,72 @@ function checkGraph(db, account, target, legacyData = null) {
           WHERE t.account = peers.peer AND t.target = ? AND t.state IN ('DONE','RUNNING')
         ) THEN 1 ELSE 0 END) FROM peers), 0) AS overlap,
         (SELECT COUNT(*) FROM lockstep) AS lockstep,
-        (SELECT deg FROM density) AS deg,
-        (SELECT on_alias FROM density) AS on_alias
+        (SELECT COUNT(DISTINCT account) FROM items
+          WHERE target = ? AND state IN ('DONE','RUNNING','PENDING')) AS k
     `).get(
       String(account), String(account), String(alias),
       String(alias), String(account), String(alias), since, since, since,
-      String(alias), String(alias),
+      String(alias),
+      String(alias),
     ) || counts;
   } catch (e) {
     return { ok: false, wouldBlock: false, blockers: [`graph_query_failed:${String(e.message || e).slice(0, 80)}`], warnings: [] };
   }
 
+  // Near-biclique: real link density of the account set S already on this alias.
+  // k accounts -> k*(k-1)/2 possible pairs; a pair is "linked" when both accounts
+  // also share at least one OTHER small page. A table with UNIQUE(account,target)
+  // would make the naive ratio always 1.0, so density is computed from pairs.
+  const k = Number(counts.k || 0);
+  let linkedPairs = 0;
+  let density = 0;
+  if (k >= 3) {
+    try {
+      const r = db.prepare(`
+        SELECT COUNT(*) AS pairs FROM (
+          SELECT a.account AS u, b.account AS v
+          FROM items a
+          JOIN items b ON b.target = a.target AND b.account > a.account AND b.target <> ?
+          JOIN targets t ON t.alias = a.target AND COALESCE(t.review_count, 0) < 50
+          WHERE a.state IN ('DONE','RUNNING','PENDING')
+            AND b.state IN ('DONE','RUNNING','PENDING')
+            AND a.account IN (SELECT account FROM items WHERE target=? AND state IN ('DONE','RUNNING','PENDING'))
+            AND b.account IN (SELECT account FROM items WHERE target=? AND state IN ('DONE','RUNNING','PENDING'))
+          GROUP BY a.account, b.account
+        )`).get(String(alias), String(alias), String(alias));
+      linkedPairs = Number(r && r.pairs || 0);
+    } catch (e) { linkedPairs = 0; }
+    const possible = k * (k - 1) / 2;
+    density = possible > 0 ? linkedPairs / possible : 0;
+  }
+
   const blockers = [];
   const warnings = [];
   let overlap = Number(counts.overlap || 0);
-  // Legacy stage history lives in RAM; merge its shared-target count without a
-  // second database query.
+  // Legacy stage history lives in RAM. Count each distinct small alias shared
+  // with a peer exactly once (the alias under test is never part of "shared").
   const legacyReviews = Array.isArray(legacyData && legacyData.reviews) ? legacyData.reviews : [];
-  if (legacyReviews.length) {
-    const mine = new Set(legacyReviews.filter(r => String(r.email) === String(account)).map(r => String(r.alias)));
+  if (legacyReviews.length && small) {
+    const mine = new Set(
+      legacyReviews.filter(r => String(r.email) === String(account)).map(r => String(r.alias)),
+    );
     const byPeer = new Map();
     for (const r of legacyReviews) {
       if (!r || String(r.email) === String(account)) continue;
       const a = String(r.alias);
-      if (!mine.has(a) && a !== String(alias)) continue;
-      byPeer.set(String(r.email), (byPeer.get(String(r.email)) || 0) + 1);
+      if (a === String(alias) || !mine.has(a)) continue;
+      const peer = String(r.email);
+      if (!byPeer.has(peer)) byPeer.set(peer, new Set());
+      byPeer.get(peer).add(a);
     }
-    for (const [peer, n] of byPeer) {
+    for (const [peer, shared] of byPeer) {
       const onTarget = legacyReviews.some(r => String(r.email) === peer && String(r.alias) === String(alias));
-      overlap = Math.max(overlap, n + (onTarget ? 1 : 0));
+      overlap = Math.max(overlap, shared.size + (onTarget ? 1 : 0));
     }
   }
   if (small && overlap > 2) blockers.push(`overlap:${overlap}>2:small`);
-  else if (!small && overlap > 2) blockers.push(`overlap:${overlap}>2`);
   if (Number(counts.lockstep || 0) > 0) blockers.push('lockstep:72h');
-  const deg = Number(counts.deg || 0);
-  const onAlias = Number(counts.on_alias || 0);
-  const density = deg ? onAlias / deg : 0;
-  if (deg >= 3 && onAlias >= 3 && density > 0.5) blockers.push(`density:${Math.round(density * 100) / 100}>0.5`);
+  if (k >= 3 && density > 0.5) blockers.push(`density:${Math.round(density * 100) / 100}>0.5`);
   const wouldBlock = blockers.length > 0;
   return {
     ok: !wouldBlock,
@@ -285,8 +312,10 @@ function checkGraph(db, account, target, legacyData = null) {
     alias: String(alias),
     reviewCount,
     small,
-    deg,
-    onAlias,
+    deg: k,
+    onAlias: k,
+    linkedPairs,
+    density,
     blockers,
     warnings,
   };
