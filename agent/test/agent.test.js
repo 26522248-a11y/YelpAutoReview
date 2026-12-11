@@ -401,6 +401,36 @@ test('identity import --auto-pin assigns the least-used same-state exit and resp
   } finally { check.close(); }
 });
 
+test('status --json is read-only: items/accounts/observer/storage, no migration, DB unchanged', () => {
+  const crypto = require('crypto');
+  const dir = tmpDir('status-ro');
+  const file = path.join(dir, 'bridge.db');
+  const b = new Bridge(file, {});
+  try {
+    b.seedItems([{ account: 's@example.com', target: 'biz-s', payload: { text: TEXT } }]);
+    const it = b.claim();
+    b.complete(it.id, { verdict: 'created', encid: 'R-S', status: 200 });
+    b.upsertAccount({ email: 's@example.com', pass: 'p', state: 'valid', city: 'Norfolk', tz: 'America/New_York', stickyProxyId: '127.0.0.1:9000' });
+    b.scheduleObserverChecks(it.id, 'biz-s', 'R-S', [1, 3], 'test');
+    b.db.prepare('PRAGMA user_version=6').run();
+  } finally { b.close(); }
+  const hash = () => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+  const before = hash();
+  const res = runCli(['status', '--data', dir, '--json']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(res.json.data.readOnly, true);
+  for (const key of ['items', 'accounts', 'observer', 'storage']) assert.ok(res.json.data[key], key);
+  assert.equal(res.json.data.items.total, 1);
+  assert.equal(res.json.data.counts.DONE, 1);
+  assert.equal(res.json.data.accounts.total, 1);
+  assert.equal(res.json.data.observer.total, 2);
+  assert.equal(res.json.data.storage.readOnly, true);
+  assert.equal(hash(), before, 'status must not write the DB');
+  const raw = new (require('node:sqlite').DatabaseSync)(file, { readOnly: true });
+  try { assert.equal(raw.prepare('PRAGMA user_version').get().user_version, 6); } finally { raw.close(); }
+  assert.equal(fs.readdirSync(dir).filter(f => /v1-backup/.test(f)).length, 0, 'status must not migrate');
+});
+
 test('startup recovery turns RUNNING back into PENDING', () => {  const dir = tmpDir('startup-recovery');
   const file = path.join(dir, 'bridge.db');
   const a = new Bridge(file, {});
@@ -978,6 +1008,28 @@ test('a pre-submit proxy failure does not burn the target cooldown', async () =>
   try { assert.equal(b.getTarget('biz-1').last_action_at, null); } finally { b.close(); }
 });
 
+test('a dead pinned proxy fails fast and a cooling pin defers without an attempt', () => {
+  const { parseProxies, ProxyPool } = require('../src/state/proxies');
+  const dir = tmpDir('pinned-health');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.offline = false;
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const mkPool = () => new ProxyPool({ items: parseProxies('10.9.9.9:8080\n') });
+  try {
+    const deadPool = mkPool();
+    const deadPx = deadPool.all()[0];
+    deadPool.health[deadPx.key] = { dead: true, until: 0 };
+    const dead = new ExecuteEngine({ cfg, bridge, adapter: { close() {} }, proxies: deadPool, forensics: null, log: { debug() {}, info() {}, warn() {}, error() {} }, offline: false });
+    assert.throws(() => dead._proxyFor({ email: 'd@x.com', sticky_proxy_id: deadPx.key }), e => e.code === 'PINNED_PROXY_DEAD');
+
+    const coolPool = mkPool();
+    const coolPx = coolPool.all()[0];
+    coolPool.report(coolPx, false, '429');
+    const cool = new ExecuteEngine({ cfg, bridge, adapter: { close() {} }, proxies: coolPool, forensics: null, log: { debug() {}, info() {}, warn() {}, error() {} }, offline: false });
+    assert.throws(() => cool._proxyFor({ email: 'c@x.com', sticky_proxy_id: coolPx.key }), e => e.code === 'PINNED_PROXY_COOLDOWN' && e.meta.retryAfterMs > 0);
+  } finally { bridge.close(); }
+});
+
 test('hours are backfilled from the journey and timeVisited stays inside them', async () => {
   const dir = tmpDir('hours');
   pinAccount(dir); pinTarget(dir, 'biz-1', { hoursJson: null }); seedItem(dir);
@@ -1178,6 +1230,32 @@ test('post runs one alias in one command and dry-run writes nothing', () => {
   assert.equal(real.json.summary.alias, 'biz-1');
 });
 
+test('post claims the requested itemId even when a higher-priority PENDING item exists', () => {
+  const dir = tmpDir('post-exact');
+  pinAccount(dir, 'wanted@example.com');
+  pinTarget(dir, 'biz-wanted');
+  pinAccount(dir, 'decoy@example.com');
+  pinTarget(dir, 'biz-decoy');
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    b.seedItems([
+      { account: 'wanted@example.com', target: 'biz-wanted', priority: 0, payload: { alias: 'biz-wanted', rating: 5, text: TEXT + ' wanted' } },
+      { account: 'decoy@example.com', target: 'biz-decoy', priority: 100, payload: { alias: 'biz-decoy', rating: 5, text: TEXT + ' decoy' } },
+    ]);
+  } finally { b.close(); }
+  const accounts = path.join(dir, 'accounts.txt');
+  fs.writeFileSync(accounts, 'wanted@example.com:pass1\ndecoy@example.com:pass1\n');
+  const res = runCli(['post', '--alias', 'biz-wanted', '--rating', '5', '--text', TEXT + ' wanted', '--accounts', accounts, '--no-auto-enrich', '--no-legacy', '--offline', '--rate', '20', '--data', dir, '--json']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(res.json.data.done, 1);
+  assert.equal(res.json.summary.alias, 'biz-wanted');
+  const check = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    assert.equal(check.byAccountTarget('wanted@example.com', 'biz-wanted').state, 'DONE');
+    assert.equal(check.byAccountTarget('decoy@example.com', 'biz-decoy').state, 'PENDING', 'higher-priority decoy must not be claimed');
+  } finally { check.close(); }
+});
+
 test('batch seeds and executes in one command', () => {
   const dir = tmpDir('batch');
   const files = fixture(dir);
@@ -1236,6 +1314,89 @@ test('seed and execute read one cooldown policy (no 24h/5min drift)', () => {
     assert.equal(v.ok, false);
     assert.ok(v.blockers.some(b => b.code === 'NO_TEXT'));
   } finally { bridge.close(); }
+});
+
+test('seed prefers same metro, allows one cross-metro pair, and keeps the account geo', () => {
+  const dir = tmpDir('seed-pair');
+  for (let i = 1; i <= 4; i++) pinAccount(dir, `user${i}@example.com`);
+  for (let i = 1; i <= 3; i++) pinTarget(dir, `biz-${i}`);
+  pinTarget(dir, 'biz-ny', { city: 'New York', tz: 'America/New_York', reviewCount: 20 });
+  const accounts = path.join(dir, 'accounts.txt');
+  const targets = path.join(dir, 'targets.txt');
+  fs.writeFileSync(accounts, Array.from({ length: 4 }, (_, i) => `user${i + 1}@example.com:pass${i + 1}`).join('\n') + '\n');
+  fs.writeFileSync(targets, [1, 2, 3].map(i => `biz-${i}|1|5|${TEXT} ${i}`).join('\n') + `\nbiz-ny|1|5|${TEXT} NY\n`);
+  const res = runCli(['seed', '--accounts', accounts, '--targets', targets, '--no-legacy', '--no-auto-enrich', '--all', '--data', dir, '--json']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(res.json.data.items, 4);
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const rows = b.db.prepare("SELECT target, account, payload_json FROM items WHERE state='PENDING'").all();
+    const cross = rows.filter(r => r.target === 'biz-ny');
+    assert.equal(cross.length, 1);
+    const p = JSON.parse(cross[0].payload_json);
+    assert.ok(p.softWarnings.includes('cross_metro'));
+    assert.equal(p.city, 'San Francisco');
+    assert.equal(p.tz, 'America/Los_Angeles');
+    assert.equal(b.getAccount(cross[0].account).sticky_proxy_id, '127.0.0.1:9000');
+  } finally { b.close(); }
+});
+
+test('normal seed never unlocks needs_email/link_attempts/strikes/hidden_rate', () => {
+  const dir = tmpDir('seed-lock');
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    b.upsertAccount({ email: 'locked@example.com', pass: 'p', state: 'needs_email', city: 'Norfolk', tz: 'America/New_York', stickyProxyId: '127.0.0.1:9000', linkAttempts: 2, hiddenRate: 0.25, strikes: 2 });
+  } finally { b.close(); }
+  const accounts = path.join(dir, 'accounts.txt');
+  fs.writeFileSync(accounts, 'locked@example.com:p\n');
+  const run = runCli(['seed', '--accounts', accounts, '--accounts-only', '--no-legacy', '--limit', '1', '--data', dir, '--json']);
+  assert.equal(run.status, 0, run.stdout + run.stderr);
+  const check = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const acc = check.getAccount('locked@example.com');
+    assert.equal(acc.state, 'needs_email');
+    assert.equal(acc.link_attempts, 2);
+    assert.equal(acc.strikes, 2);
+    assert.equal(acc.hidden_rate, 0.25);
+  } finally { check.close(); }
+});
+
+test('retry-dead is the explicit unlock for a needs_email account', () => {
+  const dir = tmpDir('unlock');
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  let id = null;
+  try {
+    b.upsertAccount({ email: 'unlock@example.com', pass: 'p', state: 'needs_email', linkAttempts: 2, city: 'Norfolk', tz: 'America/New_York', stickyProxyId: '127.0.0.1:9000' });
+    b.upsertTarget({ alias: 'biz-u', biz: 'BIZ-U', name: 'U', city: 'Norfolk', hoursJson: HOURS, reviewCount: 1 });
+    b.seedItems([{ account: 'unlock@example.com', target: 'biz-u', payload: { alias: 'biz-u', rating: 5, text: TEXT } }]);
+    id = b.db.prepare('SELECT id FROM items').get().id;
+    b.claim({ id });
+    b.dead(id, { code: 'NEEDS_EMAIL', message: 'magic link cap' });
+  } finally { b.close(); }
+  const res = runCli(['retry-dead', '--id', id, '--data', dir, '--json']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  const check = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const acc = check.getAccount('unlock@example.com');
+    assert.equal(acc.state, 'new');
+    assert.equal(acc.link_attempts, 0);
+    assert.equal(check.get(id).state, 'PENDING');
+  } finally { check.close(); }
+});
+
+test('account ranking prefers real history and cooldowns are 18-36h with jitter', () => {
+  const { jitterHours, accountGapHours, targetGapHours } = require('../src/state/seed');
+  const cfg = { accountCooldownMinH: 18, accountCooldownMaxH: 36 };
+  for (const email of ['a@x.com', 'b@x.com', 'c@x.com']) {
+    const h = accountGapHours(cfg, email);
+    assert.ok(h >= 18 && h <= 36);
+  }
+  assert.equal(jitterHours([24, 48], 'same'), jitterHours([24, 48], 'same'));
+  assert.notEqual(jitterHours([24, 48], 'a'), jitterHours([24, 48], 'b'));
+  const seedCfg = { targetSmallMax: 30, targetMediumMax: 150, targetSmallH: [24, 48], targetMediumH: [12, 24], targetLargeH: [6, 12], targetDefaultH: [24, 48] };
+  assert.ok(targetGapHours(seedCfg, 12, 't1') >= 24 && targetGapHours(seedCfg, 12, 't1') <= 48);
+  assert.ok(targetGapHours(seedCfg, 80, 't2') >= 12 && targetGapHours(seedCfg, 80, 't2') <= 24);
+  assert.ok(targetGapHours(seedCfg, 400, 't3') >= 6 && targetGapHours(seedCfg, 400, 't3') <= 12);
 });
 
 test('policy thresholds: weekly cap and tiered target gap', () => {
@@ -1510,6 +1671,118 @@ test('page shells and challenges are not classified as SCHEMA_DRIFT', () => {
   assert.equal(classifyPageLoad({ status: 200, html: big }).code, null);
 });
 
+test('listMyReviews parses the author profile and returns alias/encid pairs', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  adapter.cfg = { timeouts: { profileMs: 1000 } };
+  adapter.log = { debug() {}, info() {}, warn() {}, error() {} };
+  const paths = [];
+  adapter._pool = () => ({
+    request: async (o) => {
+      paths.push(o.path);
+      if (o.path === '/profile') return { status: 200, headers: {}, text: '<a href="/user_details?userid=USER-1">Reviews</a>' };
+      return { status: 200, headers: {}, text: '<a href="/biz/biz-x?hrid=ENCID123456789012">review</a><a href="/biz/biz-y?hrid=ENCID098765432109">review2</a>' };
+    },
+  });
+  const rows = await adapter.listMyReviews({ cookies: [], user_agent: 'ua' });
+  assert.deepEqual(paths, ['/profile', '/user_details?userid=USER-1']);
+  assert.deepEqual(rows, [
+    { alias: 'biz-x', encid: 'ENCID123456789012' },
+    { alias: 'biz-y', encid: 'ENCID098765432109' },
+  ]);
+});
+
+test('_waitStable accepts an interactive document with a rendered body', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const state = JSON.stringify({ url: 'https://www.yelp.com/biz/x', title: 'X - Yelp', status: 200, readyState: 'interactive', bytes: 250000, hasBody: true, bodyLen: 4200 });
+  const B = { ev: async (lane, expr) => (/querySelector/.test(expr) ? true : state) };
+  const t0 = Date.now();
+  const last = await adapter._waitStable(B, {}, { timeoutMs: 5000, marker: 'h1' });
+  assert.equal(last.readyState, 'interactive');
+  assert.ok(Date.now() - t0 < 3000);
+});
+
+test('journey records the URL it was navigating to before a timeout', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  adapter.log = { debug() {}, info() {}, warn() {}, error() {} };
+  adapter.cfg = { chrome: { cdpNavMs: 1500, dwellMinMs: 0, dwellMaxMs: 1, stepWaitMs: 1000 } };
+  const B = { send: async () => { throw new Error('hard timeout after 20000ms'); }, ev: async () => null };
+  const out = await adapter._browseJourney(B, { sid: 's' }, 's', { id: 'x', alias: 'biz-x', city: 'Norfolk' }, 1500);
+  assert.equal(out.journey.ok, false);
+  assert.match(out.journey.steps[0].url, /\/search\?find_desc=biz%20x/);
+  assert.equal(out.journey.steps[0].readyState, 'navigate_failed');
+});
+
+test('a real DataDome interstitial is still a challenge', () => {
+  const captcha = `<html><head><title>Access to this page has been denied</title></head><body><iframe src="https://geo.captcha-delivery.com/captcha/?initialCid=abc"></iframe></body></html>`;
+  assert.equal(classifyPageLoad({ status: 200, html: captcha }).code, 'CHALLENGE_BLOCKED');
+  assert.equal(classifyPageLoad({ status: 403, html: 'x'.repeat(60000) }).code, 'CHALLENGE_BLOCKED');
+});
+
+test('a visible dialog is captured for the submit attempt', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const modal = { htmlClass: 'modal-visible__09f24__ZTVkY', dialogClass: 'modal__09f24__abc', text: 'Verify you are a human', buttons: ['Close'], iframes: ['https://geo.captcha-delivery.com/captcha/'], count: 1 };
+  const out = await adapter._modalState({ ev: async () => JSON.stringify(modal) }, {});
+  assert.equal(out.iframes.length, 1);
+  assert.ok(/human/i.test(out.text));
+  assert.equal(await adapter._modalState({ ev: async () => null }, {}), null);
+});
+
+test('_submitViaDom refuses to submit when the CTA is edit-only', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const B = {
+    ev: async (lane, expr) => (String(expr).includes('ctaKindOf') ? JSON.stringify({ found: true, kind: 'edit', text: 'Edit review', href: '/writeareview/biz/X' }) : null),
+    send: async () => { throw new Error('must not click/submit'); },
+  };
+  const res = await adapter._submitViaDom(B, { sid: 's1' }, { id: 'x', alias: 'biz-x', rating: 5, comment: 'A real review body long enough to pass the guard.' }, 1000);
+  assert.equal(res.ok, false);
+  assert.equal(res.error, 'cta_edit_existing_review');
+  assert.equal(res.ctaCandidate.kind, 'edit');
+});
+
+test('CANNOT_CREATE_REVIEW_UPDATE classifies as already without encid', () => {
+  const a = Object.create(YelpAdapter.prototype);
+  const body = JSON.stringify([{ data: { createReview: { code: 'CANNOT_CREATE_REVIEW_UPDATE' } } }]);
+  const r = a._classify(200, body, false, JSON.parse(body));
+  assert.equal(r.verdict, 'already');
+  assert.equal(r.encid, null);
+});
+
+test('a widget without a rating label accepts the checked radio state', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const sent = [];
+  const B = {
+    ev: async (lane, expr) => {
+      const s = String(expr);
+      if (s.includes('candidates')) return JSON.stringify({ matched: true, count: 5, ratingText: '', candidates: [{ tag: 'input', x: 364, y: 265, w: 32, h: 32, hitOk: true, hitSummary: 'INPUT.y-css' }] });
+      if (s.includes('aria-checked')) return JSON.stringify({ checked: true, ariaChecked: '', ratingTextAfter: '' });
+      return null;
+    },
+    send: async (m, p) => { if (m === 'Input.dispatchMouseEvent') sent.push(p); return { result: {} }; },
+  };
+  const out = await adapter._selectStar(B, { sid: 'S1' }, 4);
+  assert.equal(out.selected, true);
+  assert.equal(out.attempt.acceptedBy, 'checked');
+  assert.equal(sent.length, 3);
+});
+
+test('a rolled-back star rating fails loud instead of clicking Post', async () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  const sent = [];
+  const B = {
+    ev: async (lane, expr) => {
+      const s = String(expr);
+      if (s.includes('candidates')) return JSON.stringify({ matched: true, count: 5, ratingText: 'Select your rating', candidates: [{ tag: 'label', x: 10, y: 10, w: 20, h: 20, hitSummary: 'x' }] });
+      if (s.includes('aria-checked')) return JSON.stringify({ checked: false, ariaChecked: 'false', ratingTextAfter: 'Select your rating' });
+      return null;
+    },
+    send: async (m, p) => { if (m === 'Input.dispatchMouseEvent') sent.push(p); return { result: {} }; },
+  };
+  const out = await adapter._selectStar(B, { sid: 'S1' }, 5);
+  assert.equal(out.selected, false);
+  assert.equal(out.attempt.retries, 1);
+  assert.equal(sent.length, 6);
+});
+
 test('gateway proxies keep distinct full user identities for sticky pins', () => {
   const { parseProxies, ProxyPool, keyOf } = require('../src/state/proxies');
   const items = parseProxies('gateway-user-a:pass-a\ngateway-user-b:pass-b\n');
@@ -1569,7 +1842,7 @@ test('killProcessTree kills a live child process tree', async () => {
   assert.equal(alive, false);
 });
 
-test('Runner SIGINT closes the browser and leaves the in-flight item PENDING with mutated preserved', async () => {
+test('Runner SIGINT releases agent.lock, closes the browser, and leaves the item PENDING with mutated preserved', async () => {
   const dir = tmpDir('graceful-stop');
   pinAccount(dir); pinTarget(dir); const id = seedItem(dir);
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
@@ -1586,26 +1859,23 @@ test('Runner SIGINT closes the browser and leaves the in-flight item PENDING wit
     create: async (ctx, job) => {
       if (job.onPhase) await job.onPhase('submit');
       seenMutated = true;
-      await new Promise((resolve, reject) => {
-        const t = setInterval(() => {
-          const row = bridge.get(id);
-          if (row && row.state === 'RUNNING' && row.mutated === 1) { clearInterval(t); reject(new AppError(CODES.NETWORK_TIMEOUT, 'aborted')); }
-        }, 20);
-      });
-      return { status: 200, verdict: 'created', encid: 'R', shape: {} };
+      await sleep(150);
+      throw new AppError(CODES.NETWORK_TIMEOUT, 'aborted');
     },
     close() {},
   };
   const runner = new Runner({ cfg, bridge, proxies: null, forensics: null, offline: true, log: { debug() {}, info() {}, warn() {}, error() {} }, adapterFactory: () => adapter });
-  const p = runner.run({ limit: 1, lock: false });
+  const p = runner.run({ limit: 1 });
   const until = Date.now() + 3000;
   while (!seenMutated && Date.now() < until) await sleep(20);
+  assert.ok(fs.existsSync(cfg.lockFile), 'runner must hold agent.lock while running');
   runner._signalHandler();
   await p;
   const row = bridge.get(id);
   assert.equal(row.state, 'PENDING');
   assert.equal(row.mutated, 1);
   assert.ok(browserClosed >= 1);
+  assert.equal(fs.existsSync(cfg.lockFile), false, 'SIGINT must release agent.lock');
   bridge.close();
 });
 

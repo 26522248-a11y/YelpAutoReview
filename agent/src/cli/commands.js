@@ -50,8 +50,26 @@ function tailJsonl(file, maxBytes = 4096) {
   }
 }
 
-function controlUrl(cfg, path) {
-  const host = cfg.daemon && cfg.daemon.host ? cfg.daemon.host : '127.0.0.1';
+function dirUsage(dir, pattern, recursive = false) {
+  const out = { files: 0, bytes: 0 };
+  const walk = (d) => {
+    let names = [];
+    try { names = fs.readdirSync(d); } catch (e) { return; }
+    for (const name of names) {
+      const file = path.join(d, name);
+      let st = null;
+      try { st = fs.statSync(file); } catch (e) { continue; }
+      if (st.isDirectory()) { if (recursive) walk(file); continue; }
+      if (!pattern.test(name)) continue;
+      out.files++;
+      out.bytes += st.size;
+    }
+  };
+  walk(dir);
+  return out;
+}
+
+function controlUrl(cfg, path) {  const host = cfg.daemon && cfg.daemon.host ? cfg.daemon.host : '127.0.0.1';
   const port = cfg.daemon && cfg.daemon.port ? cfg.daemon.port : 4789;
   return `http://${host}:${port}${path}`;
 }
@@ -88,8 +106,36 @@ function statusData(ctx) {
     paused.reason = ctx.bridge.kvGet('PAUSED_REASON') || 'kv pause';
     paused.source = 'kv';
   }
+  const observerStats = (() => { try { return ctx.bridge.observerStats(); } catch (e) { return { total: 0, byBucket: {}, pending: 0, due: 0 }; } })();
+  const observerReport = (() => { try { return ctx.bridge.observerReport({ limit: 1 }); } catch (e) { return { total: 0, overallSurvivalPct: null, alerts: [] }; } })();
+  const accountCounts = s.accounts;
+  const geoPinned = (() => {
+    try { return Number(ctx.bridge.db.prepare('SELECT COUNT(*) n FROM accounts WHERE city IS NOT NULL AND tz IS NOT NULL AND sticky_proxy_id IS NOT NULL').get().n || 0); }
+    catch (e) { return 0; }
+  })();
+  const storage = {
+    db: ctx.bridge.dbSizes ? ctx.bridge.dbSizes() : { db: s.dbBytes, wal: 0, shm: 0, bytes: s.dbBytes },
+    human: formatBytes(s.dbBytes),
+    logDir: ctx.cfg.log.dir,
+    eventLogs: dirUsage(ctx.cfg.log.dir, /^events-\d{4}-\d{2}-\d{2}\.jsonl$/),
+    snapshots: dirUsage(ctx.cfg.snapshot.dir, /^(drift-.*\.(json|html)|latest_drift\.(json|html))$/),
+    backups: dirUsage(path.join(ctx.cfg.dataDir, 'backups'), /\.db$/),
+    readOnly: !!ctx.bridge.readOnly,
+  };
   return {
-    items: { total: s.total },
+    readOnly: !!ctx.bridge.readOnly,
+    items: { total: s.total, byState: s.byState, progress: s.progress, running: s.running },
+    accounts: { ...accountCounts, geoPinned },
+    observer: {
+      total: observerReport.total == null ? observerStats.total : observerReport.total,
+      checked: observerReport.checked || 0,
+      pending: observerStats.pending,
+      due: observerStats.due,
+      byBucket: observerStats.byBucket,
+      survivalPct: observerReport.overallSurvivalPct,
+      alerts: observerReport.alerts || [],
+    },
+    storage,
     counts: s.byState,
     ready: s.ready,
     progress: s.progress,
@@ -107,11 +153,9 @@ function statusData(ctx) {
       metaFile: drift.metaFile,
     } : { open: false, at: null, missing: [], file: null },
     errors: errorsTop,
-    accounts: s.accounts,
     targets: s.targets,
     proxies: px,
     lock: lock && !isStale(lock) ? { cmd: lock.cmd, pid: lock.pid, owner: lock.owner, expiresAt: new Date(lock.expiresAt).toISOString() } : null,
-    db: { bytes: s.dbBytes, human: formatBytes(s.dbBytes) },
     lastRuns: ctx.bridge.recentRuns(3),
   };
 }
@@ -130,28 +174,21 @@ function flatStatus(st) {
     lock: st.lock ? `${st.lock.cmd}:${st.lock.pid}` : 'none',
     paused: st.paused.active ? st.paused.kind : 'no',
     heartbeat: st.heartbeat && st.heartbeat.ageSec != null ? `${st.heartbeat.ageSec}s` : 'none',
+    observerDue: st.observer ? st.observer.due : 0,
+    observerPending: st.observer ? st.observer.pending : 0,
+    db: st.storage ? st.storage.human : '0 B',
+    readOnly: st.readOnly ? 'yes' : 'no',
   };
 }
 
 async function cmdStatus(ctx) {
-  // /status is gone. Liveness comes from /health; the numbers come from the
-  // local WAL read, which is safe while the daemon is running and is the same
-  // source of truth.
-  const live = await controlRequest(ctx.cfg, '/health');
+  // Local WAL is the source of truth and this command is strictly read-only:
+  // no daemon HTTP call, no writes, no migration, no Chrome/network.
   const st = statusData(ctx);
-  st.source = live ? 'daemon' : 'local';
-  if (live) {
-    // Never let an older daemon build mask a kv pause written by the CLI:
-    // local kv is authoritative, /health can only add to it.
-    if (live.paused && !st.paused.active) {
-      st.paused = { active: true, kind: 'paused', reason: 'daemon /health', at: null, file: null };
-    }
-    st.engine = { pid: live.pid, uptimeSec: live.uptimeSec, slots: { execute: 1 }, maxSlots: { execute: 1 } };
-    st.queueCounts = live.queueCounts || null;
-  }
+  st.source = 'local';
   return {
     ok: true, code: CODES.OK, exit: EXIT.OK,
-    summary: { ...flatStatus(st), daemon: live ? 'up' : 'down' },
+    summary: { ...flatStatus(st), daemon: 'local-only' },
     data: st,
     next: suggestNext({ status: st }),
   };
@@ -1006,7 +1043,7 @@ function cmdVersion(ctx) {
 
 // Registry consumed by the command context.
 const REGISTRY = {
-  status: { run: cmdStatus, lock: false },
+  status: { run: cmdStatus, lock: false, readOnly: true },
   health: { run: cmdHealth, lock: false },
   inspect: { run: cmdInspect, lock: false },
   seed: { run: cmdSeed, lock: true, lockUnlessDryRun: true },

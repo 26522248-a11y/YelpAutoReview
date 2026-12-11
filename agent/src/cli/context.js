@@ -3,6 +3,7 @@
 // Owns the hard timeout and guarantees the process exits with a semantic code.
 
 const { parse: parseArgs, usageText } = require('./args');
+const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const { load: loadConfig, ensureDirs, ROOT } = require('../core/config');
@@ -101,6 +102,7 @@ async function runCli(argv) {
   let lock = null;
   let jsonMode = jsonHintOf(argv);
   let finished = false;
+  let readOnlyCmd = false;
   let hardTimer = null;
   let sigTimer = null;
   const controller = new AbortController();
@@ -157,6 +159,7 @@ async function runCli(argv) {
     try {
       parsed = parseArgs(argv);
       jsonMode = parsed.jsonHint || !!parsed.flags.json;
+      readOnlyCmd = !!(REGISTRY[parsed.cmd] && REGISTRY[parsed.cmd].readOnly);
     } catch (e) {
       const env = errorEnvelope('unknown', e, startedAt);
       emit(env, jsonMode);
@@ -187,8 +190,10 @@ async function runCli(argv) {
       log = createLogger(cfg, { cmd: parsed.cmd, level: cfg.log.level, verbose: !!parsed.flags.verbose });
       // A dead PID left by a crashed daemon must not look like a live lock.
       try {
-        const { cleanStalePidFile } = require('../ops/daemon');
-        cleanStalePidFile(cfg, { log });
+        if (!readOnlyCmd) {
+          const { cleanStalePidFile } = require('../ops/daemon');
+          cleanStalePidFile(cfg, { log });
+        }
       } catch (e) { /* cleanup is best effort */ }
     } catch (e) {
       const env = errorEnvelope(parsed.cmd, e, startedAt);
@@ -204,14 +209,26 @@ async function runCli(argv) {
     }
 
     const hardMs = hardTimeoutFor(parsed, cfg);
-    bridge = new Bridge(cfg.bridge.file, {
-      busyTimeoutMs: cfg.timeouts.dbBusyMs,
-    });
+    bridge = readOnlyCmd
+      ? (() => {
+        try {
+          if (fs.existsSync(cfg.bridge.file) && fs.statSync(cfg.bridge.file).size > 0) {
+            const ro = new Bridge(cfg.bridge.file, { readOnly: true, busyTimeoutMs: cfg.timeouts.dbBusyMs });
+            ro.readOnly = true;
+            return ro;
+          }
+        } catch (e) { /* unreadable v1 DB: report an empty read-only view */ }
+        return new Bridge(':memory:', {});
+      })()
+      : new Bridge(cfg.bridge.file, {
+        busyTimeoutMs: cfg.timeouts.dbBusyMs,
+      });
     forensics = new Forensics({
       dir: cfg.snapshot.dir,
       maxBytes: cfg.snapshot.maxBytes,
       maxNodes: cfg.snapshot.maxNodes,
       keep: cfg.snapshot.keep,
+      readOnly: readOnlyCmd,
       log,
     });
     const proxies = ProxyPool.fromFile(cfg.proxiesFile);

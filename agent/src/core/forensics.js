@@ -15,9 +15,11 @@ class Forensics {
     this.maxBytes = Number(opts.maxBytes || 200000);
     this.maxNodes = Number(opts.maxNodes || 600);
     this.keep = Number(opts.keep || 40);
+    this.readOnly = !!opts.readOnly;
+    if (!this.dir) throw new Error('forensics dir is required');
     this.log = opts.log || null;
     this.heavy = new HeavyPool({ timeoutMs: opts.cpuTimeoutMs || 8000 });
-    fs.mkdirSync(this.dir, { recursive: true });
+    if (!this.readOnly) fs.mkdirSync(this.dir, { recursive: true });
     this.latestHtml = path.join(this.dir, 'latest_drift.html');
     this.latestMeta = path.join(this.dir, 'latest_drift.json');
     this.index = path.join(this.dir, 'drift-index.jsonl');

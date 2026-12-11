@@ -72,7 +72,15 @@ class Bridge {
       });
     }
     this.file = file;
+    this.readOnly = !!opts.readOnly;
     this.eventsLog = new EventLogger({ dir: path.join(path.dirname(file), 'logs') });
+    if (this.readOnly) {
+      // Status must never migrate or create a DB. Open the existing file with
+      // SQLite's readOnly flag and skip every PRAGMA/DDL write.
+      this.db = new DatabaseSync(file, { readOnly: true });
+      this.db.exec(`PRAGMA busy_timeout=${Math.max(1000, Number(opts.busyTimeoutMs || 5000))}`);
+      return;
+    }
     fs.mkdirSync(path.dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
     this.db.exec('PRAGMA journal_mode=WAL');
@@ -766,7 +774,10 @@ class Bridge {
     const t = now();
     const byState = {};
     for (const s of ALL_STATES) byState[s] = 0;
-    for (const r of this.db.prepare('SELECT state, COUNT(*) n FROM items GROUP BY state').all()) byState[r.state] = Number(r.n);
+    for (const r of this.db.prepare('SELECT state, COUNT(*) n FROM items GROUP BY state').all()) {
+      const mapped = LEGACY_STATE_MAP[r.state] || r.state;
+      if (Object.prototype.hasOwnProperty.call(byState, mapped)) byState[mapped] += Number(r.n);
+    }
     const total = Number(this.db.prepare('SELECT COUNT(*) n FROM items').get().n || 0);
     const running = Number(this.db.prepare("SELECT COUNT(*) n FROM items WHERE state='RUNNING'").get().n || 0);
     const readyPending = Number(this.db.prepare("SELECT COUNT(*) n FROM items WHERE state='PENDING' AND next_run_at<=?").get(t).n || 0);
