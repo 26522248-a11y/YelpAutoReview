@@ -118,6 +118,12 @@ const COMMANDS = {
     positional: 0,
     mutating: true,
   },
+  backup: {
+    summary: 'atomic WAL snapshot via VACUUM INTO (default <db>.v1-backup-<ts>.db)',
+    flags: { out: { type: 'string' } },
+    positional: 0,
+    mutating: false,
+  },
   'import-done': {
     summary: 'import completed (account,target) pairs from stage v4 as ACTION_DONE',
     flags: {

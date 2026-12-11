@@ -385,6 +385,35 @@ class YelpAdapter {
     return { res, json, html, err: firstError(json) };
   }
 
+  // True GraphQL batching: several operations in one HTTP request on the same
+  // keep-alive socket. Used by observer enrichment; the response array is in
+  // operation order, so callers can map aliases by index.
+  async _gqlBatch(ctx, operations, timeoutMs) {
+    const ops = (Array.isArray(operations) ? operations : []).filter(Boolean);
+    if (!ops.length) return { res: { status: 0, headers: {} }, json: [], err: null };
+    const body = JSON.stringify(ops);
+    const res = await this._pool(ctx).request({
+      method: 'POST',
+      path: '/gql/batch',
+      headers: this._headers(ctx, {
+        'content-type': 'application/json',
+        'x-apollo-operation-name': ops.map(o => o.operationName).filter(Boolean).slice(0, 4).join(','),
+      }),
+      body,
+      timeoutMs: timeoutMs || this.cfg.timeouts.profileMs,
+    });
+    if (ctx && res.headers['set-cookie']) ctx.absorb(res.headers['set-cookie']);
+    this._guardStatus(res, 'gqlBatch');
+    const json = jsonOf(res.text);
+    if (json === null) {
+      throw new DriftError('gqlBatch: response is not JSON', {
+        stage: 'action', status: res.status, body: res.text,
+        missing: ['json body', '0.data', '0.errors'],
+      });
+    }
+    return { res, json: Array.isArray(json) ? json : [json], err: firstError(Array.isArray(json) ? json : [json]) };
+  }
+
   _guardStatus(res, op) {
     if (res.status === 407 || res.status === 403) throw new AppError(CODES.PROXY_DEAD, `${op}: proxy rejected (${res.status})`, { status: res.status });
     if (res.status === 429) throw new AppError(CODES.RATE_LIMITED, `${op}: rate limited (429)`, { status: 429 });

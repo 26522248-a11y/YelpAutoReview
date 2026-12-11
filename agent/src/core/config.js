@@ -40,7 +40,7 @@ const DEFAULTS = {
     sweepMs: 5000,
     outboxMax: 1000,
   },
-  recon: { concurrency: 1, maxAttempts: 3, loginConcurrency: 1, sessionTtlMs: 1800000, proxyTtlSec: 1800, defaultTz: null, actionWatermark: 4, linkMaxAttempts: 10, linkRotateMs: 600000, verifyExitGeoOnRotate: true },
+  recon: { concurrency: 1, maxAttempts: 3, loginConcurrency: 1, sessionTtlMs: 1800000, proxyTtlSec: 1800, defaultTz: null, actionWatermark: 4, linkMaxAttempts: 2, linkRotateMs: 600000, verifyExitGeoOnRotate: true },
   action: { concurrency: 1, ratePerSec: 0.8, maxAttempts: 4, retryBaseMs: 1500, retryMaxMs: 120000, browserConcurrency: 1, proxyCooldownMs: 750, proxyJitterMs: 750, proxyMaxWaitMs: 5000 },
   chrome: {
     launchMinMs: 2000,
@@ -113,6 +113,8 @@ const DEFAULTS = {
     cohortsDays: [1, 3, 7, 30],
     configTag: 'v1-anti-filter', // group key for cohorts; never contains an email
     fusionApiKeyEnv: 'YELP_FUSION_API_KEY',
+    allowSharedGateway: false,
+    batchSize: 6,
   },
   seed: {
     // Account pacing: 18-36h between posts AND a rolling cap of 3/week.
@@ -240,7 +242,7 @@ const SCHEMA = {
     requireFriction: D.bool, minScore: D.num,
   },
   profiles: { dir: D.strNull },
-  observer: { proxyPoolPath: D.strNull, cohortsDays: D.nums, configTag: D.strNull, fusionApiKeyEnv: D.str },
+  observer: { proxyPoolPath: D.strNull, cohortsDays: D.nums, configTag: D.strNull, fusionApiKeyEnv: D.str, allowSharedGateway: D.bool, batchSize: D.num },
   seed: {
     accountCooldownMinH: D.num, accountCooldownMaxH: D.num, accountWeeklyCap: D.num,
     targetSmallMax: D.num, targetMediumMax: D.num,

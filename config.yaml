@@ -39,7 +39,7 @@ agent:
     proxyTtlSec: 1800
     defaultTz: null                 # no implicit fallback; account city decides
     actionWatermark: 4              # stop recon when action backlog >= this
-    linkMaxAttempts: 10             # magic link = dirty exit: rotate up to 10 tries, then renew budget (never a state)
+    linkMaxAttempts: 2              # magic link = dirty exit: rotate twice, then needs_email + DEAD
     linkRotateMs: 600000            # 10 min backoff between magic-link exit rotations; never trips breaker:recon
     verifyExitGeoOnRotate: true     # pool without -state- token: geo-IP check before pinning a rotated exit
   action:
@@ -139,6 +139,8 @@ agent:
   observer:
     proxyPoolPath: _local/pools/observers.txt    # MUST be a separate pool from the posting accounts
     cohortsDays: [1, 3, 7, 30]
+    allowSharedGateway: false        # refuse pools sharing a gateway hostname; true keeps warnings=['shared_gateway']
+    batchSize: 6                     # alias per /gql/batch resolve+feed round (5-8)
   legacyOutbox:
     enabled: false
 

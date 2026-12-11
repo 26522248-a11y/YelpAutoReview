@@ -73,6 +73,7 @@ class Bridge {
     this.db = new DatabaseSync(file);
     this.db.exec('PRAGMA journal_mode=WAL');
     this.db.exec('PRAGMA synchronous=NORMAL');
+    this.db.exec('PRAGMA temp_store=MEMORY');
     this.db.exec('PRAGMA wal_autocheckpoint=1000');
     this.db.exec('PRAGMA journal_size_limit=67108864');
     this.db.exec(`PRAGMA busy_timeout=${Math.max(1000, Number(opts.busyTimeoutMs || 5000))}`);
@@ -109,8 +110,9 @@ class Bridge {
         UNIQUE(account, target),
         UNIQUE(idem_key)
       );
-      DROP INDEX IF EXISTS idx_items_claim;
-      DROP INDEX IF EXISTS idx_items_claim2;
+      CREATE INDEX IF NOT EXISTS idx_items_claim ON items(state, next_run_at, priority DESC);
+      CREATE INDEX IF NOT EXISTS idx_items_account_state ON items(account, state);
+      CREATE INDEX IF NOT EXISTS idx_items_target_state ON items(target, state);
       CREATE INDEX IF NOT EXISTS idx_items_account ON items(account, state);
       CREATE INDEX IF NOT EXISTS idx_items_account_lock ON items(account, state, lease_until);
       CREATE INDEX IF NOT EXISTS idx_items_updated ON items(updated_at);
@@ -497,6 +499,45 @@ class Bridge {
 
   getTarget(alias) {
     return this.db.prepare('SELECT * FROM targets WHERE alias=?').get(String(alias)) || null;
+  }
+
+  // Enrichment is the only path that writes many targets at once. One
+  // BEGIN IMMEDIATE transaction plus a prepared statement keeps a 200-row batch
+  // atomic and avoids one fsync per row.
+  upsertTargetsBatch(rows) {
+    const list = Array.isArray(rows) ? rows : [];
+    if (!list.length) return { ok: true, written: 0 };
+    const t = now();
+    const stmt = this.db.prepare(`INSERT INTO targets(alias,biz,name,city,tz,hours_json,review_count,enriched_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(alias) DO UPDATE SET
+        biz=COALESCE(excluded.biz,targets.biz),
+        name=COALESCE(excluded.name,targets.name),
+        city=COALESCE(excluded.city,targets.city),
+        tz=COALESCE(excluded.tz,targets.tz),
+        hours_json=COALESCE(excluded.hours_json,targets.hours_json),
+        review_count=COALESCE(excluded.review_count,targets.review_count),
+        enriched_at=COALESCE(excluded.enriched_at,targets.enriched_at),
+        updated_at=excluded.updated_at`);
+    let written = 0;
+    this._tx(() => {
+      for (const row of list) {
+        if (!row || !row.alias) continue;
+        stmt.run(
+          String(row.alias),
+          nul(row.biz),
+          nul(row.name),
+          nul(row.city),
+          nul(row.tz),
+          nul(row.hoursJson !== undefined ? row.hoursJson : (row.hours ? JSON.stringify(row.hours) : null)),
+          row.reviewCount == null ? null : num(row.reviewCount),
+          nul(row.enrichedAt !== undefined ? row.enrichedAt : t),
+          t,
+        );
+        written++;
+      }
+    });
+    return { ok: true, written };
   }
 
   // Per-account pacing: read-only wait check before create; successful actions
@@ -1216,17 +1257,46 @@ class Bridge {
     try { return this.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...args); } catch (e) { return []; }
   }
 
-  // Consistent hot backup while WAL is live. Never copy .db/.db-wal manually.
-  backup(file) {
+  // Consistent hot backup while WAL is live. Never copy .db/.db-wal manually:
+  // a raw copy can miss frames that still live in the -wal file.
+  backupDatabase(outPath) {
+    const target = String(outPath || '').trim();
+    if (!target) return { ok: false, error: 'backup path is required' };
     try {
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      if (fs.existsSync(file)) return { ok: false, error: 'backup file exists' };
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      let file = target;
+      if (fs.existsSync(file)) {
+        const ext = path.extname(file);
+        const stem = ext ? file.slice(0, -ext.length) : file;
+        file = `${stem}-${Date.now()}${ext}`;
+      }
       const p = String(file).replace(/'/g, "''");
       this.db.exec(`VACUUM INTO '${p}'`);
       return { ok: true, file };
     } catch (e) {
       return { ok: false, error: String(e.message || e).slice(0, 300) };
     }
+  }
+
+  // Mandatory pre-migration snapshot. A failed VACUUM INTO aborts the
+  // migration instead of mutating a database that has no restore point.
+  autoBackupBeforeMigration(tag = 'v1') {
+    if (!this.file || this.file === ':memory:' || /^file::memory:/i.test(this.file)) {
+      return { ok: true, skipped: 'memory' };
+    }
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const out = `${this.file}.${tag}-backup-${stamp}.db`;
+    const r = this.backupDatabase(out);
+    if (!r.ok) {
+      throw new AppError(CODES.CONFIG_ERROR, `pre-migration backup failed: ${r.error || 'unknown'}`, {
+        hint: 'Free disk space or fix permissions; the migration was not started.',
+      });
+    }
+    return r;
+  }
+
+  backup(file) {
+    return this.backupDatabase(file);
   }
 
   integrity() {

@@ -10,6 +10,7 @@
 
 const path = require('path');
 const fs = require('fs');
+const net = require('net');
 const { AppError, CODES } = require('../core/errors');
 const { ProxyPool } = require('../state/proxies');
 const { proxyToUrl } = require('../state/session');
@@ -20,6 +21,7 @@ const { now } = require('../core/util');
 // the only positive source for "recommended": absence from the filtered/removed
 // buckets means nothing on its own.
 const DOC_REVIEW_FEED = 'dc826b1825d439ff8c6e55d1362cb1dd1222b829cc07e1cf866797fda9324723';
+const DOC_VERIFY = 'b63898b6758757ed72037460fdc3aa902b09c4b2099947245537c2dd0c7cf34e';
 const FEED_GUV = '2186CBB87E5EBC9F';
 const FEED_PAGE = 10;
 const FEED_MAX_PAGES = 8;
@@ -65,8 +67,11 @@ class Observer {
     this.log = opts.log || { info() {}, warn() {}, debug() {}, error() {} };
     this.adapterOverride = opts.adapter || null;
     this.proxiesOverride = opts.proxies || null;
+    this.allowSharedGateway = !!(opts.allowSharedGateway
+      || (this.cfg && this.cfg.observer && this.cfg.observer.allowSharedGateway));
     this.adapter = null;
     this.proxies = null;
+    this.warnings = [];
     this.poolPath = (this.cfg.observer && this.cfg.observer.proxyPoolPath) || null;
     // Config-level contradiction: fail as soon as the observer is constructed,
     // which only happens inside `observe`.
@@ -75,6 +80,20 @@ class Observer {
         hint: 'Point observer.proxyPoolPath at a separate pool file; the observer must never share an exit with an author.',
       });
     }
+  }
+
+  _gatewayHostnames(pool) {
+    const out = new Set();
+    try {
+      const items = pool && typeof pool.all === 'function' ? pool.all() : [];
+      for (const px of items) {
+        // A bare IP is a static exit, not a shared gateway: two localhost test
+        // pools on different ports are still separate exits. Only hostnames
+        // (global.socksnode.com, gate.example.net) create the aliasing risk.
+        if (px && px.host && net.isIP(String(px.host)) === 0) out.add(String(px.host).toLowerCase());
+      }
+    } catch (e) { /* an unreadable pool is handled by the normal init checks */ }
+    return out;
   }
 
   init() {
@@ -91,6 +110,27 @@ class Observer {
     }
     this.proxies = this.proxiesOverride || ProxyPool.fromFile(this.poolPath);
     this.adapter = this.adapterOverride || createYelpAdapter({ cfg: this.cfg, log: this.log });
+
+    // Same gateway host on both pools means the "separate" observer can still
+    // land on an author exit. Refuse by default; an explicit override keeps the
+    // decision visible in the result as warnings=['shared_gateway'].
+    const posting = this.cfg.proxiesFile && fs.existsSync(this.cfg.proxiesFile)
+      ? ProxyPool.fromFile(this.cfg.proxiesFile)
+      : null;
+    if (posting) {
+      const obsHosts = this._gatewayHostnames(this.proxies);
+      const postHosts = this._gatewayHostnames(posting);
+      const shared = [...obsHosts].filter(h => postHosts.has(h));
+      if (shared.length) {
+        if (!this.allowSharedGateway) {
+          throw new AppError(CODES.CONFIG_ERROR, `observer pool shares gateway hostname ${shared.sort().join(', ')} with posting proxies`, {
+            hint: 'Use a different proxy provider for the observer, or set observer.allowSharedGateway: true / pass --allow-shared-gateway.',
+          });
+        }
+        this.warnings = ['shared_gateway'];
+        this.log.warn('observer_shared_gateway', { hosts: shared.sort() });
+      }
+    }
 
     // The observer must not exit through an IP that a posting account has pinned:
     // a "read" and a "write" from the same residential exit is exactly the link
@@ -113,10 +153,23 @@ class Observer {
     return this;
   }
 
-  // Anonymous context: no cookies, ever. Kept as a method so a future refactor
-  // cannot silently pass an author session here.
-  _ctx() {
-    const px = this.proxies ? this.proxies.pick({ ttl: this.cfg.recon.proxyTtlSec }) : null;
+  _exitCount() {
+    try {
+      const n = this.proxies && typeof this.proxies.all === 'function' ? this.proxies.all().length : 0;
+      return Math.max(1, n);
+    } catch (e) { return 1; }
+  }
+
+  // One anonymous context per exit. The adapter's pool registry keys sockets by
+  // proxy_url, so reusing the same context is what keeps the TCP/TLS connection
+  // alive across requests. No cookies, ever.
+  _ctx(exitIndex = 0) {
+    let px = null;
+    try {
+      const all = this.proxies && typeof this.proxies.all === 'function' ? this.proxies.all() : [];
+      if (all.length) px = all[Math.abs(Number(exitIndex) || 0) % all.length];
+      else if (this.proxies && typeof this.proxies.pick === 'function') px = this.proxies.pick({ ttl: this.cfg.recon.proxyTtlSec });
+    } catch (e) { px = null; }
     const ctx = {
       proxy_url: px ? proxyToUrl(px) : 'direct://',
       user_agent: '',
@@ -183,45 +236,217 @@ class Observer {
     };
   }
 
-  async enrichTarget(alias) {
-    this.init();
-    const ctx = this._ctx();
-    let parsed = await this._fusionBusiness(alias).catch(() => null);
-    if (!parsed || !parsed.biz || !parsed.city) {
-      const gql = await this._gqlBusiness(alias, ctx).catch(e => {
-        this.log.warn('observer_gql_failed', { alias, error: String((e && e.message) || e).slice(0, 160) });
-        return null;
-      });
-      if (gql) parsed = { ...(parsed || {}), ...gql, source: 'gql' };
-    }
-    if (!parsed) parsed = { biz: null, name: null, city: null, reviewCount: 0, hours: null, source: 'none' };
-    if (!parsed.city) {
-      this.log.warn('observer_enrich_blocked', {
-        alias, reason: 'city_not_parsed',
-        hint: 'Set YELP_FUSION_API_KEY for the official read, or check the public GQL for this alias.',
-      });
-    }
-    const row = this.bridge.upsertTarget({
-      alias,
-      biz: parsed.biz || null,
-      name: parsed.name || null,
-      city: parsed.city || null,
-      tz: null,
-      hoursJson: parsed.hours ? JSON.stringify(parsed.hours) : null,
-      reviewCount: parsed.reviewCount || 0,
-      enrichedAt: now(),
-    });
+  _chunks(list, size) {
+    const out = [];
+    for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size));
+    return out;
+  }
+
+  async _workerPool(items, limit, fn) {
+    const out = new Array(items.length);
+    let next = 0;
+    const worker = async (slot) => {
+      for (;;) {
+        const i = next++;
+        if (i >= items.length) return;
+        out[i] = await fn(items[i], i, slot);
+      }
+    };
+    const n = Math.max(1, Math.min(limit, items.length || 1));
+    await Promise.all(Array.from({ length: n }, (_, i) => worker(i)));
+    return out;
+  }
+
+  _resolveOp(alias) {
     return {
-      alias,
+      operationName: 'NotRecommendedReviewsPageData',
+      variables: {
+        businessEncidOrAlias: alias, nrrFirst: 1, nrrAfter: null, removedFirst: 1, removedAfter: null,
+      },
+      extensions: { operationType: 'query', documentId: DOC_VERIFY },
+    };
+  }
+
+  _feedOp(biz) {
+    return {
+      operationName: 'GetBusinessReviewFeed',
+      variables: { ...this._feedVariables(biz, null, 'DATE_DESC'), reviewsPerPage: 1 },
+      extensions: { operationType: 'query', documentId: DOC_REVIEW_FEED },
+    };
+  }
+
+  _nodeOf(entry) {
+    return entry && entry.data && (entry.data.businessByEncidOrAlias || entry.data.business) || null;
+  }
+
+  async _batchRequest(ops, exitIndex) {
+    const ctx = this._ctx(exitIndex);
+    if (this.adapter && typeof this.adapter._gqlBatch === 'function') {
+      return this.adapter._gqlBatch(ctx, ops, this.cfg.timeouts.resolveMs);
+    }
+    // Test doubles and debug adapters may only implement _gql. Keep the same
+    // per-exit context so a real adapter still reuses its socket.
+    const json = [];
+    for (const op of ops) {
+      const r = await this.adapter._gql(ctx, op.operationName, op.extensions.documentId, op.variables, op.extensions.operationType, this.cfg.timeouts.resolveMs);
+      json.push((r && r.json && r.json[0]) || null);
+    }
+    return { json };
+  }
+
+  async _gqlChunk(chunk, exitIndex) {
+    const found = new Map();
+    const resolveRes = await this._batchRequest(chunk.map(a => this._resolveOp(a)), exitIndex);
+    const resolveEntries = Array.isArray(resolveRes && resolveRes.json) ? resolveRes.json : [];
+    for (let i = 0; i < chunk.length; i++) {
+      const node = this._nodeOf(resolveEntries[i]);
+      if (node && (node.encid || node.biz)) {
+        found.set(chunk[i], {
+          biz: String(node.encid || node.biz),
+          name: node.name || null,
+          city: node.city ? String(node.city) : null,
+          reviewCount: Number(node.reviewCount || node.review_count || 0) || 0,
+          hours: null,
+          source: 'gql-batch',
+        });
+      }
+    }
+    const feedable = [...found.entries()].filter(([, v]) => v.biz);
+    if (feedable.length) {
+      const feedRes = await this._batchRequest(feedable.map(([, v]) => this._feedOp(v.biz)), exitIndex);
+      const feedEntries = Array.isArray(feedRes && feedRes.json) ? feedRes.json : [];
+      for (let i = 0; i < feedable.length; i++) {
+        const [alias, row] = feedable[i];
+        const node = this._nodeOf(feedEntries[i]);
+        if (!node) continue;
+        const city = node.city || (node.location && (node.location.city || node.location.name)) || row.city;
+        row.city = city ? String(city) : null;
+        row.reviewCount = Number(node.reviewCount || node.review_count || row.reviewCount || 0) || 0;
+        row.hours = null;
+      }
+    }
+    return found;
+  }
+
+  async _fallbackChunk(chunk, exitIndex) {
+    const out = new Map();
+    for (let i = 0; i < chunk.length; i++) {
+      const alias = chunk[i];
+      const ctx = this._ctx(exitIndex + i);
+      try {
+        const gql = await this._gqlBusiness(alias, ctx);
+        if (gql) out.set(alias, gql);
+      } catch (e) {
+        this.log.warn('observer_gql_failed', { alias, error: String((e && e.message) || e).slice(0, 160) });
+      }
+    }
+    return out;
+  }
+
+  // Batch enrichment. Cache hits cost 0 network calls; otherwise one resolve
+  // batch + one feed batch per chunk of 6 aliases, reusing one exit per worker.
+  // A 429 or a local batch failure degrades to chunk=1 on the next exit instead
+  // of losing the whole batch.
+  async enrichMany(aliases, opts = {}) {
+    this.init();
+    const list = [...new Set((Array.isArray(aliases) ? aliases : []).map(String).filter(Boolean))];
+    if (!list.length) return [];
+    const rows = [];
+    const marks = list.map(() => '?').join(',');
+    const cached = this.bridge.db.prepare(
+      `SELECT * FROM targets WHERE alias IN (${marks}) AND biz IS NOT NULL AND city IS NOT NULL`,
+    ).all(...list);
+    const cachedMap = new Map(cached.map(r => [r.alias, r]));
+    const missing = list.filter(a => !cachedMap.has(a));
+
+    const got = new Map();
+    if (missing.length) {
+      const fusionKey = process.env[(this.cfg.observer && this.cfg.observer.fusionApiKeyEnv) || 'YELP_FUSION_API_KEY'];
+      if (fusionKey) {
+        const limit = Math.min(this._exitCount(), 5);
+        const out = await this._workerPool(missing, limit, async (alias, i) => {
+          await new Promise(r => setTimeout(r, 100 + Math.floor(Math.random() * 200)));
+          let parsed = await this._fusionBusiness(alias).catch(() => null);
+          if (!parsed || !parsed.biz || !parsed.city) {
+            const gql = await this._gqlBusiness(alias, this._ctx(i)).catch(() => null);
+            if (gql) parsed = { ...(parsed || {}), ...gql, source: 'gql' };
+          }
+          return [alias, parsed];
+        });
+        for (const [alias, parsed] of out) if (parsed) got.set(alias, parsed);
+      } else {
+        const canBatch = typeof this.adapter._gqlBatch === 'function';
+        const chunks = canBatch
+          ? this._chunks(missing, Math.max(5, Math.min(8, Number((this.cfg.observer && this.cfg.observer.batchSize) || 6))))
+          : missing.map(a => [a]);
+        const limit = Math.min(this._exitCount(), 5);
+        const out = await this._workerPool(chunks, limit, async (chunk, chunkIndex, slot) => {
+          await new Promise(r => setTimeout(r, 100 + Math.floor(Math.random() * 200)));
+          if (!canBatch) return this._fallbackChunk(chunk, slot);
+          try {
+            return await this._gqlChunk(chunk, slot);
+          } catch (e) {
+            const retryable = e && (e.code === CODES.RATE_LIMITED || Number(e.status) === 429 || Number(e.status) >= 500 || e.code === CODES.NETWORK_TIMEOUT);
+            this.log.warn('observer_batch_fallback', {
+              chunk: chunk.length, slot, code: e && e.code, status: e && e.status, retryable,
+            });
+            return this._fallbackChunk(chunk, slot + 1);
+          }
+        });
+        for (const map of out) for (const [alias, parsed] of map) got.set(alias, parsed);
+      }
+    }
+
+    const writes = [];
+    for (const alias of list) {
+      if (cachedMap.has(alias)) {
+        rows.push(cachedMap.get(alias));
+        continue;
+      }
+      const parsed = got.get(alias);
+      if (parsed) {
+        writes.push({
+          alias, biz: parsed.biz || null, name: parsed.name || null, city: parsed.city || null, tz: null,
+          hoursJson: parsed.hours ? JSON.stringify(parsed.hours) : null,
+          reviewCount: parsed.reviewCount || 0, enrichedAt: now(),
+        });
+      } else {
+        writes.push({ alias, biz: null, name: null, city: null, tz: null, hoursJson: null, reviewCount: 0, enrichedAt: now() });
+      }
+    }
+    if (writes.length) this.bridge.upsertTargetsBatch(writes);
+    const finalRows = writes.length
+      ? this.bridge.db.prepare(`SELECT * FROM targets WHERE alias IN (${writes.map(() => '?').join(',')})`).all(...writes.map(w => w.alias))
+      : [];
+    const finalMap = new Map(finalRows.map(r => [r.alias, r]));
+    for (const w of writes) if (finalMap.has(w.alias)) rows.push(finalMap.get(w.alias));
+    const ordered = list.map(a => rows.find(r => r && r.alias === a)).filter(Boolean);
+    if (!opts.quiet) {
+      for (const row of ordered) {
+        if (!row.city) {
+          this.log.warn('observer_enrich_blocked', {
+            alias: row.alias, reason: 'city_not_parsed',
+            hint: 'Set YELP_FUSION_API_KEY for the official read, or check the public GQL for this alias.',
+          });
+        }
+      }
+    }
+    return ordered.map(row => ({
+      alias: row.alias,
       biz: row.biz,
       name: row.name,
       city: row.city,
       reviewCount: Number(row.review_count || 0),
       hours: row.hours_json ? JSON.parse(row.hours_json) : null,
       complete: !!(row.biz && row.city),
-      source: parsed.source,
+      source: cachedMap.has(row.alias) ? 'cache' : (got.get(row.alias) || {}).source || 'none',
       error: row.city ? null : 'city_not_parsed',
-    };
+    }));
+  }
+
+  async enrichTarget(alias) {
+    const rows = await this.enrichMany([alias], { quiet: false });
+    return rows[0] || { alias, biz: null, city: null, complete: false, error: 'not_found' };
   }
 
   async enrichPending(limit = 10) {
@@ -230,26 +455,8 @@ class Observer {
     // the action journey backfills hours from the live business page.
     const rows = this.bridge.db.prepare('SELECT alias FROM targets WHERE biz IS NULL OR city IS NULL ORDER BY updated_at ASC LIMIT ?')
       .all(Math.max(1, Number(limit) || 10));
-    const out = [];
-    for (const r of rows) {
-      try { out.push(await this.enrichTarget(r.alias)); }
-      catch (e) { out.push({ alias: r.alias, error: String(e.message || e).slice(0, 160) }); }
-    }
-    return out;
-  }
-
-  async enrichPending(limit = 10) {
-    this.init();
-    // `complete` is biz+city. A target missing only hours_json is NOT re-enriched:
-    // the action journey backfills hours from the live business page.
-    const rows = this.bridge.db.prepare('SELECT alias FROM targets WHERE biz IS NULL OR city IS NULL ORDER BY updated_at ASC LIMIT ?')
-      .all(Math.max(1, Number(limit) || 10));
-    const out = [];
-    for (const r of rows) {
-      try { out.push(await this.enrichTarget(r.alias)); }
-      catch (e) { out.push({ alias: r.alias, error: String(e.message || e).slice(0, 160) }); }
-    }
-    return out;
+    if (!rows.length) return [];
+    return this.enrichMany(rows.map(r => r.alias));
   }
 
   _feedVariables(biz, after, sortBy) {
@@ -394,13 +601,16 @@ class Observer {
     });
   }
 
-  // Cohort verification. One anonymous read per due row; failures are recorded
-  // as bucket=unknown instead of aborting the batch.
+  // Cohort verification. Bounded concurrency across observer exits; each worker
+  // reuses its keep-alive socket. Failures are recorded as retryable and never
+  // write checked_at, so a feed outage cannot close a cohort as not_found.
   async runDueChecks(limit = 50) {
     this.init();
     const due = this.bridge.dueObserverChecks(limit);
     const out = { checked: 0, buckets: {}, errors: 0, deferred: 0, feedErrors: 0 };
-    for (const row of due) {
+    const limitWorkers = Math.min(this._exitCount(), 4);
+    await this._workerPool(due, limitWorkers, async (row, index, slot) => {
+      await new Promise(r => setTimeout(r, 100 + Math.floor(Math.random() * 200)));
       let bucket = null;
       let raw = null;
       let retryable = false;
@@ -431,14 +641,14 @@ class Observer {
         out.deferred++;
         out.feedErrors++;
         this.log.warn('observer_cohort_deferred', {
-          row: row.id, alias: row.business_alias, cohort: row.cohort_day, reason: raw || 'unknown',
+          row: row.id, alias: row.business_alias, cohort: row.cohort_day, reason: raw || 'unknown', slot,
         });
-        continue;
+        return;
       }
       this.bridge.completeObserverCheck(row.id, { bucket, rawStatus: raw });
       out.checked++;
       out.buckets[bucket] = (out.buckets[bucket] || 0) + 1;
-    }
+    });
     return out;
   }
 

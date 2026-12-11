@@ -536,6 +536,25 @@ function pruneCache(dir, hours) {
   return removed;
 }
 
+function cmdBackup(ctx) {
+  const f = ctx.args.flags;
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const out = f.out ? path.resolve(ctx.root, f.out) : `${ctx.cfg.bridge.file}.v1-backup-${stamp}.db`;
+  const r = ctx.bridge.backupDatabase(out);
+  if (!r.ok) {
+    throw new AppError(CODES.CONFIG_ERROR, `backup failed: ${r.error}`, {
+      hint: 'Check free disk space and write permissions for the target directory.',
+    });
+  }
+  const check = ctx.bridge.integrity();
+  return {
+    ok: true, code: CODES.OK, exit: EXIT.OK,
+    summary: { backup: 'ok', file: r.file, bytes: (() => { try { return fs.statSync(r.file).size; } catch (e) { return null; } })() },
+    data: { file: r.file, method: 'VACUUM INTO', source: ctx.cfg.bridge.file, integrity: check.ok },
+    next: ['node agent/bin/cli.js status --json'],
+  };
+}
+
 function cmdClean(ctx) {
   const f = ctx.args.flags;
   const auto = !!f.auto;
@@ -925,6 +944,7 @@ const REGISTRY = {
   run: { run: ctx => cmdRun(ctx, 'both'), lock: true, lockUnlessDryRun: true },
   'retry-dead': { run: cmdRetryDead, lock: true, lockUnlessDryRun: true },
   clean: { run: cmdClean, lock: true, lockUnlessDryRun: true },
+  backup: { run: cmdBackup, lock: false },
   sweep: { run: cmdSweep, lock: true },
   pause: { run: cmdPause, lock: false },
   resume: { run: cmdResume, lock: false },
@@ -944,7 +964,7 @@ function needsLock(parsed) {
 
 module.exports = {
   REGISTRY, needsLock, statusData, flatStatus,
-  cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdRetryDead, cmdClean, cmdSweep, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion,
+  cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdRetryDead, cmdClean, cmdBackup, cmdSweep, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion,
   cmdIdentity, cmdBaseline, cmdGraph, cmdContent, cmdPostcare, cmdEffort, cmdGate, cmdObserve,
   selectResourceCode,
 };

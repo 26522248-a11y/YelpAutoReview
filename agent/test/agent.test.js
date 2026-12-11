@@ -850,7 +850,7 @@ test('retry-dead is the explicit unlock for a needs_email account', () => {
 test('magic links never become an account state or quarantine the item', () => {
   const dir = tmpDir('linkcap');
   seed(dir, 1);
-  for (let i = 1; i <= 3; i++) {
+  for (let i = 1; i <= 2; i++) {
     const run = runCli(['recon', '--offline', '--limit', '1', '--data', dir, '--json'], { env: { AGENT_MOCK_LINK: '1' } });
     assert.equal(run.status, 0, run.stdout + run.stderr);
     const status = runCli(['status', '--data', dir, '--json']);
@@ -860,7 +860,7 @@ test('magic links never become an account state or quarantine the item', () => {
     try {
       b.db.prepare('UPDATE items SET next_run_at=0').run();
       assert.equal(b.getAccount('user1@example.com').state, 'valid', 'magic link is not an account state');
-      assert.equal(b.getAccount('user1@example.com').link_attempts, i);
+      assert.equal(b.getAccount('user1@example.com').link_attempts, i === 1 ? 1 : 0);
     } finally { b.close(); }
   }
 });
@@ -1132,10 +1132,204 @@ test('schema migration version and claim index are present', () => {
       [Date.now(), Date.now()],
     );
     const text = JSON.stringify(plan);
-    assert.ok(/idx_items_claim4/.test(text), text);
+    assert.ok(/idx_items_claim/.test(text), text);
   } finally {
     bridge.close();
   }
+});
+
+test('sqlite perf: composite indexes, batch upsert in one transaction, VACUUM INTO backup', () => {
+  const dir = tmpDir('sqlite-perf');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const names = new Set(bridge.db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all().map(r => r.name));
+    for (const idx of ['idx_items_claim', 'idx_items_account_state', 'idx_items_target_state', 'idx_observer_due']) {
+      assert.ok(names.has(idx), `missing index ${idx}`);
+    }
+    let begins = 0;
+    const rawExec = bridge.db.exec.bind(bridge.db);
+    bridge.db.exec = sql => {
+      if (/BEGIN\s+IMMEDIATE/i.test(String(sql))) begins++;
+      return rawExec(sql);
+    };
+    const rows = Array.from({ length: 25 }, (_, i) => ({ alias: `batch-${i}`, biz: `B${i}`, name: `Biz ${i}`, city: 'Norfolk', reviewCount: 10 }));
+    const out = bridge.upsertTargetsBatch(rows);
+    bridge.db.exec = rawExec;
+    assert.equal(out.written, 25);
+    assert.equal(begins, 1, 'the whole batch must run in one BEGIN IMMEDIATE transaction');
+    assert.equal(bridge.targetCount(), 25);
+
+    const backup = path.join(dir, 'atomic-backup.db');
+    const b = bridge.backupDatabase(backup);
+    assert.equal(b.ok, true, b.error);
+    assert.ok(fs.statSync(backup).size > 0);
+    const restored = new Bridge(backup, {});
+    try {
+      assert.equal(restored.getTarget('batch-0').biz, 'B0');
+      assert.equal(restored.integrity().ok, true);
+    } finally { restored.close(); }
+  } finally { bridge.close(); }
+});
+
+test('observer refuses a shared gateway host and allows it only with the explicit flag', () => {
+  const { Observer } = require('../src/engines/observer');
+  const dir = tmpDir('observer-gateway');
+  const posting = path.join(dir, 'posting.txt');
+  const observing = path.join(dir, 'observer.txt');
+  fs.writeFileSync(posting, 'global.socksnode.com:8000:user-country-us-session-a:pass\n');
+  fs.writeFileSync(observing, 'global.socksnode.com:9000:user-country-us-session-b:pass\n');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const base = {
+      proxiesFile: posting,
+      observer: { proxyPoolPath: observing },
+      recon: { proxyTtlSec: 60 },
+      timeouts: { resolveMs: 1000 },
+    };
+    const o = new Observer({ cfg: base, bridge, adapter: { close() {} } });
+    assert.throws(() => o.init(), e => e.code === 'CONFIG_ERROR' && /gateway hostname/.test(e.message));
+    const ok = new Observer({ cfg: { ...base, observer: { ...base.observer, allowSharedGateway: true } }, bridge, adapter: { close() {} } });
+    ok.init();
+    assert.deepEqual(ok.warnings, ['shared_gateway']);
+  } finally { bridge.close(); }
+});
+
+test('observer enrichMany batches 12 aliases into two resolve + two feed requests, cookies empty', async () => {
+  const { Observer } = require('../src/engines/observer');
+  const dir = tmpDir('observer-batch');
+  const posting = path.join(dir, 'posting.txt');
+  const observing = path.join(dir, 'observer.txt');
+  fs.writeFileSync(posting, '127.0.0.1:9000\n');
+  fs.writeFileSync(observing, '127.0.0.1:9100\n127.0.0.1:9101\n');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const batches = [];
+  let cookieSeen = false;
+  const adapter = {
+    _gqlBatch: async (ctx, ops) => {
+      cookieSeen = cookieSeen || (Array.isArray(ctx.cookies) && ctx.cookies.length > 0);
+      batches.push(ops.map(o => o.operationName));
+      return {
+        json: ops.map(op => {
+          if (op.operationName === 'NotRecommendedReviewsPageData') {
+            return { data: { businessByEncidOrAlias: { encid: 'BIZ-' + op.variables.businessEncidOrAlias, name: op.variables.businessEncidOrAlias } } };
+          }
+          return { data: { business: { city: 'Norfolk', reviewCount: 42 } } };
+        }),
+      };
+    },
+    close() {},
+  };
+  const proxies = {
+    all: () => [{ host: '127.0.0.1', port: 9100 }, { host: '127.0.0.1', port: 9101 }],
+    pick: () => ({ host: '127.0.0.1', port: 9100, kind: 'http', u: '', p: '', key: 'k' }),
+  };
+  const cfg = {
+    proxiesFile: posting,
+    observer: { proxyPoolPath: observing, cohortsDays: [1, 3] },
+    recon: { proxyTtlSec: 60 }, timeouts: { resolveMs: 1000 },
+  };
+  const oldKey = process.env.YELP_FUSION_API_KEY;
+  delete process.env.YELP_FUSION_API_KEY;
+  try {
+    const o = new Observer({ cfg, bridge, adapter, proxies });
+    const aliases = Array.from({ length: 12 }, (_, i) => `biz-batch-${i}`);
+    const rows = await o.enrichMany(aliases);
+    assert.equal(rows.length, 12);
+    assert.ok(rows.every(r => r.complete && r.city === 'Norfolk' && r.reviewCount === 42));
+    assert.equal(batches.filter(x => x[0] === 'NotRecommendedReviewsPageData').length, 2);
+    assert.equal(batches.filter(x => x[0] === 'GetBusinessReviewFeed').length, 2);
+    assert.equal(cookieSeen, false, 'observer must stay cookie-free');
+    assert.ok(batches.every(x => x.length >= 5 && x.length <= 8), JSON.stringify(batches));
+
+    const before = batches.length;
+    const again = await o.enrichMany(aliases);
+    assert.equal(again.length, 12);
+    assert.equal(batches.length, before, 'cache hit must cost 0 network calls');
+  } finally {
+    if (oldKey === undefined) delete process.env.YELP_FUSION_API_KEY; else process.env.YELP_FUSION_API_KEY = oldKey;
+    bridge.close();
+  }
+});
+
+test('observer enrichMany falls back to chunk=1 on 429 and still completes', async () => {
+  const { Observer } = require('../src/engines/observer');
+  const { AppError, CODES } = require('../src/core/errors');
+  const dir = tmpDir('observer-fallback');
+  const posting = path.join(dir, 'posting.txt');
+  const observing = path.join(dir, 'observer.txt');
+  fs.writeFileSync(posting, '127.0.0.1:9000\n');
+  fs.writeFileSync(observing, '127.0.0.1:9100\n127.0.0.1:9101\n');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  let batchCalls = 0;
+  let singles = 0;
+  const adapter = {
+    _gqlBatch: async () => { batchCalls++; throw new AppError(CODES.RATE_LIMITED, '429', { status: 429 }); },
+    resolve: async alias => { singles++; return { biz: 'BIZ-' + alias, name: alias }; },
+    _gql: async () => ({ json: [{ data: { business: { city: 'Norfolk', reviewCount: 7 } } }] }),
+    close() {},
+  };
+  const proxies = {
+    all: () => [{ host: '127.0.0.1', port: 9100 }, { host: '127.0.0.1', port: 9101 }],
+    pick: () => ({ host: '127.0.0.1', port: 9100, kind: 'http', u: '', p: '', key: 'k' }),
+  };
+  const cfg = { proxiesFile: posting, observer: { proxyPoolPath: observing }, recon: { proxyTtlSec: 60 }, timeouts: { resolveMs: 1000 } };
+  const oldKey = process.env.YELP_FUSION_API_KEY;
+  delete process.env.YELP_FUSION_API_KEY;
+  try {
+    const o = new Observer({ cfg, bridge, adapter, proxies });
+    const rows = await o.enrichMany(['fb-1', 'fb-2', 'fb-3', 'fb-4', 'fb-5', 'fb-6']);
+    assert.equal(batchCalls, 1, 'one batch attempt before degrading');
+    assert.equal(singles, 6, 'every alias is retried individually');
+    assert.ok(rows.every(r => r.biz && r.city === 'Norfolk' && r.complete));
+  } finally {
+    if (oldKey === undefined) delete process.env.YELP_FUSION_API_KEY; else process.env.YELP_FUSION_API_KEY = oldKey;
+    bridge.close();
+  }
+});
+
+test('observer runDueChecks runs bounded parallel workers and keeps unknown retryable', async () => {
+  const { Observer } = require('../src/engines/observer');
+  const dir = tmpDir('observer-parallel');
+  const posting = path.join(dir, 'posting.txt');
+  const observing = path.join(dir, 'observer.txt');
+  fs.writeFileSync(posting, '127.0.0.1:9000\n');
+  fs.writeFileSync(observing, '127.0.0.1:9100\n127.0.0.1:9101\n127.0.0.1:9102\n');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  let active = 0;
+  let maxActive = 0;
+  const adapter = {
+    resolve: async alias => ({ biz: 'BIZ-' + alias }),
+    verify: async () => [],
+    _gql: async () => { throw new Error('feed down'); },
+    close() {},
+  };
+  const proxies = {
+    all: () => [{ host: '127.0.0.1', port: 9100 }, { host: '127.0.0.1', port: 9101 }, { host: '127.0.0.1', port: 9102 }],
+    pick: () => ({ host: '127.0.0.1', port: 9100, kind: 'http', u: '', p: '', key: 'k' }),
+  };
+  const cfg = { proxiesFile: posting, observer: { proxyPoolPath: observing }, recon: { proxyTtlSec: 60 }, timeouts: { resolveMs: 1000 } };
+  try {
+    const o = new Observer({ cfg, bridge, adapter, proxies });
+    o.verifyEncids = async () => {
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await sleep(120);
+      active--;
+      return [{ encid: 'E', state: 'unknown' }];
+    };
+    for (let i = 0; i < 6; i++) bridge.scheduleObserverChecks(`it-${i}`, 'biz-x', `E${i}`, [1], 'test');
+    bridge.db.prepare('UPDATE observer_checks SET due_at=0').run();
+    const out = await o.runDueChecks(10);
+    assert.equal(out.checked, 0);
+    assert.equal(out.deferred, 6);
+    assert.ok(maxActive >= 2 && maxActive <= 4, `workers=${maxActive}`);
+    assert.equal(bridge.db.prepare('SELECT COUNT(*) n FROM observer_checks WHERE checked_at IS NULL').get().n, 6);
+  } finally { bridge.close(); }
+});
+
+test('linkMaxAttempts is locked to 2 in the config schema', () => {
+  const cfg = loadConfig({ dataDir: tmpDir('link-max') });
+  assert.equal(cfg.recon.linkMaxAttempts, 2);
 });
 
 test('atomic config reload rejects an invalid file and keeps old config', () => {
