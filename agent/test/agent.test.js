@@ -2460,3 +2460,67 @@ test('relay returns 502 for plain http when a proxy is pinned (P1)', async () =>
 
 
 
+
+// ---------- P2 cleanup: one kill path, one profile policy, no legacy tunnel ----------
+
+test('the legacy browser tunnel is deleted and only hygiene owns the process kill (P2)', () => {
+  assert.equal(fs.existsSync(path.join(ROOT, 'agent', 'src', 'browser', 'tunnel')), false);
+  const files = [];
+  const walk = d => {
+    for (const name of fs.readdirSync(d)) {
+      const p = path.join(d, name);
+      if (fs.statSync(p).isDirectory()) walk(p);
+      else if (/\.js$/.test(name)) files.push(p);
+    }
+  };
+  walk(path.join(ROOT, 'agent', 'src'));
+  const hits = files.filter(f => /taskkill/.test(fs.readFileSync(f, 'utf8')) && !/comment|kill process tree|process-kill/i.test(f));
+  assert.deepEqual(hits.map(f => path.relative(ROOT, f)), [path.join('agent', 'src', 'ops', 'hygiene.js')]);
+});
+
+test('requiring browser/loginfarm has no filesystem side effect (P2)', () => {
+  const target = path.join(ROOT, 'agent', 'src', 'browser', 'data');
+  if (fs.existsSync(target)) fs.rmSync(target, { recursive: true, force: true });
+  delete require.cache[require.resolve('../src/browser/loginfarm')];
+  require('../src/browser/loginfarm');
+  assert.equal(fs.existsSync(target), false, 'require must not create browser/data');
+});
+
+test('ProfilePolicy keeps persistent session state and deletes only throwaway dirs (P2)', async () => {
+  const hygiene = require('../src/ops/hygiene');
+  assert.equal(hygiene.isThrowawayProfile('/x/yfarm-1'), true);
+  assert.equal(hygiene.isThrowawayProfile('/x/agent-chrome-1'), true);
+  assert.equal(hygiene.isThrowawayProfile('/x/profiles/abc123'), false);
+
+  const root = tmpDir('profile-policy');
+  const persistent = path.join(root, 'abc123');
+  fs.mkdirSync(path.join(persistent, 'Default', 'Cache'), { recursive: true });
+  fs.mkdirSync(path.join(persistent, 'Default', 'Local Storage'), { recursive: true });
+  fs.writeFileSync(path.join(persistent, 'Default', 'Cookies'), 'x');
+  const kept = await hygiene.cleanupProfileAfterClose(persistent, { persistent: true });
+  assert.equal(kept.deleted, false);
+  assert.equal(fs.existsSync(path.join(persistent, 'Default', 'Cache')), false);
+  assert.equal(fs.existsSync(path.join(persistent, 'Default', 'Cookies')), true);
+  assert.equal(fs.existsSync(path.join(persistent, 'Default', 'Local Storage')), true);
+
+  const farm = path.join(root, 'yfarm-test-2');
+  fs.mkdirSync(farm, { recursive: true });
+  fs.writeFileSync(path.join(farm, 'SingletonLock'), 'x');
+  assert.deepEqual(hygiene.prepareProfileLaunch(farm), ['SingletonLock']);
+  const gone = await hygiene.cleanupProfileAfterClose(farm, { persistent: false, retries: 2, delayMs: 20 });
+  assert.equal(gone.deleted, true);
+  assert.equal(fs.existsSync(farm), false);
+});
+
+test('yelp wire format and DOM helpers live in their own modules (P2)', () => {
+  const gql = require('../src/adapters/yelp/gql');
+  const dom = require('../src/adapters/yelp/dom');
+  const yelp = require('../src/adapters/yelp');
+  assert.equal(typeof gql.createReviewEntry, 'function');
+  assert.equal(typeof gql.parseProfile, 'function');
+  assert.equal(typeof dom.classifyPageLoad, 'function');
+  assert.equal(typeof dom.timeVisitedFor, 'function');
+  assert.equal(yelp.parseProfile, gql.parseProfile);
+  assert.equal(yelp.classifyPageLoad, dom.classifyPageLoad);
+  assert.equal(yelp.createReviewEntry, gql.createReviewEntry);
+});

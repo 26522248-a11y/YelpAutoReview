@@ -16,7 +16,6 @@ const DEFAULTS = {
   limits: {
     default: 10,          // guardrail: an agent that forgets --limit cannot blast
     reconMax: 500,
-    actionMax: 500,
   },
   timeouts: {
     commandMs: 120000,    // base; real limit is computed from batch size
@@ -36,7 +35,7 @@ const DEFAULTS = {
   },
   bridge: {},
   recon: { proxyTtlSec: 1800, defaultTz: null, linkMaxAttempts: 2, linkRotateMs: 600000, verifyExitGeoOnRotate: true },
-  action: { ratePerSec: 0.8, maxAttempts: 4, retryBaseMs: 1500, retryMaxMs: 120000, proxyCooldownMs: 750, proxyJitterMs: 750, proxyMaxWaitMs: 5000 },
+  action: { ratePerSec: 0.8, maxAttempts: 4, retryBaseMs: 1500, retryMaxMs: 120000 },
   chrome: {
     launchMinMs: 2000,
     launchMaxMs: 5000,
@@ -55,7 +54,7 @@ const DEFAULTS = {
   worker: { recycleAfter: 40 },
   log: { level: 'info', maxBytes: 5 * 1024 * 1024, keepFiles: 4, maxTotalBytes: 200 * 1024 * 1024, retainDays: 14 },
   snapshot: { maxBytes: 200000, maxNodes: 600, keep: 40 },
-  retention: { eventsDays: 30, runsDays: 90, vacuumDays: 7, chromeCacheHours: 24, chromeProfileHours: 6, snapshotsDays: 7, archiveDoneDays: 30, archiveQuarantineDays: 60, backupKeep: 7 },
+  retention: { vacuumDays: 7, chromeCacheHours: 24, chromeProfileHours: 6, snapshotsDays: 7, archiveDoneDays: 30, archiveQuarantineDays: 60, backupKeep: 7 },
   legacy: {
     dir: null,            // null -> env YAR_DATA > autoreview/data > sibling YelpAutoReview/data
   },
@@ -99,8 +98,6 @@ const DEFAULTS = {
   daemon: {
     host: '127.0.0.1',
     port: 4789,
-    maxReconSlots: 8,
-    maxActionSlots: 4,
     minFreeGb: 2.0,
   },
   alerting: {
@@ -139,7 +136,7 @@ const SCHEMA = {
   dataDir: D.str,
   proxiesFile: D.strNull,
   offline: D.bool,
-  limits: { default: D.num, reconMax: D.num, actionMax: D.num },
+  limits: { default: D.num, reconMax: D.num },
   timeouts: {
     commandMs: D.num, maxCommandMs: D.num, dbBusyMs: D.num, connectMs: D.num,
     resolveMs: D.num, profileMs: D.num, profileCheckMs: D.num, loginMs: D.num, precheckMs: D.num,
@@ -154,7 +151,6 @@ const SCHEMA = {
   action: {
     ratePerSec: D.num, maxAttempts: D.num, retryBaseMs: D.num,
     retryMaxMs: D.num,
-    proxyCooldownMs: D.num, proxyJitterMs: D.num, proxyMaxWaitMs: D.num,
   },
   chrome: {
     launchMinMs: D.num, launchMaxMs: D.num, launchWindowMs: D.num,
@@ -166,7 +162,7 @@ const SCHEMA = {
   log: { level: D.str, maxBytes: D.num, keepFiles: D.num, maxTotalBytes: D.num, retainDays: D.num },
   snapshot: { maxBytes: D.num, maxNodes: D.num, keep: D.num },
   retention: {
-    eventsDays: D.num, runsDays: D.num, vacuumDays: D.num, chromeCacheHours: D.num,
+    vacuumDays: D.num, chromeCacheHours: D.num,
     chromeProfileHours: D.num, snapshotsDays: D.num, archiveDoneDays: D.num,
     archiveQuarantineDays: D.num, backupKeep: D.num,
   },
@@ -185,7 +181,7 @@ const SCHEMA = {
     maxBodyBytes: D.num, reviewOrigin: D.str,
   },
   socksnode: { baseUrl: D.str, cooldownSec: D.num },
-  daemon: { host: D.str, port: D.num, maxReconSlots: D.num, maxActionSlots: D.num, minFreeGb: D.num },
+  daemon: { host: D.str, port: D.num, minFreeGb: D.num },
   alerting: { enabled: D.bool, webhookEnv: D.str, telegramTokenEnv: D.str, telegramChatEnv: D.str, dedupeSec: D.num },
 };
 

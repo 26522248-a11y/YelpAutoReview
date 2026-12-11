@@ -6,7 +6,9 @@
 // Đầu ra mỗi row: { email, state, session?, stats?, tokMs, postMs, status, body, ip }
 // state: ok | badpass | link | closed | unable | noise | tokfail | block
 const fs = require('fs'), os = require('os'), path = require('path'), http = require('http'), { spawn } = require('child_process');
-const C = require('./tunnel/core');
+const { openTunnel } = require('../net/pool');
+const hygiene = require('../ops/hygiene');
+const { pidAlive } = require('../core/util');
 const { fromCdp, yelpOnly } = require('./cookies');
 const { sleep } = require('./http');
 
@@ -39,7 +41,7 @@ function relay(ref, live) {
     const i = rq.url.lastIndexOf(':');
     const host = rq.url.slice(0, i), port = Number(rq.url.slice(i + 1)) || 443;
     try {
-      const sock = await C.openTunnel(ref.px, host, port, 20000);
+      const sock = await openTunnel(ref.px, host, port, 20000);
       cs.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       if (head && head.length) sock.write(head);
       sock.pipe(cs); cs.pipe(sock);
@@ -68,6 +70,8 @@ async function openBrowser(o = {}) {
     ? path.resolve(o.profileDir)
     : path.join(os.tmpdir(), 'yfarm-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5));
   try { fs.mkdirSync(udd, { recursive: true }); } catch (e) {}
+  // One ProfilePolicy: only stale Singleton* locks are removed before launch.
+  try { hygiene.prepareProfileLaunch(udd); } catch (e) { /* best effort */ }
   const CDD = o.cacheDir || path.join(os.tmpdir(), 'yelp-cache', 'farm');
   try { fs.mkdirSync(CDD, { recursive: true }); } catch (e) {}
   const flags = [
@@ -90,7 +94,7 @@ async function openBrowser(o = {}) {
   // Tự chết theo parent: orchestrator bị SIGKILL/Task Manager thì Chrome không được sống mồ côi.
   const wd = setInterval(() => {
     try { process.kill(process.ppid, 0); } catch (e) {
-      try { spawn('taskkill', ['/PID', String(chrome.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch (x) {}
+      hygiene.killProcessTree(chrome.pid);
       process.exit(137);
     }
   }, 5000);
@@ -169,13 +173,29 @@ async function openBrowser(o = {}) {
 
   function close() {
     clearInterval(wd);
+    // Graceful close: ask Chrome to exit over CDP, then drop the ws and relay.
+    // The caller (hygiene.closeBrowser) waits up to 3s and only then kills the
+    // process tree, so a normal exit is never SIGKILLed at t=0.
+    try {
+      if (ws && ws.readyState === 1) ws.send(JSON.stringify({ id: ++id, method: 'Browser.close' }));
+    } catch (e) { /* ws already closed */ }
     try { ws.close(); } catch (e) {}
-    try { spawn('taskkill', ['/PID', String(chrome.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true }); } catch (e) { try { chrome.kill(); } catch (x) {} }
     try { rl.close(); } catch (e) {}
+    // Fallback for callers that never go through hygiene.closeBrowser: give
+    // Chrome a few seconds to exit on its own, then use the single kill path.
+    const t = setTimeout(() => {
+      try { if (pidAlive(chrome.pid)) hygiene.killProcessTree(chrome.pid); } catch (e) { /* gone */ }
+    }, 3000);
+    if (t.unref) t.unref();
     // Persistent profiles (profileDir) belong to the account: closing the
     // browser must never delete the user-data-dir. Only throwaway farm profiles
     // are removed.
-    if (!o.profileDir) setTimeout(() => { try { fs.rmSync(udd, { recursive: true, force: true }); } catch (e) {} }, 300);
+    if (!o.profileDir) {
+      const r = setTimeout(() => {
+        hygiene.cleanupProfileAfterClose(udd, { persistent: false }).catch(() => {});
+      }, 300);
+      if (r.unref) r.unref();
+    }
   }
   return { chrome, ws, send, sendS, ev, on, live, ref, close, first, LP, CP };
 }

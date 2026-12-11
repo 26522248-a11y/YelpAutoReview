@@ -2,18 +2,15 @@
 // Resource registry. Every socket, child process, timer and interval a command
 // creates is registered here so the process can always terminate decisively.
 
-const { spawnSync } = require('child_process');
 const { now } = require('./util');
 
 function killTreePid(pid) {
   const n = Number(pid);
   if (!Number.isInteger(n) || n <= 0) return;
-  if (process.platform === 'win32') {
-    try { spawnSync('taskkill', ['/PID', String(n), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 15000 }); } catch (e) {}
-    return;
-  }
-  try { process.kill(-n, 'SIGKILL'); return; } catch (e) {}
-  try { process.kill(n, 'SIGKILL'); } catch (e) {}
+  try {
+    // Single kill implementation lives in ops/hygiene.
+    require('../ops/hygiene').killProcessTree(n);
+  } catch (e) { /* best effort */ }
 }
 
 class Cleanup {

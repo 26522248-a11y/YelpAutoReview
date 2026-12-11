@@ -57,34 +57,16 @@ function sleep(ms, signal) {
   });
 }
 
-// Kill a whole process tree. Windows uses taskkill /T; POSIX uses a process
-// group when the child was detached, otherwise a direct SIGKILL.
+// Kill a whole process tree. There is exactly one implementation
+// (ops/hygiene.killProcessTree); this is a thin compatibility wrapper for older
+// call sites so no second process-kill implementation exists.
 function killTree(pid, opts = {}) {
-  const n = Number(pid);
-  if (!Number.isInteger(n) || n <= 0 || !pidAlive(n)) return false;
-  const graceMs = Math.max(0, Number(opts.graceMs || 0));
-  const doKill = () => {
-    if (process.platform === 'win32') {
-      try {
-        spawnSync('taskkill', ['/PID', String(n), '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 15000 });
-        return true;
-      } catch (e) {
-        return false;
-      }
-    }
-    try { process.kill(-n, 'SIGKILL'); return true; } catch (e) {}
-    try { process.kill(n, 'SIGKILL'); return true; } catch (e) {}
+  try {
+    const hygiene = require('../ops/hygiene');
+    return hygiene.killProcessTree(pid);
+  } catch (e) {
     return false;
-  };
-  if (graceMs > 0) {
-    try { process.kill(n, 'SIGTERM'); } catch (e) {}
-    const until = now() + graceMs;
-    const sab = new SharedArrayBuffer(4);
-    while (now() < until && pidAlive(n)) {
-      try { Atomics.wait(new Int32Array(sab), 0, 0, 50); } catch (e) { break; }
-    }
   }
-  return doKill();
 }
 
 function killTreeAsync(pid, graceMs = 0) {

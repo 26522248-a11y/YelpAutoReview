@@ -767,8 +767,10 @@ function cmdClean(ctx) {
   if (!dryRun && lock && isStale(lock) && ctx.lock && !ctx.lock.held) {
     try { fs.unlinkSync(ctx.cfg.lockFile); plan.staleLock = true; } catch (e) {}
   }
-  const eventsDays = f.eventsDays == null ? ctx.cfg.retention.eventsDays : f.eventsDays;
-  const runsDays = f.runsDays == null ? ctx.cfg.retention.runsDays : f.runsDays;
+  // Retention windows for JSONL events/runs are fixed policy, not config: they
+  // are only overridable per invocation with --events-days/--runs-days.
+  const eventsDays = f.eventsDays == null ? 30 : f.eventsDays;
+  const runsDays = f.runsDays == null ? 90 : f.runsDays;
   const keep = f.keepSnapshots == null ? ctx.cfg.snapshot.keep : f.keepSnapshots;
   if (dryRun) {
     // A dry-run is also the daemon's shutdown flush: checkpoint WAL only.

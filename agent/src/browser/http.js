@@ -3,7 +3,7 @@
 // Mục tiêu: 1 tunnel TLS tái sử dụng cho nhiều request (login → profile → create → verify)
 // để đường nóng chỉ còn 1 request Yelp thay vì mở lại tunnel mỗi lần.
 const net = require('net'), tls = require('tls'), zlib = require('zlib');
-const C = require('./tunnel/core');
+const { openTunnel } = require('../net/pool');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
 const sleep = ms => new Promise(r => setTimeout(r, ms));
@@ -109,7 +109,7 @@ class Client {
 
   async connect() {
     let raw;
-    if (this.proxy) raw = await C.openTunnel(this.proxy, this.host, 443, this.timeout);
+    if (this.proxy) raw = await openTunnel(this.proxy, this.host, 443, this.timeout);
     else {
       raw = net.connect(443, this.host);
       raw.setTimeout(this.timeout, () => raw.destroy(new Error('connect timeout')));

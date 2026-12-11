@@ -2,7 +2,7 @@
   "name": "yelp-credential-pipeline",
   "version": "4.0.0",
   "private": true,
-  "description": "Yelp agent: recon + action (browser), SQLite bridge, observer cohorts, 24/7 daemon",
+  "description": "Yelp single-engine agent v2: one SQLite bridge, one Chrome journey, anonymous observer cohorts, 24/7 daemon",
   "engines": {
     "node": ">=22.5.0 <26"
   },
@@ -19,7 +19,6 @@
     "agent:soak": "node agent/bin/soak.js --json --hours 24"
   },
   "dependencies": {
-    "dotenv": "^18.0.10",
     "impit": "^0.14.9",
     "yaml": "^2.9.1"
   }

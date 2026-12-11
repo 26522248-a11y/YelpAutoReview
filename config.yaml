@@ -1,4 +1,4 @@
-﻿# Single configuration file for the agent worker, CLI and service manager.
+# Single configuration file for the agent worker, CLI and service manager.
 # Secrets never live here: accounts/proxies are separate files (gitignored).
 # Unknown keys and wrong types are rejected at boot (strict schema in
 # agent/src/core/config.js). Env overrides: AGENT_DATA, AGENT_PROXIES,
@@ -11,7 +11,6 @@ agent:
   limits:
     default: 10                     # guardrail: agent without --limit cannot blast
     reconMax: 500
-    actionMax: 500
   timeouts:
     commandMs: 120000               # base; computed from batch size for recon/act/run
     maxCommandMs: 7200000
@@ -37,9 +36,6 @@ agent:
     maxAttempts: 4
     retryBaseMs: 1500
     retryMaxMs: 120000
-    proxyCooldownMs: 750
-    proxyJitterMs: 750
-    proxyMaxWaitMs: 5000
   chrome:
     launchMinMs: 2000
     launchMaxMs: 5000
@@ -67,8 +63,6 @@ agent:
     maxNodes: 600
     keep: 40
   retention:
-    eventsDays: 30
-    runsDays: 90
     vacuumDays: 7
     chromeCacheHours: 24
     chromeProfileHours: 6
@@ -102,8 +96,6 @@ agent:
   daemon:
     host: 127.0.0.1
     port: 4789
-    maxReconSlots: 8                # kept for status compatibility; worker is 1
-    maxActionSlots: 4
     minFreeGb: 2.0
 
   alerting:

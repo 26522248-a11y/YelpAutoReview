@@ -12,9 +12,10 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { now, sleep, atomicWrite } = require('../core/util');
+const hygiene = require('./hygiene');
 const { killTree } = require('./util');
 
-const PROFILE_RE = /^(yfarm-|agent-chrome-)/;
+const PROFILE_RE = hygiene.THROWAWAY_RE;
 
 function listProcesses() {
   if (process.platform === 'win32') {
@@ -176,19 +177,13 @@ function profileDirOfChild(child) {
 
 async function removeProfileDir(dir, opts = {}) {
   if (!dir) return false;
-  if (!PROFILE_RE.test(path.basename(dir))) return false;
-  const retries = Math.max(1, Number(opts.retries || 3));
-  const delay = Math.max(50, Number(opts.delayMs || 250));
-  for (let i = 1; i <= retries; i++) {
-    try {
-      if (!fs.existsSync(dir)) return true;
-      fs.rmSync(dir, { recursive: true, force: true });
-      if (!fs.existsSync(dir)) return true;
-    } catch (e) { /* Windows may still hold a file */ }
-    if (i < retries) await sleep(delay);
-  }
-  if (opts.log) opts.log.warn('profile_delete_failed', { dir, retries });
-  return !fs.existsSync(dir);
+  const out = await hygiene.cleanupProfileAfterClose(dir, {
+    persistent: false,
+    retries: opts.retries,
+    delayMs: opts.delayMs,
+    log: opts.log,
+  });
+  return out.deleted;
 }
 
 function killBrowserTree(pid) {
@@ -202,13 +197,17 @@ function isCdpDisconnectError(e) {
 }
 
 async function closeBrowserAndProfile(browser, opts = {}) {
-  const pid = browser && browser.chrome && browser.chrome.pid;
-  if (pid) killBrowserTree(pid);
-  try { if (browser && typeof browser.close === 'function') browser.close(); } catch (e) { /* already closed */ }
   const dir = opts.dir || profileDirOfChild(browser && browser.chrome);
+  // Graceful first: CDP/ws close, then kill the tree only if the PID survives.
+  try { await hygiene.closeBrowser(browser, { log: opts.log }); } catch (e) { /* already gone */ }
   // Persistent profiles survive the session on purpose; only throwaway farm
   // profiles are deleted.
-  if (dir && !opts.keep) await removeProfileDir(dir, opts);
+  await hygiene.cleanupProfileAfterClose(dir, {
+    persistent: !!opts.keep,
+    retries: opts.retries,
+    delayMs: opts.delayMs,
+    log: opts.log,
+  });
   return dir;
 }
 

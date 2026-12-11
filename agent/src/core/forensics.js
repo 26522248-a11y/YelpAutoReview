@@ -7,7 +7,6 @@ const fs = require('fs');
 const path = require('path');
 const { now, atomicWrite, truncate } = require('./util');
 const { sanitizeHtml, shapeOf, redactText } = require('./redact');
-const { HeavyPool } = require('./cpu');
 
 class Forensics {
   constructor(opts = {}) {
@@ -18,7 +17,6 @@ class Forensics {
     this.readOnly = !!opts.readOnly;
     if (!this.dir) throw new Error('forensics dir is required');
     this.log = opts.log || null;
-    this.heavy = new HeavyPool({ timeoutMs: opts.cpuTimeoutMs || 8000 });
     if (!this.readOnly) fs.mkdirSync(this.dir, { recursive: true });
     this.latestHtml = path.join(this.dir, 'latest_drift.html');
     this.latestMeta = path.join(this.dir, 'latest_drift.json');
@@ -29,10 +27,10 @@ class Forensics {
     if (body == null) return { outline: '[no body]', kind: 'none', nodes: 0, truncated: false };
     const text = typeof body === 'string' ? body : JSON.stringify(body);
     if (/^\s*</.test(text)) {
-      const s = await this.heavy.sanitize(text, { maxNodes: this.maxNodes });
+      const s = sanitizeHtml(text, { maxNodes: this.maxNodes });
       return { ...s, kind: 'html' };
     }
-    const shape = await this.heavy.shape(text);
+    const shape = shapeOf(text);
     const lines = [];
     lines.push(`kind: ${shape.kind} bytes=${shape.bytes}`);
     if (shape.top) lines.push(`top: ${shape.top}`);
@@ -133,7 +131,6 @@ class Forensics {
   }
 
   close() {
-    try { this.heavy.close(); } catch (e) { /* already closed */ }
   }
 }
 

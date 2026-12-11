@@ -484,10 +484,6 @@ class Bridge {
     return { ok: true, written };
   }
 
-  _batchUpsertTargets(rows) {
-    return this.upsertTargetsBatch(rows);
-  }
-
   // Per-account pacing: read-only wait check before create; successful actions
   // call touchAccountAction so failures do not impose a 24h penalty.
   accountCooldownWait(email, cooldownMs = 0, jitterMs = 0) {

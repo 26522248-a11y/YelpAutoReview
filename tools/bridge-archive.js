@@ -18,10 +18,13 @@ for (let i = 2; i < process.argv.length; i++) {
 
 const dataDir = path.resolve(ROOT, process.env.AGENT_DATA || path.join('agent', 'data'));
 const dbFile = path.join(dataDir, 'bridge.db');
-const bridge = new Bridge(dbFile, { leaseReconMs: 240000, leaseActionMs: 240000, busyTimeoutMs: 5000, outboxMax: 1000 });
+const bridge = new Bridge(dbFile, { busyTimeoutMs: 5000 });
+
+// v1 stage names -> the 4 v2 states.
+const STATE_ALIAS = { QUARANTINE: 'DEAD', ACTION_DONE: 'DONE', NEW: 'PENDING', ACTION_RETRY: 'PENDING' };
 
 try {
-  const state = String(flags.state || 'QUARANTINE');
+  const state = STATE_ALIAS[String(flags.state || 'DEAD').toUpperCase()] || String(flags.state || 'DEAD').toUpperCase();
   if (flags.id) {
     const row = bridge.get(String(flags.id));
     if (!row) throw new Error(`item ${flags.id} not found`);

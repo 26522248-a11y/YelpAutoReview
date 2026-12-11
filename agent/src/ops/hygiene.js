@@ -38,6 +38,48 @@ function killProcessTree(pid) {
   return killTree(n, { graceMs: 0 });
 }
 
+// ---------- ProfilePolicy: one place that decides what a profile dir means ----------
+
+const THROWAWAY_RE = /^(yfarm-|agent-chrome-)/;
+
+// Only the throwaway farm profiles this agent creates may ever be deleted.
+// A real account profile (profiles/<sha1>) never matches.
+function isThrowawayProfile(dir) {
+  if (!dir) return false;
+  return THROWAWAY_RE.test(path.basename(String(dir)));
+}
+
+// Chromium leaves Singleton* files when it dies without cleanup. Removing them
+// is safe only when no process is holding the profile; the worker is the single
+// writer for an account, so a lock that exists here is stale.
+function prepareProfileLaunch(profileDir) {
+  if (!profileDir) return [];
+  return cleanStaleProfileLocks(profileDir);
+}
+
+// After close: a persistent account profile keeps Cookies/Local Storage/etc and
+// only regenerable caches are pruned. A throwaway profile is removed with retry.
+async function cleanupProfileAfterClose(profileDir, opts = {}) {
+  if (!profileDir) return { removed: [], deleted: false };
+  // Persistent account profiles (and any non-throwaway dir) keep every login
+  // artefact; only regenerable caches are pruned.
+  if (opts.persistent || !isThrowawayProfile(profileDir)) {
+    return { removed: pruneProfileCache(profileDir, { log: opts.log }), deleted: false };
+  }
+  const retries = Math.max(1, Number(opts.retries || 3));
+  const delay = Math.max(50, Number(opts.delayMs || 250));
+  for (let i = 1; i <= retries; i++) {
+    try {
+      if (!fs.existsSync(profileDir)) return { removed: [], deleted: true };
+      fs.rmSync(profileDir, { recursive: true, force: true });
+      if (!fs.existsSync(profileDir)) return { removed: [], deleted: true };
+    } catch (e) { /* Windows may still hold a file */ }
+    if (i < retries) await new Promise(r => setTimeout(r, delay));
+  }
+  if (opts.log) opts.log.warn('profile_delete_failed', { dir: profileDir, retries });
+  return { removed: [], deleted: !fs.existsSync(profileDir) };
+}
+
 // Close a browser handle. Graceful first; if the PID is still alive after the
 // deadline (or close() throws), kill the whole tree. Never throws.
 async function closeBrowser(handle, opts = {}) {
@@ -127,8 +169,12 @@ function pruneRuntimeFiles(cfg, opts = {}) {
 module.exports = {
   CACHE_DIRS,
   LOCK_FILES,
+  THROWAWAY_RE,
   killProcessTree,
   closeBrowser,
+  isThrowawayProfile,
+  prepareProfileLaunch,
+  cleanupProfileAfterClose,
   cleanStaleProfileLocks,
   pruneProfileCache,
   pruneOldFiles,
