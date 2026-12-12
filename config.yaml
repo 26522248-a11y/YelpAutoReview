@@ -82,6 +82,21 @@ agent:
     allowSharedGateway: false        # refuse pools sharing a gateway hostname; true keeps warnings=['shared_gateway']
     batchSize: 6                     # alias per /gql/batch resolve+feed round (5-8)
 
+  gen:
+    enabled: true                   # `gen` command / `--text auto`; needs LLM_API_KEY in env
+    baseUrl: null                   # null -> https://opencode.ai/inference/go/openai/v1/chat/completions
+    model: deepseek-v4.1-flash
+    apiKeyEnv: LLM_API_KEY          # name of the env var holding the key (never in this file)
+    temperature: 1.05
+    maxTokens: 2400
+    timeoutMs: 60000
+    minWords: 80                    # hard floor/ceiling for any generated review
+    maxWords: 400
+    longRatio: 0.3                  # 30% long (200-400 words), 70% short (80-170)
+    longRange: [200, 400]
+    shortRange: [80, 170]
+    maxAttempts: 3
+
   adapters:
     yelpHost: www.yelp.com
     protocol: auto                  # auto | h1 | h2

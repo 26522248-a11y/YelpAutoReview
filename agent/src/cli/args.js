@@ -252,6 +252,19 @@ const COMMANDS = {
     },
     positional: 0,
   },
+  gen: {
+    summary: 'generate review text with the LLM (no Chrome, no DB writes, no post)',
+    flags: {
+      alias: { type: 'string' },
+      name: { type: 'string' },
+      count: { type: 'int', min: 1, max: 10 },
+      rating: { type: 'int', min: 1, max: 5 },
+      hint: { type: 'string' },
+      'dry-run': { type: 'bool' },
+    },
+    positional: 0,
+    readOnly: true,
+  },
   help: { summary: 'this help', flags: {}, positional: 0 },
   version: { summary: 'print version', flags: {}, positional: 0 },
 };

@@ -92,6 +92,24 @@ const DEFAULTS = {
     targetDefaultH: [24, 48],
     allowCrossMetro: true,
   },
+  // Review generation (`gen`, `--text auto`). Length is bimodal on purpose:
+  // 30% long / 70% short (3:7). The API key never lives here; it is read from
+  // the env var named by apiKeyEnv.
+  gen: {
+    enabled: true,
+    baseUrl: null,        // null -> built-in OpenCode inference gateway
+    model: 'deepseek-v4.1-flash',
+    apiKeyEnv: 'LLM_API_KEY',
+    temperature: 1.05,
+    maxTokens: 2400,
+    timeoutMs: 60000,
+    minWords: 80,
+    maxWords: 400,
+    longRatio: 0.3,
+    longRange: [200, 400],
+    shortRange: [80, 170],
+    maxAttempts: 3,
+  },
   adapters: {
     yelpHost: 'www.yelp.com',
     protocol: 'auto',
@@ -191,6 +209,12 @@ const SCHEMA = {
     targetSmallMax: D.num, targetMediumMax: D.num,
     targetSmallH: D.nums, targetMediumH: D.nums, targetLargeH: D.nums, targetDefaultH: D.nums,
     allowCrossMetro: D.bool,
+  },
+  gen: {
+    enabled: D.bool, baseUrl: D.strNull, model: D.str, apiKeyEnv: D.str,
+    temperature: D.num, maxTokens: D.num, timeoutMs: D.num,
+    minWords: D.num, maxWords: D.num, longRatio: D.num,
+    longRange: D.nums, shortRange: D.nums, maxAttempts: D.num,
   },
 
   adapters: {
@@ -384,6 +408,14 @@ function validate(cfg) {
   if (!['auto', 'h1', 'h2'].includes(String(cfg.adapters.protocol))) errors.push('adapters.protocol must be auto|h1|h2');
   if (!['chrome', 'node'].includes(String(cfg.adapters.fingerprint))) errors.push('adapters.fingerprint must be chrome|node');
   if (!['impit', 'http', 'browser'].includes(String(cfg.adapters.actionTransport))) errors.push('adapters.actionTransport must be impit|http|browser');
+  if (cfg.gen) {
+    if (!(Number(cfg.gen.minWords) < Number(cfg.gen.maxWords))) errors.push('gen.minWords must be < gen.maxWords');
+    if (!(Number(cfg.gen.longRatio) >= 0 && Number(cfg.gen.longRatio) <= 1)) errors.push('gen.longRatio must be 0..1 (0.3 = 30% long)');
+    for (const k of ['longRange', 'shortRange']) {
+      const r = cfg.gen[k];
+      if (!Array.isArray(r) || r.length !== 2 || !(Number(r[0]) < Number(r[1]))) errors.push(`gen.${k} must be [min, max] with min < max`);
+    }
+  }
   return errors;
 }
 

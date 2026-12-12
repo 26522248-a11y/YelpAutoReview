@@ -16,9 +16,10 @@ agent/src/core/logger.js       # JSONL append-only (events/runs)
 agent/src/ops/hygiene.js       # kill cây Chrome, dọn cache/lock/log
 agent/src/adapters/yelp.js     # YelpAdapter (facade re-export + class)
 agent/src/adapters/yelp/       # gql.js (wire format) + dom.js (DOM helpers)
+agent/src/core/genReview.js    # sinh review qua LLM (opencode.ai); band 3:7 (30% 200-400 từ, 70% 80-170 từ)
 agent/src/browser/             # Chrome/CDP/login farm; tunnel qua net/pool openTunnel
 agent/test/helpers.js          # fixture dùng chung
-agent/test/*.test.js           # bridge, observer, policy-seed, execute-runner, adapter-yelp, cli-ops, integration
+agent/test/*.test.js           # bridge, observer, policy-seed, execute-runner, adapter-yelp, cli-ops, integration, gen-review
 config.yaml                    # cấu hình duy nhất (strict schema)
 _local/                        # proxy pool + archive lịch sử (gitignored)
 ```
@@ -61,13 +62,22 @@ Một lệnh cho 1 bài:
 ```powershell
 node agent/bin/cli.js post --alias <A> --rating 5 --text "<B>" --accounts <file> --json
 node agent/bin/cli.js post --alias <A> --rating 5 --text "<B>" --accounts <file> --dry-run --json
+
+# tự sinh nội dung bằng LLM (không cần dán text)
+node agent/bin/cli.js gen --alias <A> --count 2 --json        # xem thử, không ghi DB
+node agent/bin/cli.js post --alias <A> --rating 5 --text auto --accounts <file> --json
 ```
 
 Một lệnh cho batch:
 
 ```powershell
 node agent/bin/cli.js batch --accounts <file> --targets <file> --limit 3 --json
+node agent/bin/cli.js batch --accounts <file> --targets <file> --limit 3 --text auto --json
 ```
+
+`--text auto` = mỗi target được LLM viết 1 bài trước khi seed (80-400 từ; 30% bài 200-400 từ,
+70% bài 80-170 từ). Cần `LLM_API_KEY` trong env. Dry-run **không** gọi LLM (đánh dấu
+`gen: deferred` để giữ bất biến 0 mạng).
 
 `--dry-run` là plan-only: 0 Chrome, 0 mạng, 0 ghi DB, 0 lockfile.
 
@@ -80,8 +90,9 @@ node agent/bin/cli.js batch --accounts <file> --targets <file> --limit 3 --json
 | `backup [--out <path>] --json` | snapshot WAL bằng `VACUUM INTO` | mặc định `<db>.v1-backup-<ts>.db` |
 | `seed ...` | nạp accounts/targets → item `PENDING` | idempotent, auto-enrich |
 | `seed --alias A --text B` | job lẻ | không cần targets file |
-| `post --alias A --rating 5 --text B [--accounts f] [--dry-run]` | seed + chạy 1 bài | 1 chạm |
-| `batch --accounts f --targets f [--limit N] [--dry-run]` | seed + chạy batch | 1 chạm |
+| `post --alias A --rating 5 --text B [--accounts f] [--dry-run]` | seed + chạy 1 bài | 1 chạm; `--text auto` = LLM viết |
+| `gen --alias A --count N [--rating 5] [--hint "..."]` | sinh N review (80-400 từ, 3:7) | không Chrome/DB; cần `LLM_API_KEY` |
+| `batch --accounts f --targets f [--limit N] [--text auto] [--dry-run]` | seed + chạy batch | 1 chạm |
 | `run --limit N [--dry-run]` | chạy item `PENDING` | engine duy nhất |
 | `inspect --id <id>` / `--snapshot` | soi item / drift | có event JSONL |
 | `retry-dead --state DEAD --limit 3` | mở khoá item `DEAD` | reset `link_attempts` cho account needs_email |
@@ -125,6 +136,7 @@ Flags chung: `--json --offline --data DIR --proxies FILE --config FILE --timeout
 | JSONL event/run | `agent/src/core/logger.js` |
 | Proxy parse/health | `agent/src/state/proxies.js` |
 | Seed/pairing | `agent/src/state/seed.js` |
+| Sinh review (prompt, band 3:7, chống trùng) | `agent/src/core/genReview.js` |
 | Login farm / Chrome / CDP | `agent/src/browser/loginfarm.js` |
 | CLI/flags/exit code | `agent/src/cli/{args,commands,context,output}.js` |
 | Config strict schema | `agent/src/core/config.js` + `config.yaml` |
@@ -169,6 +181,9 @@ Snapshot: `agent/data/debug_snapshots/latest_drift.{html,json}`.
 - Guard reconcile: mặc định bật (`action.guard: true` / `--guard`). Tắt bằng `--no-guard`
   (hoặc `--guard=false`) để đi thẳng login -> review -> observe, không gọi `listMyReviews`
   trước khi submit; chỉ dùng khi chấp nhận rủi ro trùng bài.
+- Nội dung review (`--text auto` / `gen`): sinh **trước** khi seed nên lỗi LLM = 0 Chrome, 0 request Yelp.
+  Độ dài 80-400 từ, band 3:7 (30% 200-400 từ, 70% 80-170 từ). Validate loại bài mở đầu cấm,
+  thiếu chi tiết cụ thể, ≥2 cliché, trùng 6 từ đầu hoặc Jaccard ≥ 0.40 với bài đã có.
 
 ## 9. Model routing
 

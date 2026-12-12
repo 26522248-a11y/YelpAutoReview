@@ -182,6 +182,19 @@ class Seeder {
       ? [...parseTargetsFile(opts.targetsFile, opts.text, opts.rating), ...inline]
       : parseTargetsFile(opts.targetsFile, opts.text, opts.rating);
 
+    // `--text auto`: the CLI generates one review per alias before planning and
+    // passes the map in. It overrides any text parsed from the targets file, and
+    // never merges: one alias, one generated review.
+    if (opts.textsByAlias) {
+      const map = opts.textsByAlias;
+      const get = map instanceof Map ? (k => map.get(k)) : (k => map[k]);
+      for (const q of fileTargets) {
+        const hit = get(q.alias);
+        const t = hit && (typeof hit === 'string' ? { text: hit } : hit);
+        if (t && t.text) q.texts = [{ text: String(t.text), rating: Number(t.rating) || q.rating, owner: true }];
+      }
+    }
+
     // Accounts are merged from three sources with different column names: the
     // SQLite table uses snake_case, legacy/file rows may use camelCase. Normalize
     // on read and only forward keys that actually carry a value, so a seed run

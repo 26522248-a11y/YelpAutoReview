@@ -256,14 +256,85 @@ async function cmdInspect(ctx) {
   };
 }
 
+const AUTO_PLACEHOLDER = 'Auto-generated review text: the LLM writes one 80-400 word review per target at run time (dry-run never calls it).';
+
+function isAutoText(t) {
+  return /^auto$/i.test(String(t == null ? '' : t).trim());
+}
+
+// `--text auto` -> one LLM review per alias, generated before seeding so a
+// failed generation aborts with zero Chrome and zero Yelp traffic. A dry-run
+// must stay 0 network, so it plans against a placeholder instead.
+async function resolveTexts(ctx, { alias, targetsFile, text, rating, limit }) {
+  if (!isAutoText(text)) return { auto: false, text, textsByAlias: null, deferred: false, generated: [] };
+  if (ctx.args.flags.dryRun) return { auto: true, text: AUTO_PLACEHOLDER, textsByAlias: null, deferred: true, generated: [] };
+  const { generateOne } = require('../core/genReview');
+  const aliases = [];
+  if (alias) aliases.push(String(alias));
+  for (const q of parseTargetsFile(targetsFile, null, rating)) {
+    if (!aliases.includes(q.alias)) aliases.push(q.alias);
+  }
+  // Generation is paid and serial: never call the LLM for more aliases than the
+  // run could actually schedule.
+  const cap = Math.max(1, Math.min(Number(limit || ctx.cfg.limits.default), aliases.length || 1));
+  const textsByAlias = new Map();
+  const generated = [];
+  for (const a of aliases.slice(0, cap)) {
+    let name = '';
+    try {
+      const row = ctx.bridge.getTarget(a);
+      name = (row && row.name) || '';
+    } catch (e) { name = ''; }
+    const r = await generateOne({
+      cfg: ctx.cfg, alias: a, name, rating: rating || 5,
+      avoid: [...textsByAlias.values()].map(x => x.text), log: ctx.log,
+    });
+    textsByAlias.set(a, r);
+    generated.push({ alias: a, words: r.words, band: r.band, attempts: r.attempts, ms: r.ms });
+  }
+  return { auto: true, text: null, textsByAlias, deferred: false, generated };
+}
+
+async function cmdGen(ctx) {
+  const f = ctx.args.flags;
+  if (!f.alias && !f.name) throw new AppError(CODES.USAGE_ERROR, 'gen requires --alias (or --name)');
+  const { generateMany, pickBand, settings } = require('../core/genReview');
+  const count = Math.max(1, Math.min(10, Number(f.count || 1)));
+  const s = settings(ctx.cfg);
+  if (f.dryRun) {
+    const bands = Array.from({ length: count }, () => pickBand(ctx.cfg));
+    return {
+      ok: true, code: CODES.OK, exit: EXIT.OK,
+      summary: { mode: 'dry-run', count, model: s.model, plan: bands.map(b => `${b.band}:${b.min}-${b.max}`).join(' ') },
+      data: { bands, settings: { model: s.model, longRatio: s.longRatio, longRange: s.longRange, shortRange: s.shortRange, minWords: s.minWords, maxWords: s.maxWords } },
+      next: ['node agent/bin/cli.js gen --alias ' + (f.alias || '<alias>') + ' --count ' + count + ' --json'],
+    };
+  }
+  const rows = await generateMany({
+    cfg: ctx.cfg, alias: f.alias, name: f.name, rating: f.rating || 5,
+    count, hint: f.hint, log: ctx.log,
+  });
+  const avg = Math.round(rows.reduce((n, r) => n + r.words, 0) / rows.length);
+  return {
+    ok: true, code: CODES.OK, exit: EXIT.OK,
+    summary: { generated: rows.length, model: s.model, avgWords: avg, bands: rows.map(r => r.band).join(','), words: rows.map(r => r.words).join(',') },
+    data: { reviews: rows, model: s.model },
+    next: ['node agent/bin/cli.js post --alias ' + (f.alias || '<alias>') + ' --rating 5 --text auto --json'],
+  };
+}
+
 async function cmdSeed(ctx) {
   const f = ctx.args.flags;
   const fromLegacy = f.noLegacy ? false : (f.fromLegacy !== false);
   const autoEnrich = !f.noAutoEnrich && !f.dryRun && !ctx.cfg.offline;
-  const inlineTargets = f.alias ? [inlineTarget(f.alias, f.text, f.rating)] : [];
+  const auto = await resolveTexts(ctx, { alias: f.alias, targetsFile: f.targets, text: f.text, rating: f.rating, limit: f.limit });
+  const seedText = auto.auto
+    ? (f.alias && auto.textsByAlias ? ((auto.textsByAlias.get(String(f.alias)) || {}).text || null) : auto.text)
+    : f.text;
+  const inlineTargets = f.alias ? [inlineTarget(f.alias, seedText, f.rating)] : [];
   const aliasSet = new Set(inlineTargets.map(t => t.alias));
   try {
-    for (const q of parseTargetsFile(f.targets, f.text, f.rating)) aliasSet.add(q.alias);
+    for (const q of parseTargetsFile(f.targets, auto.auto ? null : f.text, f.rating)) aliasSet.add(q.alias);
   } catch (e) { /* parseTargetsFile throws the same config error below */ }
   let observer = null;
   if (autoEnrich) {
@@ -286,13 +357,15 @@ async function cmdSeed(ctx) {
       fromLegacy,
       accountsOnly: !!f.accountsOnly,
       onlyTargets: !!f.targetsOnly,
-      text: f.text,
+      text: auto.auto ? null : f.text,
+      textsByAlias: auto.textsByAlias,
       rating: f.rating,
       limit: f.limit || ctx.cfg.limits.default,
       all: !!f.all,
       dryRun: !!f.dryRun,
     });
     plan.enrich = enrich;
+    plan.gen = auto.auto ? (auto.deferred ? { deferred: true } : auto.generated) : null;
     const failedEnrich = enrich.rows.filter(r => !r.complete);
     const ok = plan.items > 0 || plan.dryRun;
     return {
@@ -308,6 +381,7 @@ async function cmdSeed(ctx) {
         notEnriched: plan.skipped.notEnriched,
         enriched: enrich.enriched,
         enrichFailed: failedEnrich.length,
+        generated: auto.auto ? (auto.deferred ? 'deferred' : auto.generated.length) : 0,
         source: plan.source,
         limitHit: plan.limitHit ? 'yes' : 'no',
       },
@@ -332,10 +406,14 @@ function buildAdapterFactory(ctx) {
 
 async function seedOneShot(ctx, f) {
   const autoEnrich = !f.noAutoEnrich && !f.dryRun && !ctx.cfg.offline;
-  const inlineTargets = f.alias ? [inlineTarget(f.alias, f.text, f.rating)] : [];
+  const auto = await resolveTexts(ctx, { alias: f.alias, targetsFile: f.targets, text: f.text, rating: f.rating, limit: f.limit });
+  const seedText = auto.auto
+    ? (f.alias && auto.textsByAlias ? ((auto.textsByAlias.get(String(f.alias)) || {}).text || null) : auto.text)
+    : f.text;
+  const inlineTargets = f.alias ? [inlineTarget(f.alias, seedText, f.rating)] : [];
   const aliasSet = new Set(inlineTargets.map(t => t.alias));
   try {
-    for (const q of parseTargetsFile(f.targets, f.text, f.rating)) aliasSet.add(q.alias);
+    for (const q of parseTargetsFile(f.targets, auto.auto ? null : f.text, f.rating)) aliasSet.add(q.alias);
   } catch (e) { /* parseTargetsFile throws the same config error below */ }
   let observer = null;
   if (autoEnrich) {
@@ -358,14 +436,16 @@ async function seedOneShot(ctx, f) {
       // An explicit --alias/--targets one-shot must never mix the legacy queue
       // into the plan: `post` would run a stale, unrelated target.
       onlyTargets: !!(f.alias || f.targets),
-      text: f.text,
+      text: auto.auto ? null : f.text,
+      textsByAlias: auto.textsByAlias,
       rating: f.rating,
       limit: f.limit || ctx.cfg.limits.default,
       all: !!f.all,
       dryRun: !!f.dryRun,
     });
     plan.enrich = enrich;
-    return { plan, enrich, failedEnrich: enrich.rows.filter(r => !r.complete) };
+    plan.gen = auto.auto ? (auto.deferred ? { deferred: true } : auto.generated) : null;
+    return { plan, enrich, auto, failedEnrich: enrich.rows.filter(r => !r.complete) };
   } finally {
     if (observer) { try { observer.close(); } catch (e) { /* ignore */ } }
   }
@@ -544,8 +624,8 @@ async function guardOneShot(ctx) {
 async function cmdPost(ctx) {
   const f = ctx.args.flags;
   if (!f.alias) throw new AppError(CODES.USAGE_ERROR, 'post requires --alias');
-  if (!f.dryRun && !f.text) throw new AppError(CODES.USAGE_ERROR, 'post requires --text (>= 20 chars)');
-  if (f.text != null) {
+  if (!f.dryRun && !f.text) throw new AppError(CODES.USAGE_ERROR, 'post requires --text (>= 20 chars, or --text auto)');
+  if (f.text != null && !isAutoText(f.text)) {
     const chk = require('../core/policy').checkText(f.text);
     if (!chk.ok) throw new AppError(CODES.NO_TEXT, chk.reason);
   }
@@ -567,7 +647,7 @@ async function cmdPost(ctx) {
       code: CODES.OK, exit: EXIT.OK,
       summary: { mode: 'dry-run', planned: seeded.plan.items, alias: f.alias, enrichFailed: seeded.failedEnrich.length },
       data: { ...seeded.plan, enrich: seeded.enrich },
-      next: ['node agent/bin/cli.js post --alias ' + f.alias + ' --rating ' + (f.rating || 5) + ' --text "<review>" --json'],
+      next: ['node agent/bin/cli.js post --alias ' + f.alias + ' --rating ' + (f.rating || 5) + (isAutoText(f.text) ? ' --text auto' : ' --text "<review>"') + ' --json'],
     };
   }
   const sample = (seeded.plan.sample || [])[0];
@@ -604,6 +684,7 @@ async function cmdPost(ctx) {
   const res = await runExecution(ctx, { limit: 1, id: itemId });
   res.summary.alias = f.alias;
   res.summary.itemId = itemId;
+  res.summary.gen = seeded.plan.gen;
   return res;
 }
 
@@ -627,6 +708,7 @@ async function cmdBatch(ctx) {
       summary: {
         mode: 'dry-run', planned: seeded.plan.items, limitHit: seeded.plan.limitHit ? 'yes' : 'no',
         enrichFailed: seeded.failedEnrich.length,
+        generated: seeded.auto.auto ? (seeded.auto.deferred ? 'deferred' : seeded.auto.generated.length) : 0,
       },
       data: { ...seeded.plan, enrich: seeded.enrich },
       next: ['node agent/bin/cli.js batch --accounts <file> --targets <file> --limit 3 --json'],
@@ -639,6 +721,7 @@ async function cmdBatch(ctx) {
   });
   res.summary.seeded = seeded.plan.items;
   res.summary.enrichFailed = seeded.failedEnrich.length;
+  res.summary.gen = seeded.plan.gen;
   return res;
 }
 
@@ -1159,6 +1242,7 @@ const REGISTRY = {
   health: { run: cmdHealth, lock: false, readOnly: true },
   inspect: { run: cmdInspect, lock: false, readOnly: true },
   seed: { run: cmdSeed, lock: true, lockUnlessDryRun: true },
+  gen: { run: cmdGen, lock: false, readOnly: true },
   identity: { run: cmdIdentity, lock: false },
   observe: { run: cmdObserve, lock: false },
   'import-done': { run: cmdImportDone, lock: true, lockUnlessDryRun: true },
@@ -1193,6 +1277,6 @@ function needsLock(parsed) {
 module.exports = {
   REGISTRY, needsLock, statusData, flatStatus,
   cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdPost, cmdBatch, cmdRetryDead, cmdClean, cmdBackup, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion,
-  cmdIdentity, cmdObserve, cmdProfiles,
+  cmdIdentity, cmdObserve, cmdProfiles, cmdGen,
   selectResourceCode,
 };
