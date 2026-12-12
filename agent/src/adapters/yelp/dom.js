@@ -94,13 +94,18 @@ function pickReviewCta(candidates) {
     || null;
 }
 
-// Never post a truncated or duplicated body: 95%..105% of the wanted length.
-function editorLengthVerdict(haveLen, wantLen) {
-  if (!wantLen) return 'ok';
-  const r = Number(haveLen) / Number(wantLen);
-  if (r < 0.95) return 'short';
-  if (r > 1.05) return 'overlong';
-  return 'ok';
+// The editor must contain EXACTLY the approved text after whitespace
+// normalization. A 95-105% window allowed a missing word and an appended
+// duplicate paragraph to pass as "close enough".
+function normalizeEditorText(v) {
+  return String(v == null ? '' : v).replace(/\s+/g, ' ').trim();
+}
+
+function editorLengthVerdict(have, want) {
+  const expected = normalizeEditorText(want);
+  if (!expected) return 'ok';
+  const actual = normalizeEditorText(have);
+  return actual === expected ? 'ok' : 'mismatch';
 }
 
 // Yelp ships a generic header link whose text is also "Write a review" and whose
@@ -191,6 +196,6 @@ function timeVisitedFor(ts, tz, seedKey) {
 module.exports = {
   tzOffsetMs, PAGE_MIN_BYTES, PAGE_MIN_NODES, CHALLENGE_MIN_BYTES,
   hasYelpStructure, challengeMarkers, classifyPageLoad, ctaKindOf, pickReviewCta,
-  editorLengthVerdict, REVIEW_CTA_PICK_FN, REVIEW_CTA_CLICK_JS, journeyProbeJs,
+  normalizeEditorText, editorLengthVerdict, REVIEW_CTA_PICK_FN, REVIEW_CTA_CLICK_JS, journeyProbeJs,
   encidFromReviewShare, timeVisitedFor,
 };

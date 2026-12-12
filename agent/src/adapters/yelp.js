@@ -300,6 +300,43 @@ class YelpAdapter {  constructor(opts = {}) {
     return out;
   }
 
+  // Same reconcile, but executed inside the account's live Chrome session
+  // (page-context fetch). Cookies never leave the browser: no zss/ys is sent
+  // through the Node TLS pool for an authenticated read.
+  async listMyReviewsInBrowser(handle, alias) {
+    if (!handle || typeof handle.send !== 'function' || typeof handle.ev !== 'function') {
+      throw new AppError(CODES.CONFIG_ERROR, 'browser handle is required for an in-page reconcile');
+    }
+    const attached = await handle.send('Target.attachToTarget', { targetId: handle.first, flatten: true });
+    const sid = attached && attached.result && attached.result.sessionId;
+    if (!sid) throw new AppError(CODES.NETWORK_TIMEOUT, 'browser reconcile: cannot attach to page');
+    const lane = { sid };
+    await handle.sendS(lane, 'Page.navigate', { url: `https://${HOST}/profile` });
+    const raw = await handle.ev(lane, `(async () => {
+      try {
+        const get = async (u) => { const r = await fetch(u, { credentials: 'include' }); return { s: r.status, t: await r.text() }; };
+        const p = await get('/profile');
+        if (/Log In|hcaptcha|We need to confirm/i.test(p.t || '')) return JSON.stringify({ s: p.s, error: 'login_or_challenge' });
+        const m = String(p.t || '').match(/user_details\\?userid=([A-Za-z0-9_-]+)/);
+        if (!m) return JSON.stringify({ s: p.s, error: 'no_user_details' });
+        const u = await get('/user_details?userid=' + m[1]);
+        const out = [];
+        const re = /href="[^"]*\\/biz\\/([A-Za-z0-9_-]+)\\?[^"]*hrid=([A-Za-z0-9_-]{15,})/g;
+        let x;
+        while ((x = re.exec(u.t || ''))) out.push({ alias: x[1], encid: x[2] });
+        return JSON.stringify({ s: u.s, rows: out });
+      } catch (e) { return JSON.stringify({ s: 0, error: String((e && e.message) || e).slice(0, 120) }); }
+    })()`);
+    let j = null;
+    try { j = JSON.parse(raw || 'null'); } catch (e) { j = null; }
+    if (!j) throw new AppError(CODES.NETWORK_TIMEOUT, 'browser reconcile: empty response');
+    if (j.error) {
+      if (/login_or_challenge/i.test(j.error)) throw new AppError(CODES.SESSION_EXPIRED, 'browser reconcile: session requires re-login');
+      throw new AppError(CODES.SCHEMA_DRIFT, `browser reconcile: ${j.error}`, { missing: ['user_details?userid', 'profile review list'], status: j.s });
+    }
+    return Array.isArray(j.rows) ? j.rows : [];
+  }
+
   async listMyReviews(ctx) {
     const pool = this._pool(ctx);
     const p = await pool.request({
@@ -392,6 +429,7 @@ class YelpAdapter {  constructor(opts = {}) {
             id: job.id,
             handle: job.handle || null,
             profileDir: job.profileDir || null,
+            profileLoggedIn: !!job.profileLoggedIn,
             locale: job.locale || 'en-US',
             tz: job.tz || null,
             onPhase: job.onPhase || null,

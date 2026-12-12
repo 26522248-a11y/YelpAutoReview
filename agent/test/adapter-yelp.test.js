@@ -115,13 +115,19 @@ test('biz CTA is picked by href and draft/edit states are classified', () => {
 });
 
 
-test('editor length is bounded at 95%-105% and drafts are cleared first', () => {
-  assert.equal(editorLengthVerdict(100, 100), 'ok');
-  assert.equal(editorLengthVerdict(94, 100), 'short');
-  assert.equal(editorLengthVerdict(106, 100), 'overlong');
+test('editor must match exactly after whitespace normalization', () => {
+  const want = 'The review body the operator approved.';
+  assert.equal(editorLengthVerdict(want, want), 'ok');
+  assert.equal(editorLengthVerdict('  ' + want.replace(/ /g, '   ') + '\n', want), 'ok', 'whitespace is normalized');
+  assert.equal(editorLengthVerdict(want + 'x', want), 'mismatch', 'one extra character fails');
+  assert.equal(editorLengthVerdict(want.slice(0, -2), want), 'mismatch', 'one missing word fails');
+  assert.equal(editorLengthVerdict(want + ' ' + want, want), 'mismatch', 'duplicated body fails');
   const src = fs.readFileSync(path.join(ROOT, 'agent', 'src', 'adapters', 'yelp', 'browser.js'), 'utf8');
-  assert.ok(/modifiers: 2, key: 'a'/.test(src));
-  assert.ok(/editor_not_cleared/.test(src));
+  // Safe draft clear: selection/selectAll commands + explicit failure code.
+  assert.ok(/commands: \['selectAll'\]/.test(src), 'selectAll command is used');
+  assert.ok(/windowsVirtualKeyCode: 8/.test(src), 'Backspace carries a virtual key code');
+  assert.ok(/EDITOR_CLEAR_FAILED/.test(src));
+  assert.ok(/text_mismatch/.test(src));
 });
 
 
@@ -255,7 +261,7 @@ test('a visible dialog is captured for the submit attempt', async () => {
 });
 
 
-test('_submitViaDom refuses to submit when the CTA is edit-only', async () => {
+test('an edit-only CTA aborts as ALREADY_REVIEWED and never clicks', async () => {
   const adapter = Object.create(YelpAdapter.prototype);
   const B = {
     ev: async (lane, expr) => (String(expr).includes('ctaKindOf') ? JSON.stringify({ found: true, kind: 'edit', text: 'Edit review', href: '/writeareview/biz/X' }) : null),
@@ -263,7 +269,8 @@ test('_submitViaDom refuses to submit when the CTA is edit-only', async () => {
   };
   const res = await adapter._submitViaDom(B, { sid: 's1' }, { id: 'x', alias: 'biz-x', rating: 5, comment: 'A real review body long enough to pass the guard.' }, 1000);
   assert.equal(res.ok, false);
-  assert.equal(res.error, 'cta_edit_existing_review');
+  assert.equal(res.verdict, 'already');
+  assert.equal(res.code, 'ALREADY_REVIEWED');
   assert.equal(res.ctaCandidate.kind, 'edit');
 });
 

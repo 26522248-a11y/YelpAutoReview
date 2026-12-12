@@ -146,15 +146,6 @@ class ExecuteEngine {
         return this._pinLoginExit(acc, px);
       }
     }
-    if (metro.state && this.cfg.recon.verifyExitGeoOnRotate !== false
-      && typeof this.proxies.pickByCountry === 'function') {
-      const px = this.proxies.pickByCountry({ country: 'us', excludeKey: current && current.key });
-      if (px) {
-        const ok = this.exitGeo ? await this.exitGeo.verify(px, { state: metro.state, tz: acc.tz }) : false;
-        this.log.info('login_link_exit_geo', { account: acc.email, exit: px.key, ok });
-        if (ok) return this._pinLoginExit(acc, px);
-      }
-    }
     if (typeof this.proxies.pick !== 'function') return null;
     const cityToken = citySuffix(city);
     if (!cityToken) return null;
@@ -333,6 +324,7 @@ class ExecuteEngine {
         return {
           ctx, browser, profile: opened.stats || null,
           homeAddress: opened.homeAddress || null,
+          reused: true,
         };
       }
       if (opened && opened.loginRequired) {
@@ -403,11 +395,30 @@ class ExecuteEngine {
     }
   }
 
-  async _existingReview(ctx, item) {
+  async _existingReview(ctx, item, browser = null) {
+    const alias = String(item.target || (item.payload && item.payload.alias) || '');
+    const browserTransport = this.cfg.adapters && this.cfg.adapters.actionTransport === 'browser';
+    if (browserTransport && browser && this.adapter && typeof this.adapter.listMyReviewsInBrowser === 'function') {
+      // Browser-only reconcile: the live Chrome session owns the cookies, so the
+      // authenticated read never travels through the Node TLS pool.
+      try {
+        const list = await this.adapter.listMyReviewsInBrowser(browser, alias);
+        return (Array.isArray(list) ? list : []).find(r => r && String(r.alias || '') === alias) || null;
+      } catch (e) {
+        // Fail closed: after a Post click (mutated=1) an unreadable profile must
+        // never be interpreted as "no review yet" -> that would post a duplicate.
+        if (Number(item.mutated) === 1) {
+          throw new AppError(CODES.NETWORK_TIMEOUT, `browser reconcile failed after submit: ${truncate(e && e.message, 160)}`, {
+            hint: 'The review may already be live. The item stays retryable; reconcile again before any submit.',
+          });
+        }
+        this.log.warn('execute_reconcile_browser_failed', { id: item.id, err: truncate(e && e.message, 160) });
+        return null;
+      }
+    }
     if (!this.adapter || typeof this.adapter.listMyReviews !== 'function') return null;
     try {
       const list = await this.adapter.listMyReviews(ctx);
-      const alias = String(item.target || (item.payload && item.payload.alias) || '');
       return (Array.isArray(list) ? list : []).find(r => r && String(r.alias || '') === alias) || null;
     } catch (e) {
       this.log.warn('execute_reconcile_failed', { id: item.id, err: truncate(e.message, 160) });
@@ -539,7 +550,7 @@ class ExecuteEngine {
       // extra submits. With guard disabled the flow goes straight login ->
       // review -> observe (the caller accepts duplicate risk).
       if (this.guard && (Number(item.attempts || 1) > 1 || Number(item.mutated || 0) === 1)) {
-        const existing = await this._existingReview(ctx, item);
+        const existing = await this._existingReview(ctx, item, this.active);
         if (existing) return this._completeAlready(item, existing, 'reconcile-guard', mutated, visitTs);
       }
 
@@ -563,6 +574,7 @@ class ExecuteEngine {
         locale: acc.locale || 'en-US',
         city: acc.city || target.city || null,
         profileDir,
+        profileLoggedIn: !!(session && session.reused),
         alias,
         id: item.id,
         reviewOrigin: payload.reviewOrigin || null,
@@ -679,7 +691,7 @@ class ExecuteEngine {
       // A timeout may happen after the submit click. Reconcile before any retry
       // so a landed review becomes DONE/already instead of a second submission.
       if (this.guard && [CODES.NETWORK_TIMEOUT, CODES.TIMEOUT].includes(info.code) && ctx && (submitStarted || attempts > 1)) {
-        const existing = await this._existingReview(ctx, item);
+        const existing = await this._existingReview(ctx, item, this.active);
         if (existing) return this._completeAlready(item, existing, 'timeout-reconcile', mutated, visitTs);
       }
 

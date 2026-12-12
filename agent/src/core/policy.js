@@ -171,7 +171,15 @@ function preflight({ cfg, account, target, alias, text, nowMs, bridge }) {
   if (!tg.biz) {
     blockers.push({ code: 'TARGET_NOT_ENRICHED', waitMs: 0, message: 'target has no biz encid' });
   } else {
-    if (!tg.city) warnings.push('missing_city');
+    if (!tg.city) {
+      // Hard blocker only when the operator opted in (Fusion configured). A
+      // missing city is never silently treated as a match.
+      if (cfg && cfg.seed && cfg.seed.requireTargetCity) {
+        blockers.push({ code: 'TARGET_NO_CITY', waitMs: 0, message: 'target has no parsed city (seed.requireTargetCity)' });
+      } else {
+        warnings.push('missing_city');
+      }
+    }
     if (!parseHours(tg.hours_json)) warnings.push('missing_hours');
     if (tg.city && acc.city && !sameArea(acc.city, tg.city)) warnings.push('cross_metro');
   }

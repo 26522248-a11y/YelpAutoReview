@@ -56,6 +56,9 @@ const DEFAULTS = {
     profileDeleteRetries: 3,
     profileDeleteDelayMs: 250,
     journey: true,           // search -> biz page -> form before the mutation
+    // Real visitor: images/fonts/media load. assets=false is an opt-in speed
+    // test mode only; blocking them on a live account is a fingerprint.
+    assets: true,
     dwellMinMs: 2500,
     dwellMaxMs: 7000,
     preSubmitMs: 400,
@@ -91,6 +94,10 @@ const DEFAULTS = {
     targetLargeH: [6, 12],
     targetDefaultH: [24, 48],
     allowCrossMetro: true,
+    // When true a target without a parsed city is a hard blocker (recommended
+    // once Fusion is configured). Default false keeps old data runnable, but a
+    // null city is never ranked as same-metro either way.
+    requireTargetCity: false,
   },
   // Review generation (`gen`, `--text auto`). Style is a weighted mixture of
   // four natural personas (`styles.<name>.weight`); a single rigid template is
@@ -136,7 +143,9 @@ const DEFAULTS = {
   sheet: {
     tab: 'Tài khoản',
     autoSync: true,
-    clearSessionAfterSync: true,
+    // Keep the cookie jar after a sheet sync: clearing it forces a fresh login
+    // on the next job (and a fresh login is the most suspicious moment).
+    clearSessionAfterSync: false,
     configFile: null,     // derived: <dataDir>/sheet.json
   },
   alerting: {
@@ -199,7 +208,7 @@ const SCHEMA = {
     launchMinMs: D.num, launchMaxMs: D.num, launchWindowMs: D.num,
     launchLockTtlMs: D.num, cdpConnectMs: D.num, cdpNavMs: D.num, cdpCreateMs: D.num,
     profileDeleteRetries: D.num, profileDeleteDelayMs: D.num, journey: D.bool,
-    dwellMinMs: D.num, dwellMaxMs: D.num, preSubmitMs: D.num,
+    dwellMinMs: D.num, dwellMaxMs: D.num, preSubmitMs: D.num, assets: D.bool,
   },
   worker: { recycleAfter: D.num },
   log: { level: D.str, maxBytes: D.num, keepFiles: D.num, maxTotalBytes: D.num, retainDays: D.num },
@@ -216,7 +225,7 @@ const SCHEMA = {
     accountCooldownMinH: D.num, accountCooldownMaxH: D.num, accountWeeklyCap: D.num,
     targetSmallMax: D.num, targetMediumMax: D.num,
     targetSmallH: D.nums, targetMediumH: D.nums, targetLargeH: D.nums, targetDefaultH: D.nums,
-    allowCrossMetro: D.bool,
+    allowCrossMetro: D.bool, requireTargetCity: D.bool,
   },
   gen: {
     enabled: D.bool, baseUrl: D.strNull, model: D.str, apiKeyEnv: D.str,

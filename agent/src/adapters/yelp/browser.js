@@ -87,12 +87,12 @@ const methods = {
     // single 20s budget for both is what left the journey with no steps when a
     // tracker stalled the load.
     const stepMs = Math.max(3000, Math.min(navMs, Number(C.stepWaitMs || 12000)));
-    const go = async (url, marker) => {
+    const go = async (url, marker, referrer) => {
       // Log the step BEFORE waiting: a timeout must still show the URL chain.
       const step = { url, title: '', status: 0, readyState: 'navigate', bytes: 0, marker: marker || null, at: now() };
       steps.push(step);
       try {
-        await withTimeout(B.send('Page.navigate', { url }, sid), navMs, CODES.TIMEOUT);
+        await withTimeout(B.send('Page.navigate', referrer ? { url, referrer } : { url }, sid), navMs, CODES.TIMEOUT);
       } catch (e) {
         step.readyState = 'navigate_failed';
         step.error = String((e && e.message) || e).slice(0, 80);
@@ -107,11 +107,32 @@ const methods = {
     };
     try {
       const q = encodeURIComponent(String(input.alias).replace(/-/g, ' '));
-      const loc = encodeURIComponent(String(input.city || '').trim());
-      await go(`https://${HOST}/search?find_desc=${q}${loc ? `&find_loc=${loc}` : ''}`);
+      const cityRaw = input.city == null ? '' : String(input.city).trim();
+      // No city -> no find_loc at all ("find_loc=" or "find_loc=null" is a tell).
+      const loc = cityRaw && !/^null$/i.test(cityRaw) ? encodeURIComponent(cityRaw) : '';
+      const searchUrl = `https://${HOST}/search?find_desc=${q}${loc ? `&find_loc=${loc}` : ''}`;
+      await go(searchUrl);
       await dwell();
       await withTimeout(B.ev(lane, 'window.scrollBy(0, Math.round(window.innerHeight*0.6))'), 3000, CODES.TIMEOUT).catch(() => {});
-      const bizState = await go(`https://${HOST}/biz/${encodeURIComponent(input.alias)}`, 'h1');
+      // Prefer a real click on the business card: the browser then sends the
+      // /search Referer itself. A direct Page.navigate is the fallback and must
+      // carry the referrer explicitly.
+      const aliasEsc = JSON.stringify(String(input.alias));
+      const clicked = await B.ev(lane, `(function(){
+        const want = String(${aliasEsc}).toLowerCase();
+        const a = [...document.querySelectorAll('a[href*="/biz/"]')]
+          .find(x => String(x.getAttribute('href') || '').toLowerCase().includes('/biz/' + want));
+        if (!a) return false;
+        a.scrollIntoView({ block: 'center' });
+        a.click();
+        return true;
+      })()`).catch(() => false);
+      let bizState;
+      if (clicked) {
+        bizState = await this._waitStable(B, lane, { timeoutMs: stepMs, marker: 'h1' });
+      } else {
+        bizState = await go(`https://${HOST}/biz/${encodeURIComponent(input.alias)}`, 'h1', searchUrl);
+      }
       await withTimeout(B.ev(lane, 'window.scrollBy(0, Math.round(window.innerHeight*0.45))'), 3000, CODES.TIMEOUT).catch(() => {});
       await dwell();
       const probe = await withTimeout(B.ev(lane, journeyProbeJs()), 6000, CODES.TIMEOUT).catch(() => null);
@@ -509,7 +530,9 @@ const methods = {
     try { cand = JSON.parse(pickRaw || 'null'); } catch (e) { cand = null; }
     if (!cand || !cand.found) return { ok: false, error: 'cta_missing', ctaCandidate: cand };
     if (cand.kind === 'edit') {
-      return { ok: false, error: 'cta_edit_existing_review', editExisting: true, ctaCandidate: cand };
+      // The account already has a live review here. Opening it would edit the
+      // published text; treat it as terminal instead.
+      return { ok: false, verdict: 'already', code: 'ALREADY_REVIEWED', ctaCandidate: cand };
     }
     if (cand.kind !== 'write' && cand.kind !== 'draft') {
       return { ok: false, error: 'cta_unknown_kind', ctaCandidate: cand };
@@ -567,28 +590,42 @@ const methods = {
       editorSkippedTyping = true;
     } else {
       if (editorInitialLen > 0) {
-        await B.send('Input.dispatchKeyEvent', { type: 'keyDown', modifiers: 2, key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65 }, sid).catch(() => null);
-        await B.send('Input.dispatchKeyEvent', { type: 'keyUp', modifiers: 2, key: 'a', code: 'KeyA', windowsVirtualKeyCode: 65 }, sid).catch(() => null);
-        await sleep(80);
-        await B.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 }, sid).catch(() => null);
-        await B.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 }, sid).catch(() => null);
-        await sleep(180);
-        let afterClear = await editorText();
-        if (afterClear.length) {
-          await B.ev(lane, `(() => {
-            const el = document.querySelector('[contenteditable="true"][role="textbox"]') || document.querySelector('textarea') || document.querySelector('[contenteditable="true"]');
-            if (!el) return false;
-            el.focus();
-            document.execCommand('selectAll');
-            document.execCommand('delete');
-            return true;
-          })()`).catch(() => false);
-          await sleep(150);
+        // React/Lexical ignore Input.insertText into a dirty editor. Select the
+        // whole content through the DOM Selection API, then send a trusted
+        // Backspace with code/VK fields; verify "" before typing.
+        const selectAllJs = `(() => {
+          const el = document.querySelector('[contenteditable="true"][role="textbox"]') || document.querySelector('textarea') || document.querySelector('[contenteditable="true"]');
+          if (!el) return false;
+          el.focus();
+          if (el.tagName === 'TEXTAREA') { el.select(); return true; }
+          const r = document.createRange();
+          r.selectNodeContents(el);
+          const sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(r);
+          return true;
+        })()`;
+        let afterClear = editorInitial;
+        for (let attempt = 1; attempt <= 2 && afterClear.length; attempt++) {
+          if (attempt === 1) {
+            await B.send('Input.dispatchKeyEvent', {
+              type: 'rawKeyDown', key: 'Backspace', code: 'Backspace',
+              windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8, commands: ['selectAll'],
+            }, sid).catch(() => null);
+          } else {
+            await B.ev(lane, selectAllJs).catch(() => false);
+            await B.send('Input.dispatchKeyEvent', {
+              type: 'rawKeyDown', key: 'Backspace', code: 'Backspace',
+              windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8, commands: ['deleteBackward'],
+            }, sid).catch(() => null);
+          }
+          await B.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Backspace', code: 'Backspace', windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 }, sid).catch(() => null);
+          await sleep(180);
           afterClear = await editorText();
         }
         if (afterClear.length) {
           return {
-            ok: false, error: 'editor_not_cleared:' + afterClear.length,
+            ok: false, error: 'EDITOR_CLEAR_FAILED:' + afterClear.length,
             submitAttempt: { editorInitialLen, editorBeforeLen: afterClear.length, editorCleared, editorSkippedTyping, ctaCandidate: cand },
           };
         }
@@ -624,17 +661,12 @@ const methods = {
       have = await editorText();
     }
     const editorLen = have.length;
-    const verdict = editorLengthVerdict(editorLen, want.length);
-    // Hard bound on both sides: never post a truncated or duplicated body.
-    if (verdict === 'short') {
+    // Exact match after whitespace normalization: the editor must contain
+    // precisely the approved text, never a substring or a duplicated body.
+    const verdict = editorLengthVerdict(have, want);
+    if (verdict !== 'ok') {
       return {
-        ok: false, error: 'text_short:' + editorLen + '/' + want.length,
-        submitAttempt: { editorInitialLen, editorBeforeLen, editorAfterLen: editorLen, editorCleared, editorSkippedTyping, ctaCandidate: cand },
-      };
-    }
-    if (verdict === 'overlong') {
-      return {
-        ok: false, error: 'text_overlong:' + editorLen + '/' + want.length,
+        ok: false, error: 'text_mismatch:' + editorLen + '/' + want.length,
         submitAttempt: { editorInitialLen, editorBeforeLen, editorAfterLen: editorLen, editorCleared, editorSkippedTyping, ctaCandidate: cand },
       };
     }
@@ -831,8 +863,8 @@ const methods = {
         cacheDir: require('path').join(this.cfg.cacheDir, 'farm'),
         // Persistent profile: the same user-data-dir across recon and action.
         profileDir: input.profileDir || undefined,
-        // Real visitor profile: images/fonts/media load for every session.
-        assets: true,
+        // Real visitor profile by default; assets=false is opt-in test mode.
+        assets: this.cfg.chrome && this.cfg.chrome.assets === false ? false : true,
       }) : Promise.resolve(B);
       try {
         B = await withTimeout(opening, cdpConnectMs, CODES.TIMEOUT);
@@ -861,8 +893,12 @@ const methods = {
       const sid = attached && attached.result && attached.result.sessionId;
       if (!sid) throw new AppError(CODES.NETWORK_TIMEOUT, 'browser: cannot attach to page');
       const lane = { sid };
-      await withTimeout(setupTab(B, lane, { tz: input.tz || ctx.tz || null, locale: input.locale || 'en-US', assets: true }), cdpNavMs, CODES.TIMEOUT);
-      for (const c of ctx.cookies || []) {
+      const assets = this.cfg.chrome && this.cfg.chrome.assets === false ? false : true;
+      await withTimeout(setupTab(B, lane, { tz: input.tz || ctx.tz || null, locale: input.locale || 'en-US', assets }), cdpNavMs, CODES.TIMEOUT);
+      // A persistent profile that is already logged in owns the cookie jar.
+      // Re-injecting the SQLite snapshot would overwrite fresher cookies
+      // (and rotate/expire them) for no reason.
+      for (const c of (input.profileLoggedIn ? [] : (ctx.cookies || []))) {
         try {
           await withTimeout(B.send('Network.setCookie', {
             name: c.name,
@@ -981,6 +1017,13 @@ const methods = {
         throw new AppError(CODES.NETWORK_TIMEOUT, 'create aborted after submit timeout', {
           phase: submitStarted ? 'submit' : 'pre-submit', aborted: true,
         });
+      }
+      if (dom && dom.verdict === 'already') {
+        return {
+          status: 200, code: dom.code || 'ALREADY_REVIEWED', encid: null,
+          verdict: 'already', via: 'cta-edit-abort', shape: { kind: 'reconcile' }, journey,
+          submitAttempt: (dom && dom.submitAttempt) || null,
+        };
       }
       if (dom && /** @type {any} */ (dom).editExisting) {
         const rec = await this._reconcileEdit(ctx, input.alias);

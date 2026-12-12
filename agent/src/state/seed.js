@@ -270,7 +270,7 @@ class Seeder {
 
     const skipped = {
       exists: 0, noText: 0, noAccount: 0, cooldown: 0,
-      targetCooldown: 0, overlap: 0, graph: 0, lockstep: 0, notEnriched: 0, geoUnpinned: 0, cityMismatch: 0,
+      targetCooldown: 0, overlap: 0, graph: 0, lockstep: 0, notEnriched: 0, geoUnpinned: 0, cityMismatch: 0, noCity: 0,
     };
 
     const pool = [];
@@ -315,6 +315,8 @@ class Seeder {
     for (const q of live) {
       const meta = targets.get(q.alias) || null;
       if (!meta || !meta.biz) { skipped.notEnriched += Math.max(1, Number(q.need || 1)); continue; }
+      // Opt-in strict geo: a target with no city cannot be paired at all.
+      if (this.seedCfg.requireTargetCity && !meta.city) { skipped.noCity = (skipped.noCity || 0) + Math.max(1, Number(q.need || 1)); continue; }
 
       const done = Math.max(Number(q.done) || 0, bridgeDone.get(q.alias) || 0);
       // Incremental one-shots always schedule `need` NEW reviews; file-based

@@ -48,6 +48,7 @@ agent:
     profileDeleteRetries: 3
     profileDeleteDelayMs: 250
     journey: true                   # search -> biz page -> dwell -> mutation
+    assets: true                    # load images/fonts (false = speed-test only)
     dwellMinMs: 2500
     dwellMaxMs: 7000
     preSubmitMs: 400
@@ -121,7 +122,7 @@ agent:
   sheet:
     tab: Tài khoản
     autoSync: true                  # sync profile snapshot after the job, once Chrome is closed
-    clearSessionAfterSync: true     # drop accounts.session_json after a successful sheet write
+    clearSessionAfterSync: false    # keep cookies after a sheet write (opt-in to clear)
     configFile: agent/data/sheet.json   # gitignored: spreadsheetId + credentialsFile (or env)
 
   alerting:
