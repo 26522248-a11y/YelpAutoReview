@@ -10,7 +10,7 @@ const now = () => Date.now();
 const monoNow = () => Math.round(os.uptime() * 1000);
 
 function abortError(code = 'ABORTED', message = 'operation aborted') {
-  const e = new Error(message);
+  const e = /** @type {any} */ (new Error(message));
   e.code = code;
   return e;
 }
@@ -18,7 +18,7 @@ function abortError(code = 'ABORTED', message = 'operation aborted') {
 // setTimeout that respects an AbortSignal. Timers are ref'd on purpose:
 // a CLI command awaiting a sleep must keep the process alive.
 function sleep(ms, signal) {
-  return new Promise((resolve, reject) => {
+  return new Promise((/** @type {(v?: any) => void} */ resolve, /** @type {(e?: any) => void} */ reject) => {
     if (signal && signal.aborted) return reject(abortError());
     const timer = setTimeout(() => {
       if (signal) signal.removeEventListener('abort', onAbort);
@@ -45,7 +45,7 @@ function withTimeout(promise, ms, code = 'TIMEOUT') {
   const limit = Math.max(1, Number(ms) || 1);
   const timeout = new Promise((_, reject) => {
     timer = setTimeout(() => {
-      const e = new Error(`hard timeout after ${limit}ms`);
+      const e = /** @type {any} */ (new Error(`hard timeout after ${limit}ms`));
       e.code = code;
       reject(e);
     }, limit);

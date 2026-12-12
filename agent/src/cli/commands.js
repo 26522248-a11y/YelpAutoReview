@@ -534,7 +534,7 @@ async function runExecution(ctx, opts = {}) {
   const summary = {
     mode: dryRun ? 'dry-run' : 'execute',
     ...(dryRun ? { dryRun: 1 } : {}),
-    planned: Array.isArray(outcome.plan) ? outcome.plan.length : 0,
+    planned: Array.isArray(/** @type {any} */ (outcome).plan) ? /** @type {any} */ (outcome).plan.length : 0,
     processed: outcome.processed,
     done: outcome.done,
     already: outcome.already,
@@ -707,9 +707,10 @@ async function cmdPost(ctx) {
     });
   }
   const res = await runExecution(ctx, { limit: 1, id: itemId });
-  res.summary.alias = f.alias;
-  res.summary.itemId = itemId;
-  res.summary.gen = seeded.plan.gen;
+  const summary = /** @type {any} */ (res.summary);
+  summary.alias = f.alias;
+  summary.itemId = itemId;
+  summary.gen = seeded.plan.gen;
   return res;
 }
 
@@ -755,9 +756,10 @@ async function cmdBatch(ctx) {
     all: !!f.all,
     accountId: f.accountId,
   });
-  res.summary.seeded = seeded.plan.items;
-  res.summary.enrichFailed = seeded.failedEnrich.length;
-  res.summary.gen = seeded.plan.gen;
+  const summary = /** @type {any} */ (res.summary);
+  summary.seeded = seeded.plan.items;
+  summary.enrichFailed = seeded.failedEnrich.length;
+  summary.gen = seeded.plan.gen;
   return res;
 }
 

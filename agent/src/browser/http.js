@@ -115,7 +115,7 @@ class Client {
       raw.setTimeout(this.timeout, () => raw.destroy(new Error('connect timeout')));
     }
     const t = tls.connect({ socket: raw, servername: this.host, ALPNProtocols: ['http/1.1'] });
-    await new Promise((res, rej) => {
+    await new Promise((/** @type {(v?: any) => void} */ res, /** @type {(e?: any) => void} */ rej) => {
       const tm = setTimeout(() => { t.destroy(); rej(new Error('tls timeout')); }, this.timeout);
       t.once('secureConnect', () => { clearTimeout(tm); res(); });
       t.once('error', e => { clearTimeout(tm); rej(e); });

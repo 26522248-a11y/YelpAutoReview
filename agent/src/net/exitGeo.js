@@ -61,9 +61,13 @@ function createExitGeo(opts = {}) {
   // When the geo endpoint reports a region, the state MUST match. A matching
   // timezone alone is not proof: Virginia and Florida share America/New_York.
   // The timezone fallback only applies when region is missing.
+  /**
+   * @param {any} px
+   * @param {{ state?: string, tz?: string }} [want]
+   */
   async function verify(px, { state, tz } = {}) {
     if (offline) return false;
-    const geo = await geoFor(px);
+    const geo = /** @type {any} */ (await geoFor(px));
     if (!geo) return false;
     const wantState = normState(state);
     const wantStateName = normState(stateName(String(state || '').toUpperCase()));

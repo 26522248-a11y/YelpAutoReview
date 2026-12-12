@@ -119,7 +119,7 @@ test('editor length is bounded at 95%-105% and drafts are cleared first', () => 
   assert.equal(editorLengthVerdict(100, 100), 'ok');
   assert.equal(editorLengthVerdict(94, 100), 'short');
   assert.equal(editorLengthVerdict(106, 100), 'overlong');
-  const src = fs.readFileSync(path.join(ROOT, 'agent', 'src', 'adapters', 'yelp.js'), 'utf8');
+  const src = fs.readFileSync(path.join(ROOT, 'agent', 'src', 'adapters', 'yelp', 'browser.js'), 'utf8');
   assert.ok(/modifiers: 2, key: 'a'/.test(src));
   assert.ok(/editor_not_cleared/.test(src));
 });

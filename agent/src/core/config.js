@@ -318,7 +318,7 @@ function readConfigFile(file) {
     }
     return JSON.parse(text);
   } catch (e) {
-    const err = new Error(`config file is not readable (${path.basename(file)}): ${e.message}`);
+    const err = /** @type {any} */ (new Error(`config file is not readable (${path.basename(file)}): ${e.message}`));
     err.code = 'CONFIG_ERROR';
     throw err;
   }

@@ -18,7 +18,7 @@ const { tlsOptions, h2Settings, baseHeaders, orderHeaders } = require('./fingerp
 const DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36';
 
 function taggedError(message, code, status) {
-  const e = new Error(message);
+  const e = /** @type {any} */ (new Error(message));
   e.code = code;
   if (status) e.status = status;
   return e;
@@ -277,7 +277,7 @@ class HttpPool {
 
   _setupH1(firstSocket) {
     let first = firstSocket || null;
-    this.agent = new https.Agent({
+    this.agent = new https.Agent(/** @type {any} */ ({
       keepAlive: true,
       maxSockets: 1,
       maxFreeSockets: 1,
@@ -291,7 +291,7 @@ class HttpPool {
         }
         this._asyncConnect(['http/1.1']).then(s => cb(null, s)).catch(e => cb(e));
       },
-    });
+    }));
     this.socket = first;
   }
 
@@ -302,7 +302,7 @@ class HttpPool {
       createConnection: () => socket,
       settings: { enablePush: false, ...h2Settings(this.fingerprint) },
     });
-    await new Promise((resolve, reject) => {
+    await new Promise((/** @type {(v?: any) => void} */ resolve, /** @type {(e?: any) => void} */ reject) => {
       let timer = null;
       const done = err => {
         if (timer) clearTimeout(timer);

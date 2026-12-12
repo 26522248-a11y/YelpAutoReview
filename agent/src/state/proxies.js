@@ -220,6 +220,12 @@ class ProxyPool {
   // Rotate across static exits that provably share the account's state. The
   // username itself carries `country/state/session`; no suffix is appended
   // because `host:port:user:pass` entries are explicit.
+  /**
+   * @param {{ state?: string, country?: string, excludeKey?: string|null }} [opts]
+   */
+  /**
+   * @param {{ state?: string, country?: string, excludeKey?: string|null }} [opts]
+   */
   pickSameGeo({ state, country = 'us', excludeKey = null } = {}) {
     if (!state) return null;
     const want = String(state).toLowerCase().replace(/_/g, ' ');
@@ -236,6 +242,12 @@ class ProxyPool {
 
   // Country-only entries (no `-state-` token): the caller must geo-verify the
   // exit before pinning. Keeps the health score order and skips the current pin.
+  /**
+   * @param {{ country?: string, excludeKey?: string|null }} [opts]
+   */
+  /**
+   * @param {{ country?: string, excludeKey?: string|null }} [opts]
+   */
   pickByCountry({ country = 'us', excludeKey = null } = {}) {
     const want = String(country || 'us').toLowerCase();
     const pool = this.alive().filter(px => {

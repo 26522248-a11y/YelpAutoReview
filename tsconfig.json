@@ -1,0 +1,37 @@
+﻿{
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "noEmit": true,
+    "target": "ES2022",
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "strict": false,
+    "strictNullChecks": false,
+    "noImplicitAny": false,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "types": ["node"]
+  },
+  "include": [
+    "agent/src/core/config.js",
+    "agent/src/core/errors.js",
+    "agent/src/core/policy.js",
+    "agent/src/core/genReview.js",
+    "agent/src/core/types.js",
+    "agent/src/state/bridge.js",
+    "agent/src/state/seed.js",
+    "agent/src/engines/execute.js",
+    "agent/src/engines/runner.js",
+    "agent/src/engines/observer.js",
+    "agent/src/adapters/yelp.js",
+    "agent/src/adapters/yelp/gql.js",
+    "agent/src/adapters/yelp/dom.js",
+    "agent/src/adapters/yelp/browser.js",
+    "agent/src/ops/sheetSync.js",
+    "agent/src/cli/commands.js",
+    "agent/src/cli/planCommands.js"
+  ]
+}
+
+

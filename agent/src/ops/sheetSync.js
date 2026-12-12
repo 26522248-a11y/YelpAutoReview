@@ -35,6 +35,8 @@ function loadSheetConfig(cfg) {
   };
 }
 
+/** @param {Buffer|string} buf */
+/** @param {Buffer|string} buf */
 function b64url(buf) {
   return Buffer.from(buf).toString('base64').replace(/=+$/g, '').replace(/\+/g, '-').replace(/\//g, '_');
 }
@@ -50,7 +52,7 @@ async function getAccessToken(conf, fetchImpl = fetch) {
   const claim = b64url(JSON.stringify({ iss: creds.client_email, scope: SCOPE, aud: tokenUri, iat, exp: iat + 3600 }));
   let sig = '';
   try {
-    sig = crypto.createSign('RSA-SHA256').update(`${header}.${claim}`).sign(creds.private_key);
+    sig = /** @type {any} */ (crypto.createSign('RSA-SHA256').update(`${header}.${claim}`).sign(creds.private_key)).toString('base64');
   } catch (e) {
     throw new Error(`sheet private key invalid: ${String(e.message || e).slice(0, 120)}`);
   }
@@ -81,6 +83,12 @@ function columnLetter(index) {
   return out;
 }
 
+/**
+ * @param {{ token: string, spreadsheetId: string, pathname: string, method?: string, body?: any, fetchImpl?: any }} opts
+ */
+/**
+ * @param {{ token: string, spreadsheetId: string, pathname: string, method?: string, body?: any, fetchImpl?: any }} opts
+ */
 async function sheetRequest({ token, spreadsheetId, pathname, method = 'GET', body, fetchImpl = fetch }) {
   const res = await fetchImpl(`${API}/${spreadsheetId}${pathname}`, {
     method,
@@ -144,6 +152,9 @@ function buildAddress(profile, account) {
 
 // Sync the given emails (or every account with a profile) into the sheet.
 // Returns { updated, skipped, appended, addressColumn, missing }.
+/**
+ * @param {any} [opts]
+ */
 async function syncAccounts({ cfg, bridge, emails = null, append = false, log = null, fetchImpl = fetch, tokenProvider = null } = {}) {
   const conf = loadSheetConfig(cfg);
   if (!conf.spreadsheetId) throw new Error('sheet spreadsheetId is not configured (agent/data/sheet.json or SPREADSHEET_ID)');

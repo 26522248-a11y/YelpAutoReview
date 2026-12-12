@@ -130,7 +130,7 @@ class ExecuteEngine {
     if (current && typeof this.proxies.report === 'function') {
       try { this.proxies.report(current, false, 'LINK'); } catch (e) { /* health is best effort */ }
     }
-    const metro = findMetro(acc.city) || {};
+    const metro = /** @type {any} */ (findMetro(acc.city) || {});
     const state = stateName(metro.state);
     if (state && typeof this.proxies.pickSameGeo === 'function') {
       const px = this.proxies.pickSameGeo({ state, country: 'us', excludeKey: current && current.key });

@@ -413,6 +413,14 @@ class Bridge {
   // Persist the profile snapshot captured on login. review_count only moves up:
   // a profile read must never erase history already recorded by a submit.
   // Returns { changed } so the caller only syncs the sheet when data moved.
+  /**
+   * @param {string} email
+   * @param {{ profile?: any, homeAddress?: string }} [opts]
+   */
+  /**
+   * @param {string} email
+   * @param {{ profile?: any, homeAddress?: string }} [opts]
+   */
   saveProfile(email, { profile, homeAddress } = {}) {
     const cur = this.getAccount(email) || {};
     const patch = { email: String(email) };
@@ -766,6 +774,14 @@ class Bridge {
     });
   }
 
+  /**
+   * @param {string} id
+   * @param {{ code?: string, message?: string, nextRunAt?: number }} [opts]
+   */
+  /**
+   * @param {string} id
+   * @param {{ code?: string, message?: string, nextRunAt?: number }} [opts]
+   */
   retry(id, { code, message, nextRunAt } = {}) {
     return this._tx(() => {
       const r = this._transition(id, ['RUNNING'], 'PENDING', {
@@ -779,6 +795,14 @@ class Bridge {
 
   // A scheduling condition (account/target cooldown, pinned proxy cooldown) is
   // not a failed attempt: put the row back and refund the claim counter.
+  /**
+   * @param {string} id
+   * @param {{ code?: string, message?: string, nextRunAt?: number }} [opts]
+   */
+  /**
+   * @param {string} id
+   * @param {{ code?: string, message?: string, nextRunAt?: number }} [opts]
+   */
   defer(id, { code, message, nextRunAt } = {}) {
     return this._tx(() => {
       const cur = this.get(id);
@@ -795,6 +819,14 @@ class Bridge {
     });
   }
 
+  /**
+   * @param {string} id
+   * @param {{ code?: string, message?: string }} [opts]
+   */
+  /**
+   * @param {string} id
+   * @param {{ code?: string, message?: string }} [opts]
+   */
   dead(id, { code, message } = {}) {
     return this._tx(() => {
       const cur = this.get(id);

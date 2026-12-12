@@ -62,6 +62,12 @@ function emit(env, jsonMode) {
   }
 }
 
+/**
+ * @param {{ status?: any, outcome?: any, cmd?: any }} [opts]
+ */
+/**
+ * @param {{ status?: any, outcome?: any, cmd?: any }} [opts]
+ */
 function suggestNext({ status, outcome, cmd } = {}) {
   const next = [];
   if (status && status.paused && status.paused.active) {

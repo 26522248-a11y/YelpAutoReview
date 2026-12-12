@@ -105,6 +105,12 @@ function cooldownWait(lastAt, cooldownMs, nowMs) {
 // Rolling 7-day cap: the Nth most recent ACTION_DONE must age out before the
 // account may post again. This is the only place the cap is computed, so seed
 // and action agree even when a submission fails after the slot was reserved.
+/**
+ * @param {{ bridge: any, email: string, nowMs?: number, cap?: number, windowMs?: number }} opts
+ */
+/**
+ * @param {{ bridge: any, email: string, nowMs?: number, cap?: number, windowMs?: number }} opts
+ */
 function accountWeeklyWait({ bridge, email, nowMs, cap, windowMs }) {
   const limit = Math.max(1, Number(cap == null ? 3 : cap));
   const span = Math.max(86400e3, Number(windowMs || 7 * 86400e3));

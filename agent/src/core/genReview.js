@@ -205,7 +205,7 @@ function normStyle(name, over) {
 
 function settings(cfg) {
   const g = (cfg && cfg.gen && typeof cfg.gen === 'object') ? cfg.gen : {};
-  const out = { ...DEFAULTS };
+  const out = /** @type {any} */ ({ ...DEFAULTS });
   for (const [k, v] of Object.entries(g)) {
     if (k === 'styles' || v === undefined || v === null) continue;
     out[k] = v;
@@ -213,6 +213,7 @@ function settings(cfg) {
   out.minWords = Math.max(1, num(g.minWords, DEFAULTS.minWords));
   out.maxWords = Math.max(out.minWords + 1, num(g.maxWords, DEFAULTS.maxWords));
   out.maxAttempts = Math.max(1, num(g.maxAttempts, DEFAULTS.maxAttempts));
+  /** @type {any} */
   out.styles = {};
   const over = (g.styles && typeof g.styles === 'object') ? g.styles : {};
   for (const name of STYLE_NAMES) out.styles[name] = normStyle(name, over[name]);
@@ -354,7 +355,7 @@ async function call({ s, key, prompt, count, styleName, fetchImpl, log }) {
         signal: AbortSignal.timeout(Number(s.timeoutMs) || DEFAULTS.timeoutMs),
       });
       if ([408, 429, 500, 502, 503, 504].includes(res.status)) {
-        const e = new Error('llm ' + res.status);
+        const e = /** @type {any} */ (new Error('llm ' + res.status));
         e.status = res.status;
         throw e;
       }

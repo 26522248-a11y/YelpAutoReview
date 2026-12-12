@@ -44,6 +44,10 @@ function challengeMarkers(text) {
 
 // A 280-byte Cookbook shell or a real DataDome interstitial is not "selector
 // drift". Classify the page before blaming the parser.
+/**
+ * @param {{ status?: number|string, html?: string, url?: string }} [page]
+ * @returns {{ code: string|null, bytes: number, status: number|null, url: string|null }}
+ */
 function classifyPageLoad({ status, html, url } = {}) {
   const text = String(html || '');
   const bytes = text.length;

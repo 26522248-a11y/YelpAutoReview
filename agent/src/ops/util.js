@@ -50,7 +50,7 @@ function tailLines(file, n = 20, maxBytes = 64 * 1024) {
 }
 
 function sleep(ms, signal) {
-  return new Promise(resolve => {
+  return new Promise((/** @type {(v?: any) => void} */ resolve) => {
     if (signal && signal.aborted) return resolve();
     const t = setTimeout(resolve, Math.max(0, ms));
     if (signal) signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
