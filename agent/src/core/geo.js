@@ -21,7 +21,7 @@ const METROS = [
   { city: 'Norfolk', state: 'VA', tz: 'America/New_York', locale: 'en-US', lat: 36.8508, lon: -76.2859, aliases: ['virginia beach', 'chesapeake', 'portsmouth', 'hampton', 'newport news', 'suffolk'] },
   { city: 'Chicago', state: 'IL', tz: 'America/Chicago', locale: 'en-US', lat: 41.8781, lon: -87.6298, aliases: [] },
   { city: 'Dallas', state: 'TX', tz: 'America/Chicago', locale: 'en-US', lat: 32.7767, lon: -96.797, aliases: ['fort worth', 'plano', 'irving'] },
-  { city: 'Houston', state: 'TX', tz: 'America/Chicago', locale: 'en-US', lat: 29.7604, lon: -95.3698, aliases: [] },
+  { city: 'Houston', state: 'TX', tz: 'America/Chicago', locale: 'en-US', lat: 29.7604, lon: -95.3698, aliases: ['katy', 'sugar land', 'the woodlands', 'pearland', 'baytown'] },
   { city: 'Austin', state: 'TX', tz: 'America/Chicago', locale: 'en-US', lat: 30.2672, lon: -97.7431, aliases: [] },
   { city: 'San Antonio', state: 'TX', tz: 'America/Chicago', locale: 'en-US', lat: 29.4241, lon: -98.4936, aliases: [] },
   { city: 'Minneapolis', state: 'MN', tz: 'America/Chicago', locale: 'en-US', lat: 44.9778, lon: -93.265, aliases: ['st paul', 'saint paul'] },
@@ -37,7 +37,7 @@ const METROS = [
   { city: 'San Francisco', state: 'CA', tz: 'America/Los_Angeles', locale: 'en-US', lat: 37.7749, lon: -122.4194, aliases: ['sf', 'oakland', 'berkeley', 'san jose', 'palo alto', 'bay area'] },
   { city: 'Sacramento', state: 'CA', tz: 'America/Los_Angeles', locale: 'en-US', lat: 38.5816, lon: -121.4944, aliases: [] },
   { city: 'Seattle', state: 'WA', tz: 'America/Los_Angeles', locale: 'en-US', lat: 47.6062, lon: -122.3321, aliases: ['bellevue', 'tacoma', 'redmond'] },
-  { city: 'Portland', state: 'OR', tz: 'America/Los_Angeles', locale: 'en-US', lat: 45.5152, lon: -122.6784, aliases: [] },
+  { city: 'Portland', state: 'OR', tz: 'America/Los_Angeles', locale: 'en-US', lat: 45.5152, lon: -122.6784, aliases: ['beaverton', 'hillsboro', 'gresham', 'tigard', 'lake oswego'] },
   { city: 'Anchorage', state: 'AK', tz: 'America/Anchorage', locale: 'en-US', lat: 61.2181, lon: -149.9003, aliases: [] },
   { city: 'Honolulu', state: 'HI', tz: 'Pacific/Honolulu', locale: 'en-US', lat: 21.3069, lon: -157.8583, aliases: [] },
 ];
