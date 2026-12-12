@@ -1,0 +1,187 @@
+# MASTER PROMPT: CHUẨN HÓA PRODUCTION V2 (VÁ P0/P1, DỌN NỢ P2 & TEST THẬT)
+
+Mục tiêu: Đưa toàn bộ nhánh refactor/v2-single-engine (HEAD hiện tại 3d43a9c) lên chuẩn production thực chiến — vá triệt để toàn bộ lỗi P0/P1 đã phát hiện qua soi mã nguồn, dọn sạch trùng lặp P2, và nâng cấp kiểm thử từ self-mock sang tích hợp cục bộ thật.
+
+## 0. Ràng buộc bất biến (Bắt buộc xuyên suốt cả 4 pha)
+1. Cách ly nhánh & hiện trường T+3 tuyệt đối:
+   - Đứng trên nhánh refactor/v2-single-engine, tuyệt đối KHÔNG chạm nhánh main local (03e4ac1) và KHÔNG force-push.
+   - KHÔNG chạy mạng Internet thật, KHÔNG mở Chrome thật, KHÔNG mở ghi trực tiếp lên agent/data/bridge.db thật (user_version=6, item 1156c146b4ebf0191a96 = ACTION_DONE, account c.quick1985@gmail.com = valid, 4 dòng observer_checks, Chrome = 0, daemon stopped, lịch 0a8ac108).
+   - Toàn bộ test chạy trên DB tạm / server HTTP loopback 127.0.0.1. Riêng diễn tập migration ở Pha 4 chỉ được thao tác trên bản sao copy sang os.tmpdir() rồi xóa sạch bản sao sau khi xác minh SHA256 file gốc không đổi.
+2. Bảo toàn 100% hành vi vùng lõi đã chứng minh thực chiến:
+   - Giữ nguyên tuyệt đối logic tương tác DOM/CDP đã xác minh: _browseJourney, _openReviewForm, _selectStar, _networkTap, encidFromReviewShare, listMyReviews, _modalState, assertCreateShape, hook resolveVisit backfill hours_json, và phân loại 5 bucket của observer --verify/--report (recommended, notRecommended, removed, not_found, unknown).
+3. Kỷ luật 4 cổng kiểm thử (Phase-Gated):
+   - Làm tuần tự Pha 1 → Pha 2 → Pha 3 → Pha 4.
+   - Hết mỗi pha phải chạy npm test đạt 100% pass rồi mới git commit pha đó trước khi sang pha kế tiếp. Không được xóa bỏ bất kỳ coverage bất biến nào đã chốt ở 3d43a9c.
+
+---
+
+## PHA 1: Vá dứt điểm 5 lỗi P0 (Hỏng dữ liệu & Gãy luồng chạy thật)
+
+### 1.1. Vá lỗi seed.js xóa trắng lịch sử tài khoản (agent/src/state/seed.js)
+- Nguyên nhân: seed.js đọc SELECT * FROM accounts trả về cột snake_case (review_count, last_review_at, last_login_at, last_ip, session_json), nhưng vòng if (!opts.dryRun) gọi bridge.upsertAccount() lại truyền camelCase (a.session || null, a.lastLoginAt || null, a.lastIp || null, a.reviewCount || 0, a.lastReviewAt || null) khiến upsertAccount ghi đè 0/NULL lên dữ liệu thật trong DB.
+- Cách sửa:
+  - Khi gộp từ accounts DB + legacy + fileAccounts, chuẩn hóa đọc đúng cả hai tên trường (a.review_count ?? a.reviewCount, a.last_review_at ?? a.lastReviewAt, a.last_login_at ?? a.lastLoginAt, a.last_ip ?? a.lastIp).
+  - Với session: chỉ truyền session khi nguồn thực sự có session mới; nếu lấy từ DB sẵn thì **bỏ truyền key session** (để undefined) để bridge.upsertAccount giữ nguyên cur.session_json hiện có.
+  - Tương tự, không truyền 0 hay null cưỡng ép lên các cột đã có giá trị trong DB (reviewCount, lastReviewAt, lastLoginAt, lastIp, ageDays, hiddenRate).
+
+### 1.2. Vá lỗi cmdObserve cắt socket Keep-Alive giữa chừng (agent/src/cli/planCommands.js)
+- Nguyên nhân: cmdObserve(ctx) là hàm đồng bộ trả về Promise, nhưng lại đặt setImmediate(() => obs.close()) trong finally, làm đóng PoolRegistry ngay tick kế tiếp trước khi request mạng kịp hoàn tất.
+- Cách sửa: Chuyển cmdObserve thành async function cmdObserve(ctx), await trực tiếp obs.enrichTarget, obs.enrichPending, obs.runDueChecks bên trong try, và gọi obs.close() trực tiếp (không cần setImmediate) bên trong finally.
+
+### 1.3. Vá lỗi cli post không đăng được bài thứ 2 cho quán đã có bài DONE (agent/src/state/seed.js, agent/src/cli/commands.js)
+- Nguyên nhân: inlineTarget() cố định need: 1, còn Seeder.plan() tính left = Math.max(0, need - bridgeDone) → khi quán đã có 1 bài DONE của nick A thì left = 0, seedOneShot không tạo job mới, và cmdPost rơi vào fallback SELECT id FROM items WHERE target=? ORDER BY updated_at DESC LIMIT 1 rồi trả về dòng DONE cũ của nick A.
+- Cách sửa:
+  - Thêm cờ incremental: true trên inlineTarget (dùng cho post và seed --alias): khi q.incremental === true, số lượng cần thêm là left = Math.max(1, Number(q.need || 1)) (luôn lên lịch thêm đúng need bài mới với nick khác chưa từng đánh quán đó, vẫn tuân thủ chặt policy.checkGraph, cooldown và dedupe (account, target)).
+  - Trong cmdPost: ưu tiên tuyệt đối seeded.plan.sample[0].id. Chỉ fallback tìm dòng đã tồn tại khi đúng cặp (account, target) hoặc idem_key đã tồn tại ở trạng thái PENDING/DEAD — tuyệt đối không bốc nhầm dòng DONE của tài khoản khác để báo thành công giả.
+
+### 1.4. Vá 2 lỗi rơi tính năng lõi trong adapters/yelp.js
+1. **Truyền thiếu resolveVisit:** Trong YelpAdapter.create(), bổ sung resolveVisit: job.resolveVisit || null vào object truyền sang this._createInBrowser(ctx, { ... }) để backfill targets.hours_json và tính lại timeVisited hoạt động thật trên Chrome.
+2. **Thiếu sid ở Input.insertText:** Trong _submitViaDom(), sửa await B.send('Input.insertText', { text: chunk }) thành await B.send('Input.insertText', { text: chunk }, sid) (đúng chuẩn flatten: true như dispatchKeyEvent/dispatchMouseEvent), tránh lỗi im lặng khiến bài bị dán 1 phát qua execCommand.
+
+### 1.5. Vá lỗi identity import bỏ qua hiddenRate của nick mới (agent/src/cli/planCommands.js)
+- Nguyên nhân: Dòng mới tạo trong accounts có DEFAULT 0.0 cho hidden_rate, nên syncAccountGeo kiểm account.hidden_rate == null luôn sai và bỏ rơi giá trị hiddenRate từ CSV.
+- Cách sửa: Truyền cờ isNew (xác định trước khi insert dòng nick mới) vào syncAccountGeo: nick mới được nhận đủ ageDays, hiddenRate, reviewCount từ CSV; nick đã tồn tại vẫn giữ nguyên quy tắc non-laundering (không ghi đè hidden_rate, strikes, link_attempts, state xấu).
+
+### Cổng kiểm thử Pha 1
+- Bổ sung unit test khóa chặt cả 5 lỗi P0 trên (kể cả test gọi qua chính YelpAdapter.prototype.create xác nhận resolveVisit tới được _createInBrowser, và test _submitViaDom xác nhận mọi Input.insertText đều nhận đúng sid).
+- npm test 100% pass → Commit: fix(core): resolve P0 bugs in seed account preservation, observer lifecycle, multi-post, and CDP text/resolveVisit.
+
+---
+
+## PHA 2: Vá 7 lỗi P1 về Đồ thị, Bảo mật, Zero-Write & Tài nguyên
+
+### 2.1. Chuẩn hóa 3 luật toán trong policy.checkGraph (agent/src/core/policy.js)
+1. **Lọc đúng quán nhỏ (< 50 review) trong CTE peers:** Join bảng targets trong CTE peers để chỉ đếm các quán dùng chung có COALESCE(t.review_count, 0) < 50 (chia sẻ quán lớn ≥ 100 review tuyệt đối không bị cộng vào bộ đếm overlap). Chỉ áp dụng ngưỡng overlap > 2 khi quán đích small (reviewCount < 50).
+2. **Sửa công thức mật độ near-biclique:** Không dùng on_alias / deg trên bảng có UNIQUE(account, target) (vốn luôn = 1.0 nên biến thành trần cứng tối đa 3 bài/quán). Thay bằng mật độ liên kết thật của tập tài khoản S trên alias: với k = |S| >= 3 tài khoản đã/đang/sắp đánh alias, đếm số cặp phân biệt (u, v) trong S có cùng ít nhất 1 quán nhỏ khác (review_count < 50), rồi tính density = linkedPairs / (k * (k - 1) / 2). Chỉ chặn khi k >= 3 && density > 0.5. (Ba tài khoản hoàn toàn độc lập cùng đánh 1 quán thì density = 0 → được phép qua.)
+3. **Sửa lỗi đếm trùng legacyReviews:** Khi gộp lịch sử legacy trong RAM, dùng Set các alias quán nhỏ khác alias của từng peer (loại trừ alias khỏi tập đếm shared), rồi mới cộng + (onTarget ? 1 : 0) đúng 1 lần.
+
+### 2.2. Nối batch cho Seeder.autoEnrich & đóng sạch tài nguyên mạng
+- agent/src/state/seed.js: Sửa Seeder.autoEnrich() gom toàn bộ alias thiếu biz/city thành mảng và gọi đúng **1 lần this.observer.enrichMany(missing)** thay vì lặp tuần tự enrichTarget.
+- agent/src/cli/commands.js: Trong cmdSeed và seedOneShot, luôn gọi observer.close() trong finally ngay sau autoEnrich.
+- agent/src/engines/execute.js: Thêm phương thức close() đóng this.exitGeo.close(), gọi từ finally của Runner.run() và DaemonEngine; đồng thời xóa dòng throw new AppError(CODES.LINK_ROTATE_RETRY, ...) unreachable sau await this._handleMagicLink(acc, proxy) trong _login.
+
+### 2.3. Nối action.ratePerSec mặc định trong Runner (agent/src/engines/runner.js)
+- Nếu opts.rate === undefined, lấy mặc định Number(this.cfg.action && this.cfg.action.ratePerSec || 0) làm nhịp giãn cách giữa các job (vẫn cho phép truyền --rate để ghi đè và --rate 0 để tắt delay).
+
+### 2.4. Siết kín core/redact.js
+- maskScalar(): với mọi key khớp SECRET_KEY, **luôn trả về '***'** (tuyệt đối không lộ 2 ký tự đầu và 2 ký tự cuối của chuỗi bí mật dài).
+- redactText(): bổ sung luật mask chuỗi user:pass trần khi xuất hiện trong ngữ cảnh proxy/credential (ví dụ sau proxy, auth, cred, account, hoặc dạng email:password) mà không phá ISO timestamp (2026-12-11T13:29:40).
+
+### 2.5. Đạt chuẩn "0 ghi hệ thống tệp" cho mọi lệnh Read-Only (context.js, commands.js, bridge.js)
+- Đánh dấu readOnly: true trong REGISTRY cho: status, health, inspect, snapshot, help, version.
+- Trong cli/context.js: khi readOnlyCmd === true, không gọi ensureDirs(cfg), không gọi createLogger(cfg) (dùng no-op logger trong RAM để không tạo thư mục logs/ hay file .log), không dọn pid file, và mở Bridge read-only.
+- Trong bridge.js:
+  - stats(): đếm readyPending hỗ trợ cả state v1 (state IN ('PENDING','NEW','RECON_FAILED','RECON_PASSED','ACTION_RETRY')) để status đọc DB v1 (user_version=6) phản ánh chính xác hàng đợi.
+  - claim(filter): giữ điều kiện AND NOT EXISTS (SELECT 1 FROM items x WHERE x.account = items.account AND x.id <> items.id AND x.state='RUNNING') cho **cả nhánh filter.id**, tránh 2 tiến trình --allow-concurrent chạy đè cùng 1 tài khoản.
+
+### Cổng kiểm thử Pha 2
+- Unit test khóa đủ 5 mục trên (đặc biệt: 3 nick độc lập trên 1 quán có density = 0 không bị chặn, 3 nick từng dùng chung quán nhỏ bị chặn density > 0.5; redactDeep biến mật khẩu 24 ký tự thành đúng '***'; status và health trên thư mục DB v1 mới tinh tạo 0 file/thư mục mới trên đĩa và giữ nguyên SHA256).
+- npm test 100% pass → Commit: fix(policy,security,ops): fix checkGraph math, tighten redaction, enforce zero-write read-only CLI, and close network pools.
+
+---
+
+## PHA 3: Dọn sạch nợ kiến trúc P2 (Giảm trùng lặp, Xóa mã chết, Tách Monolith)
+
+### 3.1. Một nguồn duy nhất cho Process-Tree Kill & Graceful Browser Close
+- Đưa killProcessTree(pid) trong agent/src/ops/hygiene.js thành implementation duy nhất trong toàn repo (win32: taskkill /PID <pid> /T /F, Unix: process group/pid SIGKILL).
+- Mọi nơi khác (ops/util.js, ops/chrome.js, core/cleanup.js) gọi thẳng về hygiene.killProcessTree, xóa các bản sao cài đặt taskkill trùng lặp.
+- **Sửa openBrowser().close() trong agent/src/browser/loginfarm.js:**
+  - Bỏ việc bắn thẳng spawn('taskkill', '/F') ngay ở mili-giây 0 trong close().
+  - Thay bằng đóng graceful thật: gửi CDP Browser.close (nếu WebSocket còn mở) → đóng ws → đóng relay rl → để hygiene.closeBrowser() chờ tối đa 3 giây rồi mới gọi hygiene.killProcessTree(pid) nếu PID vẫn sống. (Xóa taskkill inline thứ 2 ở parent watchdog bằng cách gọi hygiene.killProcessTree.)
+
+### 3.2. Một ProfilePolicy duy nhất (agent/src/ops/hygiene.js)
+- Gom toàn bộ thao tác lên thư mục profile từ 5 chỗ cũ (ops/chrome.js, ops/hygiene.js, browser/loginfarm.js, adapters/yelp.js) về 1 bộ hàm nhất quán trong ops/hygiene.js:
+  - isThrowawayProfile(dir) (chỉ khớp yfarm-* / agent-chrome-*).
+  - prepareProfileLaunch(profileDir): dọn SingletonLock/SingletonSocket/SingletonCookie khi không có tiến trình nào giữ khóa.
+  - cleanupProfileAfterClose(profileDir, { persistent }): nếu persistent = true → chỉ gọi pruneProfileCache (bảo toàn 100% Cookies, Network, Local Storage, IndexedDB, Session Storage, Preferences, Local State); nếu persistent = false → xóa thư mục throwaway có retry.
+
+### 3.3. Xóa sạch 549 dòng agent/src/browser/tunnel/ & các thành phần chết
+- Chuyển loginfarm.js và browser/http.js sang dùng trực tiếp openTunnel của agent/src/net/pool.js (vốn đã hỗ trợ HTTP CONNECT + SOCKS5 sạch và không có side-effect).
+- **Xóa toàn bộ thư mục agent/src/browser/tunnel/** (core.js, db.js, logger.js, retry.js) — triệt tiêu hẳn side-effect fs.mkdirSync('agent/src/browser/data') lúc require và xóa bộ logger thứ 3.
+- Kiểm tra việc sử dụng agent/src/core/cpu.js và agent/src/core/cpu-worker.js: nếu chỉ phục vụ sanitize HTML trong forensics.js cho tác vụ đơn luồng, chuyển về gọi trực tiếp sanitizeHtml đồng bộ và xóa 2 file worker pool thừa (trừ khi thực sự cần thiết).
+- Dọn config & dependency chết:
+  - Xóa các key không còn dùng trong config.js (SCHEMA + DEFAULTS) và config.yaml: limits.actionMax, action.proxyCooldownMs, action.proxyJitterMs, action.proxyMaxWaitMs, daemon.maxReconSlots, daemon.maxActionSlots, retention.eventsDays, retention.runsDays.
+  - Xóa bridge._batchUpsertTargets alias thừa.
+  - Kiểm tra dotenv trong package.json: nếu không có file nào require('dotenv'), gỡ khỏi package.json và cập nhật description phản ánh đúng Single-Engine v2.
+
+### 3.4. Tách khối monolith agent/src/adapters/yelp.js (1.816 dòng)
+- Tách sạch thành các module trách nhiệm đơn dưới agent/src/adapters/yelp/ trong khi giữ nguyên file agent/src/adapters/yelp.js làm facade tái xuất (re-export) toàn bộ API & helper cũ để không vỡ bất kỳ lệnh require('../adapters/yelp') nào:
+  1. agent/src/adapters/yelp/gql.js — cookieHeader, batchEntries, createReviewEntry, findCreateReviewPayload, _gql, _gqlBatch, resolve, verify, listMyReviews, _classify, parseProfile.
+  2. agent/src/adapters/yelp/dom.js — classifyPageLoad, ctaKindOf, pickReviewCta, editorLengthVerdict, journeyProbeJs, encidFromReviewShare, _waitStable, _browseJourney, _openReviewForm, _selectStar, _networkTap, _tapResult, _modalState, _submitViaDom, _recoverReviewUrl.
+  3. agent/src/adapters/yelp.js — lớp YelpAdapter gọn (~250–350 dòng) nối gql.js, dom.js, loginfarm.js, PoolRegistry và re-export đủ tên cũ.
+
+### Cổng kiểm thử Pha 3
+- Xác nhận thư mục agent/src/browser/tunnel/ không còn tồn tại; grep toàn agent/src/ chỉ có duy nhất 1 chỗ gọi taskkill nằm trong ops/hygiene.js; không còn fs.mkdirSync side-effect lúc require.
+- npm test 100% pass → Commit: refactor(arch): unify killTree/ProfilePolicy, drop legacy tunnel and dead config, and modularize yelp adapter.
+
+---
+
+## PHA 4: Nâng cấp Kiểm thử thật (Xóa ảo giác Self-Mock) & Staging Smoke
+
+### 4.1. Tách bộ test gọn theo miền (agent/test/*.test.js)
+- Chia agent/test/agent.test.js (2.048 dòng) thành các file rõ ràng (giữ nguyên toàn bộ 100+ test đang có + test mới ở Pha 1–2):
+  - agent/test/helpers.js (fixture & helper dùng chung)
+  - agent/test/bridge.test.js (SQLite, migration, WAL backup, concurrency)
+  - agent/test/execute-runner.test.js (ExecuteEngine, Runner, magic link, signals)
+  - agent/test/observer.test.js (enrich batch, 429 fallback, 5 bucket, real loopback HTTP keep-alive)
+  - agent/test/policy-seed.test.js (policy, checkGraph, seed, identity import)
+  - agent/test/adapter-yelp.test.js (DOM/CDP/GQL/classify/resolveVisit/sid)
+  - agent/test/cli-ops.test.js (CLI status/post/batch/backup/clean, hygiene, daemon)
+- Cập nhật package.json: "test": "node --test agent/test/*.test.js".
+
+### 4.2. Bổ sung 4 bài kiểm thử tích hợp cục bộ thật (không mock qua mặt)
+1. **Real Loopback Keep-Alive Test cho cmdObserve:** Dựng server http.createServer cục bộ trên 127.0.0.1:0 (có độ trễ 80ms) giả lập /gql/batch, chạy cmdObserve thật qua Observer → xác nhận response hoàn tất 100% không bị obs.close() cắt kết nối giữa chừng và socket được đóng sạch sau khi Promise resolve.
+2. Real Multi-Process SQLite WAL Contention Test: Spawn 2 tiến trình Node song song cùng gọi bridge.claim() trên 10 item PENDING trong cùng 1 file SQLite WAL → xác nhận tổng số item được claim = đúng 10, 0 trùng ID, 0 cùng account chạy song song, **0 lỗi SQLITE_BUSY**.
+3. Real OS Signal Test: Spawn tiến trình con chạy Runner (mock delay 5s) → gửi tín hiệu dừng thật từ tiến trình cha (hoặc SIGTERM/SIGINT tương thích Windows/Node) → xác nhận tiến trình con giải phóng agent.lock, đóng browser, giữ mutated=1 và trả item về PENDING.
+4. **Diễn tập Migration v1 → v2 trên BẢN SAO TẠM của agent/data/bridge.db thật:**
+   - Copy agent/data/bridge.db (+ -wal/-shm nếu có) sang os.tmpdir(), chạy migration v2 và chạy lệnh status --json + seed --dry-run trên bản sao đó.
+   - Xác minh: tạo .v1-backup-*.db hợp lệ; giữ nguyên item 1156c146b4ebf0191a96 = DONE (encid = njsMsMqMDgR4-eylE-hTYA), giữ nguyên c.quick1985@gmail.com (review_count = 3, age_days = 400, sticky_proxy_id nguyên vẹn), giữ nguyên 4 dòng observer_checks; rồi xóa thư mục tạm và kiểm tra SHA256 file agent/data/bridge.db gốc không đổi 1 byte.
+
+### 4.3. Thêm công cụ tools/staging-smoke.js (chỉ chạy tay sau T+3, KHÔNG chạy trong npm test)
+- Viết 1 script kiểm chứng staging an toàn (yêu cầu truyền tường minh --confirm-live --data <tempDir> --accounts <file> --proxy-file <file> --alias <A>):
+  - Kiểm tra thực tế 1 vòng đọc-chỉ (observer --enrich qua pool observer thật + openProfile kiểm tra đăng nhập trên 1 Chrome thật + mở /biz/<alias> kiểm journeyProbeJs + đọc hours + đóng Chrome sạch xác nhận 0 zombie PID), tuyệt đối KHÔNG bấm nút Post.
+  - Cập nhật AGENTS.md và README.md ngắn gọn theo cấu trúc mới.
+
+### Cổng kiểm thử Pha 4
+- Chạy npm test (100% pass, không flaky).
+- Commit: test(integration): split test suites and add real loopback HTTP, WAL contention, and staging smoke script.
+
+---
+
+## BÁO CÁO TỔNG KẾT BẮT BUỘC (Sau khi xong cả 4 pha)
+1. git log --oneline 3d43a9c..HEAD (đủ 4 commit của 4 pha).
+2. Bảng kiểm chứng 5 lỗi P0 + 7 lỗi P1: ghi rõ tên file, tên test đang khóa lỗi đó và kết quả pass.
+3. Số liệu kiến trúc trước (3d43a9c) vs sau (HEAD): tổng số file agent/src/, tổng số dòng code, file lớn nhất còn bao nhiêu dòng, số chỗ gọi taskkill (phải = 1), số bộ logger.
+4. Kết quả npm test cuối cùng (số test theo từng file, pass/fail, thời gian chạy) + kết quả diễn tập migration trên bản sao tạm.
+5. Xác nhận an toàn T+3: main vẫn ở 03e4ac1, agent/data/bridge.db gốc giữ nguyên SHA256 và user_version=6, Chrome = 0, daemon stopped, lịch 0a8ac108 nguyên vẹn.
+
+---
+
+## PHỤ LỤC BỔ SUNG (Bắt buộc thực hiện gộp vào đúng các Pha tương ứng)
+
+1. **Bổ sung vào Pha 1 (`agent/src/cli/commands.js` — Vá P0 `cmdPost`/`cmdBatch` đăng nhầm quán legacy):**
+   - Trong `seedOneShot`: khi có `f.alias` hoặc `f.targets` được truyền tường minh, **bắt buộc đặt `onlyTargets: true`** (riêng `cmdPost` chỉ được phép xử lý đúng `inlineTarget` của `f.alias`, tuyệt đối không trộn `legacy.queue` vào hàng đợi seed — vẫn có thể đọc `legacy.reviews` để chống trùng đồ thị nếu không truyền `--no-legacy`).
+   - Đưa kiểm tra **daemon đang chạy (`LOCKED`)** và **trạng thái `PAUSED`** lên **trước** `seedOneShot()` trong cả `cmdPost` và `cmdBatch` (trừ khi `--dry-run`) để không enrich/ghi DB khi hệ thống đang tạm dừng.
+   - Bổ sung unit test: chuẩn bị sẵn thư mục legacy có 1 target cũ đang pending, chạy `cli post --alias biz-moi --rating 5 --text "..."` (**KHÔNG** truyền `--no-legacy`) → xác nhận `post` chỉ tạo và chạy đúng `biz-moi`, 0 item nào của target legacy được tạo.
+
+2. **Bổ sung vào Pha 2 (`agent/src/browser/loginfarm.js`, `agent/src/net/pool.js`, `agent/src/adapters/yelp.js`):**
+   - `loginfarm.js`: trong `ev()`, lưu handle `setTimeout` và **`clearTimeout` ngay khi nhận response** (và `.unref()` phòng ngừa); lắng nghe `ws` `close`/`error` để giải phóng/reject ngay toàn bộ Promise đang treo trong `pend`.
+   - `net/pool.js`: bọc `try ... catch (e) { sock.destroy(); throw e; }` trong cả `httpConnect()` và `socks5Connect()` để không bao giờ rò socket TCP khi proxy từ chối (`407`) hoặc timeout handshake.
+   - `adapters/yelp.js`: trong `_createInput(job)` và `_createInBrowser`, tôn trọng trực tiếp `job.timeVisited` (đã được `ExecuteEngine` sample theo đúng `hours_json` và ngày mở cửa của quán) thay vì để `timeVisitedFor()` ép ngược về khung 10:00–17:00 và 2–9 ngày; chỉ dùng `timeVisitedFor` làm fallback khi `job.timeVisited` không được truyền.
+
+3. **Bổ sung vào Pha 3 (Rà soát sạch `tools/*` & `agent/bin/*`):**
+   - Kiểm tra toàn bộ `tools/*.js` và `agent/bin/*.js` sau khi xóa `agent/src/browser/tunnel/` và chốt 4 trạng thái/4 bảng:
+     - Script nào còn dùng (`scheduled-post.js`, `soak.js`, `bridge-archive.js`, `probe-*.js`) → cập nhật dùng `net/pool.js` / `Bridge` v2 (4 trạng thái) và kiểm tra `node --check` sạch 100%.
+     - Script nào hoàn toàn là tàn tích V1/Google Sheets không còn dùng nữa (`tools/sheet-accounts.js`, `tools/probe-tunnels.js` nếu đã chết) → xóa sạch hoặc chuyển khỏi repo để không còn lệnh `require` trỏ vào file không tồn tại.
+4. **Bổ sung vào Pha 1 (`agent/src/adapters/yelp.js` — Truyền thiếu `biz` sang `_createInBrowser`):**
+   - Trong `YelpAdapter.create()`, truyền rõ `biz: job.biz || input.businessEncid || null` vào `_createInBrowser(ctx, { ... })` (tương tự ở `previewJourney` nếu vẫn giữ) để `_recoverReviewUrl` và kiểm tra khớp `biz` trong `encidFromReviewShare` hoạt động thật.
+   - Bổ sung unit test xác nhận `YelpAdapter.prototype.create` truyền đủ cả `biz` lẫn `resolveVisit` vào `_createInBrowser`.
+
+5. **Bổ sung vào Pha 2 (`agent/src/browser/loginfarm.js` — Chặn tuyệt đối rò IP thật qua `http://` trong `relay()`):**
+   - Trong `relay(ref, live)`: khi `ref.px` khác `null`, **tuyệt đối không** gọi `http.request` trực tiếp tới Internet. Hoặc đẩy request `http://` đi qua `openTunnel(ref.px, host, port)` (fail-closed trả `502` nếu lỗi), hoặc trả thẳng `502 Bad Gateway` cho mọi request `http://` thường để bảo đảm 0 gói tin đi thẳng từ IP VPS.
+   - Bổ sung unit test mở `relay()` với proxy giả và gửi request `http://example.com/` → xác nhận không bao giờ kết nối trực tiếp ra ngoài khi proxy tắt/lỗi (trả `502`).
+
+6. **Bổ sung vào Pha 2 (`agent/src/engines/execute.js` & `agent/src/engines/observer.js`):**
+   - `execute.js`: trong `finally` của `runJob()`, đổi `await this._closeBrowser(browser, profileDir)` thành `await this._closeBrowser(browser || this.active, profileDir)` để không bao giờ bỏ sót Chrome đã mở trong `_openSession` khi `_login` lỗi/timeout; nhánh reap khi `openProfile` timeout cũng gọi `hygiene.closeBrowser(late.browser)` thay vì `.close()` trần.
+   - `observer.js`: trong `enrichMany()`, khi một alias enrich thất bại (hoặc chưa đọc được `reviewCount` > 0), ghi `reviewCount: null` thay vì `0` để `COALESCE(excluded.review_count, targets.review_count)` không bao giờ ghi đè mất `review_count` thật đang có trong DB.
+   - Bổ sung unit test khóa cả 2 ca (`_login` throw vẫn đóng `browser` đã mở từ `openProfile`; `enrichMany` thất bại giữ nguyên `review_count` cũ trong `targets`).

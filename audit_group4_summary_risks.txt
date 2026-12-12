@@ -1,0 +1,72 @@
+NHÓM 4 — TỔNG HỢP RỦI RO & KHUYẾN NGHỊ
+=======================================
+(Bổ sung cho 3 nhóm đã liệt kê; dùng để chốt audit V2.)
+HEAD: 3d43a9c | Branch: refactor/v2-single-engine
+
+D1. Bức tranh hiện tại
+- Single Engine V2 đã hoàn tất: 1 Runner, 1 ExecuteEngine, 4 state,
+  4 bảng lõi + kv, JSONL log, observer batch, hygiene Chrome.
+- 100/100 test pass; migration v1->v2 trên bản sao DB thật pass.
+- main đang BEHIND V2 54 commit (không phải ahead).
+- Remote GitHub YelpAutoReview main đã force-push = 3d43a9c.
+
+D2. Rủi ro kỹ thuật xếp hạng
+P0 — Không có
+P1 — Cần xử lý trước khi chạy production dài hạn
+1. 5 nơi kill cây tiến trình (ops/hygiene, ops/util, ops/chrome,
+   core/cleanup, loginfarm inline). Nguy cơ kill không sạch hoặc kill nhầm.
+   -> Gom về 1 hàm killTree duy nhất; wrapper chỉ gọi.
+2. 5 nơi chạm profile (removeProfileDir, pruneProfiles, pruneProfileCache,
+   loginfarm rm, closeBrowserAndProfile). Nguy cơ xoá nhầm session.
+   -> 1 ProfilePolicy: persistent = chỉ prune cache; throwaway = xoá;
+      lock stale = xoá có kiểm tra process.
+3. Redact chưa kín tuyệt đối:
+   - secret key dài bị lộ 2 ký tự đầu/cuối (maskScalar).
+   - chuỗi `user:pass` trần không bị mask.
+   -> maskScalar luôn '***'; thêm rule credential trần.
+4. action.ratePerSec không được dùng; mặc định không delay giữa job.
+   -> Runner nên fallback cfg.action.ratePerSec khi opts.rate không có.
+P2 — Nợ kiến trúc / dọn dẹp
+5. 3 logger (core/log, core/logger, tunnel/logger) + 1 redactor.
+   -> giữ 1 EventLogger JSONL + 1 diagnostic logger; xoá tunnel logger.
+6. browser/tunnel/* 549 dòng legacy; chỉ openTunnel được dùng; core.js
+   mkdir side effect; db/logger/retry gần như dead.
+   -> tách openTunnel thành net/tunnel.js, xoá phần còn lại.
+7. yelp.js 1.816 dòng monolith; tách parse GQL / DOM journey / CDP submit /
+   profile / impit.
+8. Config chết: limits.actionMax, action.proxy*, daemon.max*Slots,
+   retention.eventsDays/runsDays (no-op), dotenv dependency.
+   -> xoá key/dependency; cập nhật description package.json.
+9. `_login` có nhánh throw unreachable sau _handleMagicLink.
+10. status vẫn tạo logger file/dir; nếu cần "0 filesystem write" tuyệt đối
+    phải skip cả createLogger/ensureDirs khi readOnly.
+11. checkGraph density >=3 account active có thể quá tay; overlap áp cho cả
+    50-99 dù spec chỉ nêu <50. Cần xác nhận business rule.
+P3 — Test coverage
+12. Test DOM/CDP/network là fake unit, không phải integration.
+    -> thêm staging smoke 1 account + 1 proxy; không đưa vào npm test.
+13. SIGINT test gọi handler trực tiếp, không OS signal.
+14. Không test 2 process tranh claim/WAL; không test crash giữa transaction.
+
+D3. Khuyến nghị thứ tự hành động
+1. Thống nhất killTree (P1.1) + ProfilePolicy (P1.2).
+2. Siết redactDeep (P1.3) + test secret dài/plain user:pass.
+3. Nối action.ratePerSec (P1.4).
+4. Xoá logger/tunnel/config/dotenv chết (P2).
+5. Tách yelp.js (P2) sau khi có test hồi quy.
+6. Thêm staging smoke ngoài CI (P3).
+7. Quyết định merge/rebase main: V2 đang ahead 54, main không có commit mới;
+   fast-forward main hoặc merge --no-ff tùy policy.
+
+D4. Bất biến không được phá
+- 4 state + claim transaction + startup recovery.
+- mutated=1 trước Post + listMyReviews reconcile.
+- magic link cap 2 -> needs_email + DEAD, không tự reset.
+- Observer cookies=[] + shared_gateway guard + unknown không checked_at.
+- checkGraph target >=100 skip.
+- VACUUM INTO trước migration.
+- closeBrowser trong finally + kill tree.
+- JSONL redact; status read-only.
+- Không chạy mạng thật/Chrome thật trong test.
+
+HẾT NHÓM 4
