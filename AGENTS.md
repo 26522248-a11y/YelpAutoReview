@@ -102,7 +102,7 @@ node agent/bin/cli.js batch --accounts <file> --targets <file> --limit 3 --text 
 | `pause --reason "..."` / `resume` | dừng/tiếp | kv `PAUSED` |
 | `identity --action pin/import` | ghim geo/proxy trên bảng accounts | `--auto-pin`, `--repin` |
 | `import-done --from-stage <dir>` | import lịch sử v4 | ghi `DONE` |
-| `profiles [--sync-sheet]` | snapshot profile + home address; `--sync-sheet` đẩy lên sheet (không cookie) | `--append` chỉ dùng khi chạy tay |
+| `profiles [--sync-sheet]` | snapshot profile + home address; `--sync-sheet` đẩy lên sheet (không cookie) | `--append` chỉ dùng khi chạy tay; **engine tự đẩy sau mỗi lần enrich** |
 | `daemon.js` | worker 24/7 | 1 SQLite, 1 vòng tuần tự |
 | `health --json` | health daemon | fallback SQLite |
 | `npm test` | test offline | phải xanh trước commit |

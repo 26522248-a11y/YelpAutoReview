@@ -385,7 +385,7 @@ class ExecuteEngine {
       const sheetSync = require('../ops/sheetSync');
       const res = await withTimeout(
         sheetSync.syncAccounts({ cfg: this.cfg, bridge: this.bridge, emails: [email], log: this.log }),
-        8000,
+        15000,
         CODES.TIMEOUT,
       );
       if (res && res.updated > 0) {
@@ -501,7 +501,9 @@ class ExecuteEngine {
       browser = session.browser;
       this.active = browser;
       // Snapshot the profile locally first (DB only, no network); the sheet
-      // write is deferred to finally, after this Chrome is closed.
+      // write is deferred to finally, after this Chrome is closed. Every
+      // successful enrich is pushed by default: the sheet is the operator's
+      // view, so it must not depend on a separate `profiles --sync-sheet`.
       if (session.profile || session.homeAddress) {
         const saved = this.bridge.saveProfile(item.account, {
           profile: session.profile || undefined,
@@ -720,7 +722,16 @@ class ExecuteEngine {
       // opened one; this.active still points at it, so never leak that Chrome.
       await this._closeBrowser(browser || this.active, profileDir);
       // Auto sheet sync happens only after the job is done and Chrome is closed.
-      if (sheetSyncEmail) await this._syncAccountSheet(sheetSyncEmail);
+      // A profile captured earlier but never pushed (grid error, timeout, crash)
+      // is retried here instead of waiting for a manual `profiles --sync-sheet`.
+      let toSync = sheetSyncEmail;
+      if (!toSync) {
+        try {
+          const acc = this.bridge.getAccount(item.account);
+          if (acc && acc.profile && !this.bridge.kvGet(`sheet:synced:${item.account}`)) toSync = item.account;
+        } catch (e) { toSync = null; }
+      }
+      if (toSync) await this._syncAccountSheet(toSync);
     }
   }
 }

@@ -74,6 +74,12 @@ Mỗi lần login, engine lưu tên/bạn bè/review/ảnh + home address vào `
 (`profile_json`, `home_address`). Sau khi job xong (Chrome đã đóng), `sheet.autoSync`
 đẩy các cột C/D/E/F/G/H + `Home address` lên Google Sheet; cookies KHÔNG bao giờ gửi lên.
 Sync thành công + `sheet.clearSessionAfterSync` → xoá `accounts.session_json` (giữ profile_dir).
+
+Đây là **mặc định**: mỗi lần enrich xong là một lần đẩy sheet, không cần gọi tay. Nếu lần
+đẩy trước fail (mất mạng, timeout) thì job sau của cùng account sẽ thử lại; `profiles
+--sync-sheet` chỉ còn là công cụ chạy tay/backfill. Tab thiếu cột `L` sẽ được tự nới rộng
+(11 → 12 cột) trước khi ghi. Counter không đọc được (0) sẽ **không** ghi đè giá trị đang có
+trên sheet.
 Secret sheet nằm ở `agent/data/sheet.json` (gitignored) hoặc env `SPREADSHEET_ID` /
 `GOOGLE_APPLICATION_CREDENTIALS`; `config.yaml` chỉ có `sheet.tab/autoSync/clearSessionAfterSync/configFile`.
 

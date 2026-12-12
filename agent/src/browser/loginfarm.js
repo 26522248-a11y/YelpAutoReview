@@ -249,11 +249,23 @@ const PROFILE_IN_PAGE = `(async()=>{ try {
 } catch(e){ return JSON.stringify({s:-1}); } })()`;
 
 // Profile snapshot used by the per-login sheet sync: identity stats plus the
-// home address rendered on /profile (falling back to /user_details). The
-// `location` cookie is deliberately NOT used here.
+// home address. /profile is "Account Settings" now, so the name and home city
+// come from the form fields (first_name/last_name/find_loc); review counters
+// are only written when the payload actually carries them. The `location`
+// cookie is deliberately NOT used here.
 const PROFILE_FULL_IN_PAGE = `(async()=>{ try {
   const get = async (p) => { const r = await fetch(p,{credentials:'include'}); return { s:r.status, t:await r.text() }; };
   const num = (t,re) => { const m=t.match(re); return m?+m[1]:0; };
+  const unesc = (s) => String(s||'')
+    .replace(/&amp;/g,'&').replace(/&#0?39;/g,"'").replace(/&quot;/g,'"').replace(/&lt;/g,'<').replace(/&gt;/g,'>');
+  // <input name="first_name" ... value="Zain">
+  const inputVal = (t, name) => {
+    const re = new RegExp('<input[^>]*name="' + name + '"[^>]*>', 'i');
+    const tag = (t.match(re) || [])[0];
+    if (!tag) return '';
+    const v = tag.match(/value="([^"]*)"/i);
+    return v ? unesc(v[1]).trim() : '';
+  };
   const p = await get('/profile');
   const t = p.t || '';
   const av = t.match(/"avatarUrl":"(https?:[^"]+)"/) || t.match(/class="photo-box-img"[^>]*src="([^"]+)"/);
@@ -262,37 +274,57 @@ const PROFILE_FULL_IN_PAGE = `(async()=>{ try {
     reviews: num(t,/"reviewCount":(\\d+)/),
     photos: num(t,/"photoCount":(\\d+)/) || num(t,/"businessPhotoCount":(\\d+)/),
     friends: num(t,/"friendCount":(\\d+)/),
-    name: (t.match(/"displayName":"([^"]+)"/)||[])[1]||'',
+    name: (t.match(/"displayName":"([^"]+)"/)||[])[1] || '',
     avatar: !!(av && av[1] && !/default|placeholder|anonymous/i.test(av[1])),
     elite: /Elite \\d{4}/i.test(t),
     homeAddress: '',
+    source: 'profile',
   };
-  const readLoc = (src) => {
-    const grab = (k) => {
-      const m = src.match(new RegExp('"'+k+'"\\\\s*:\\\\s*"([^"]*)"'));
-      return m ? m[1] : '';
+  if (!out.name) {
+    const first = inputVal(t, 'first_name') || (t.match(/"firstName":"([^"]+)"/)||[])[1] || '';
+    const last = inputVal(t, 'last_name') || (t.match(/"lastName":"([^"]+)"/)||[])[1] || '';
+    out.name = [first, last].filter(Boolean).join(' ').trim();
+  }
+  // Home city: the settings form keeps it in find_loc ("Beaverton, OR").
+  let addr = unesc(inputVal(t, 'find_loc')).trim();
+  if (!addr) {
+    const readLoc = (src) => {
+      const grab = (k) => {
+        const m = src.match(new RegExp('"' + k + '"\\\\s*:\\\\s*"([^"]*)"'));
+        return m ? m[1] : '';
+      };
+      return { city: grab('city'), state: grab('state'), country: grab('country'), zip: grab('zip') };
     };
-    return { city: grab('city'), state: grab('state'), country: grab('country'), zip: grab('zip') };
-  };
-  let loc = null;
-  for (const m of t.matchAll(/"location"\\s*:\\s*\\{([^{}]*)\\}/g)) {
-    const l = readLoc(m[1]);
-    if (l.city || l.state) { loc = l; break; }
+    let loc = null;
+    for (const m of t.matchAll(/"location"\\s*:\\s*\\{([^{}]*)\\}/g)) {
+      const l = readLoc(m[1]);
+      if (l.city || l.state) { loc = l; break; }
+    }
+    if (!loc) {
+      const hometown = (t.match(/"hometown"\\s*:\\s*"([^"]+)"/) || [])[1] || unesc(inputVal(t, 'hometown')).trim();
+      if (hometown) loc = { city: hometown, state: '', country: '', zip: '' };
+    }
+    if (loc) {
+      const parts = [];
+      if (loc.city) parts.push(loc.city);
+      const tail = [loc.state, loc.country].filter(Boolean).join(', ');
+      if (tail) parts.push(tail);
+      addr = parts.join(', ');
+      if (loc.zip) addr = addr ? addr + ' ' + loc.zip : loc.zip;
+    }
   }
-  if (!loc && !/"location"/.test(t)) {
-    // Account settings page carries the home city for some account types.
-    const u = await get('/user_details');
-    const hometown = (u.t || '').match(/"hometown"\\s*:\\s*"([^"]+)"/);
-    if (hometown) loc = { city: hometown[1], state: '', country: '', zip: '' };
-  }
-  if (loc) {
-    const parts = [];
-    if (loc.city) parts.push(loc.city);
-    const tail = [loc.state, loc.country].filter(Boolean).join(', ');
-    if (tail) parts.push(tail);
-    let addr = parts.join(', ');
-    if (loc.zip) addr = addr ? addr + ' ' + loc.zip : loc.zip;
-    out.homeAddress = addr;
+  out.homeAddress = addr || '';
+  // Counters live on the public profile, which is client-rendered; read them
+  // only when the shell already carries them, never block the login on it.
+  if (!out.reviews && !out.friends) {
+    try {
+      const u = await get('/user_details');
+      const ut = u.t || '';
+      out.reviews = out.reviews || num(ut, /"reviewCount":(\\d+)/);
+      out.photos = out.photos || num(ut, /"photoCount":(\\d+)/);
+      out.friends = out.friends || num(ut, /"friendCount":(\\d+)/);
+      if (!out.name) out.name = (ut.match(/"displayName":"([^"]+)"/)||[])[1] || '';
+    } catch (e) { /* counters are optional */ }
   }
   return JSON.stringify(out);
 } catch(e){ return JSON.stringify({s:-1,error:String((e&&e.message)||e).slice(0,120)}); } })()`;

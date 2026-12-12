@@ -96,6 +96,39 @@ async function sheetRequest({ token, spreadsheetId, pathname, method = 'GET', bo
   return res.json();
 }
 
+// A tab is a fixed grid: writing L1 into an 11-column sheet fails with
+// "exceeds grid limits" instead of growing. Widen the grid before the first
+// write so the home-address column always exists, whatever the operator left
+// behind when they built the sheet.
+async function ensureColumns({ token, spreadsheetId, tab, minColumns, fetchImpl = fetch }) {
+  const meta = await sheetRequest({
+    token, spreadsheetId, fetchImpl,
+    pathname: '?fields=sheets(properties(sheetId,title,gridProperties(columnCount,rowCount)))',
+  });
+  const sheets = (meta && meta.sheets) || [];
+  const sheet = sheets.find(s => s.properties && s.properties.title === tab);
+  if (!sheet) return { expanded: 0 };
+  const props = sheet.properties;
+  const grid = props.gridProperties || {};
+  const have = Number(grid.columnCount || 0);
+  if (!Number.isFinite(have) || have >= minColumns) return { expanded: 0 };
+  await sheetRequest({
+    token, spreadsheetId, fetchImpl,
+    pathname: ':batchUpdate',
+    method: 'POST',
+    body: {
+      requests: [{
+        appendDimension: {
+          sheetId: props.sheetId,
+          dimension: 'COLUMNS',
+          length: minColumns - have,
+        },
+      }],
+    },
+  });
+  return { expanded: minColumns - have, from: have, to: minColumns };
+}
+
 function buildAddress(profile, account) {
   if (account && account.home_address) return String(account.home_address);
   if (!profile || !profile.location) return '';
@@ -134,6 +167,16 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, log = 
     headerWrite = { col: addrCol, value: 'Home address' };
   }
   const addrLetter = columnLetter(addrCol);
+
+  // Widen the tab before writing: a fixed 11-column grid rejects `L1` outright.
+  let grid = { expanded: 0 };
+  try {
+    grid = await ensureColumns({
+      token, spreadsheetId: conf.spreadsheetId, tab, minColumns: addrCol + 1, fetchImpl,
+    });
+  } catch (e) {
+    if (log) log.warn('sheet_grid_expand_failed', { err: String(e && e.message || e).slice(0, 160) });
+  }
 
   const rowsRes = await sheetRequest({ token, spreadsheetId: conf.spreadsheetId, pathname: `/values/${encodeURIComponent(`${q}!A2:${addrLetter}`)}`, fetchImpl });
   const rows = rowsRes.values || [];
@@ -191,6 +234,10 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, log = 
 
     const put = (col, value) => {
       if (value === '' || value === null || value === undefined) return;
+      // A counter we could not read (0 / missing) must never erase a real value
+      // the operator already has in the sheet. Name/address are text and are
+      // always safe to write.
+      if (typeof value === 'number' && !(value > 0)) return;
       data.push({ range: `${q}!${col}${rowIndex}`, values: [[value]] });
     };
     const before = data.length;
@@ -231,10 +278,10 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, log = 
       method: 'POST', body: { values: [row] }, fetchImpl,
     });
   }
-  if (log) log.info('sheet_sync', { updated, skipped, appended: appendRows.length, addressColumn: addrLetter, at: new Date(now()).toISOString() });
-  return { updated, skipped, appended: appendRows.length, addressColumn: addrLetter, missing, synced };
+  if (log) log.info('sheet_sync', { updated, skipped, appended: appendRows.length, addressColumn: addrLetter, columnsAdded: grid.expanded || 0, at: new Date(now()).toISOString() });
+  return { updated, skipped, appended: appendRows.length, addressColumn: addrLetter, columnsAdded: grid.expanded || 0, missing, synced };
 }
 
 module.exports = {
-  SCOPE, DEFAULT_TAB, loadSheetConfig, getAccessToken, columnLetter, syncAccounts, buildAddress,
+  SCOPE, DEFAULT_TAB, loadSheetConfig, getAccessToken, columnLetter, ensureColumns, syncAccounts, buildAddress,
 };

@@ -10,7 +10,7 @@ const path = require('path');
 const { Bridge } = require('../src/state/bridge');
 const { load: loadConfig } = require('../src/core/config');
 const { ExecuteEngine } = require('../src/engines/execute');
-const { syncAccounts, columnLetter, loadSheetConfig } = require('../src/ops/sheetSync');
+const { syncAccounts, columnLetter, loadSheetConfig, ensureColumns } = require('../src/ops/sheetSync');
 const { tmpDir, pinAccount, pinTarget, seedItem, fakeBrowser, TEXT } = require('./helpers');
 
 function sheetsFetch(capture, { header, rows }) {
@@ -18,6 +18,12 @@ function sheetsFetch(capture, { header, rows }) {
     const method = String(opts.method || 'GET').toUpperCase();
     const body = opts.body ? JSON.parse(opts.body) : null;
     capture.push({ url, method, body });
+    if (method === 'GET' && url.includes('fields=sheets')) {
+      return { ok: true, json: async () => ({ sheets: [{ properties: { sheetId: 7, title: 'Tài khoản', gridProperties: { columnCount: 11, rowCount: 1000 } } }] }) };
+    }
+    if (url.includes(':batchUpdate')) {
+      return { ok: true, json: async () => ({ replies: [{}] }) };
+    }
     if (method === 'GET' && url.includes(encodeURIComponent('A1:Z1'))) {
       return { ok: true, json: async () => ({ values: [header] }) };
     }
@@ -32,6 +38,76 @@ function sheetsFetch(capture, { header, rows }) {
 }
 
 const HEADER = ['Tài khoản', 'Mật khẩu', 'Tên profile', 'Phân loại', 'Review', 'Ảnh', 'Bạn bè', 'Trạng thái', 'Đã đăng', 'Đã review map', 'Phiên'];
+
+test('sheet sync widens an 11-column grid before writing the home address (L)', async () => {
+  const dir = tmpDir('sheet-grid');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.sheet.configFile = path.join(dir, 'sheet.json');
+  fs.writeFileSync(cfg.sheet.configFile, JSON.stringify({ spreadsheetId: 'SHEET-3', credentialsFile: '/tmp/cred.json' }));
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const capture = [];
+  try {
+    bridge.upsertAccount({
+      email: 'grid@example.com', pass: 'p', state: 'valid',
+      profileJson: { name: 'Grid G.', reviews: 2 }, homeAddress: 'Portland, OR, US 97201',
+    });
+    const res = await syncAccounts({
+      cfg, bridge, emails: ['grid@example.com'],
+      fetchImpl: sheetsFetch(capture, { header: HEADER, rows: [['grid@example.com']] }),
+      tokenProvider: async () => 'tok',
+    });
+    assert.equal(res.updated, 1);
+    assert.equal(res.addressColumn, 'L');
+    assert.equal(res.columnsAdded, 1, 'the 11-column tab is widened to 12');
+    const expand = capture.find(c => c.url.includes(':batchUpdate') && c.body && c.body.requests);
+    assert.ok(expand, 'appendDimension request issued');
+    assert.equal(expand.body.requests[0].appendDimension.dimension, 'COLUMNS');
+    assert.equal(expand.body.requests[0].appendDimension.sheetId, 7);
+    // The address write must only go out after the grid exists.
+    const expandAt = capture.indexOf(expand);
+    const addrWrite = capture.findIndex(c => c.url.includes(encodeURIComponent("'Tài khoản'!L2")));
+    assert.ok(addrWrite > expandAt || capture.some(c => c.method === 'POST' && c.url.includes('values:batchUpdate') && c.body.data.some(d => d.range.endsWith('!L2'))), 'L2 written after widen');
+  } finally { bridge.close(); }
+});
+
+test('ensureColumns is a no-op when the grid is already wide enough', async () => {
+  const capture = [];
+  const res = await ensureColumns({
+    token: 'tok', spreadsheetId: 'SHEET-4', tab: 'Tài khoản', minColumns: 12,
+    fetchImpl: async (url, opts = {}) => {
+      capture.push({ url, method: String(opts.method || 'GET').toUpperCase() });
+      return { ok: true, json: async () => ({ sheets: [{ properties: { sheetId: 1, title: 'Tài khoản', gridProperties: { columnCount: 26 } } }] }) };
+    },
+  });
+  assert.equal(res.expanded, 0);
+  assert.equal(capture.filter(c => c.method === 'POST').length, 0);
+});
+
+test('sheet sync never writes a zero counter over a real value', async () => {
+  const dir = tmpDir('sheet-zero');
+  const cfg = loadConfig({ dataDir: dir });
+  cfg.sheet.configFile = path.join(dir, 'sheet.json');
+  fs.writeFileSync(cfg.sheet.configFile, JSON.stringify({ spreadsheetId: 'SHEET-5', credentialsFile: '/tmp/cred.json' }));
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  const capture = [];
+  try {
+    bridge.upsertAccount({
+      email: 'zero@example.com', pass: 'p', state: 'valid',
+      profileJson: { name: 'Zero Z.', reviews: 0, photos: 0, friends: 0 },
+      homeAddress: 'Katy, TX',
+    });
+    await syncAccounts({
+      cfg, bridge, emails: ['zero@example.com'],
+      fetchImpl: sheetsFetch(capture, { header: HEADER, rows: [['zero@example.com']] }),
+      tokenProvider: async () => 'tok',
+    });
+    const batch = capture.find(c => c.url.includes('values:batchUpdate') && c.body && c.body.data);
+    const ranges = batch.body.data.map(d => d.range);
+    for (const col of ['E2', 'F2', 'G2']) assert.ok(!ranges.some(r => r.endsWith('!' + col)), `${col} must not be zeroed`);
+    assert.ok(ranges.some(r => r.endsWith('!C2')), 'name still written');
+    assert.ok(ranges.some(r => r.endsWith('!L2')), 'address still written');
+  } finally { bridge.close(); }
+});
 
 test('migrateV4 adds profile columns, backs up, and keeps v8 data', () => {
   const dir = tmpDir('migrate-v4');
