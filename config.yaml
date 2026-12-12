@@ -90,12 +90,14 @@ agent:
     temperature: 1.05
     maxTokens: 2400
     timeoutMs: 60000
-    minWords: 80                    # hard floor/ceiling for any generated review
+    minWords: 25                    # global outer guard; each style below has its own range
     maxWords: 400
-    longRatio: 0.3                  # 30% long (200-400 words), 70% short (80-170)
-    longRange: [200, 400]
-    shortRange: [80, 170]
     maxAttempts: 3
+    styles:                         # weighted mixture of natural voices (no single template)
+      quick:          { weight: 25, minWords: 25,  maxWords: 75,  minSentences: 2, maxSentences: 3,  maxExclaim: 0, requireDetail: false }
+      standard:       { weight: 45, minWords: 75,  maxWords: 160, minSentences: 4, maxSentences: 7,  maxExclaim: 0, requireDetail: false }
+      detailed:       { weight: 20, minWords: 160, maxWords: 320, minSentences: 5, maxSentences: 10, maxExclaim: 0, requireDetail: true }
+      enthusiastic:   { weight: 10, minWords: 40,  maxWords: 130, minSentences: 2, maxSentences: 6,  maxExclaim: 2, requireDetail: false }
 
   adapters:
     yelpHost: www.yelp.com

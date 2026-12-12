@@ -253,13 +253,15 @@ const COMMANDS = {
     positional: 0,
   },
   gen: {
-    summary: 'generate review text with the LLM (no Chrome, no DB writes, no post)',
+    summary: 'generate review text with the LLM, optionally as a targets file (no Chrome, no DB writes)',
     flags: {
       alias: { type: 'string' },
       name: { type: 'string' },
       count: { type: 'int', min: 1, max: 10 },
       rating: { type: 'int', min: 1, max: 5 },
       hint: { type: 'string' },
+      out: { type: 'string' },
+      'targets-out': { type: 'string' },
       'dry-run': { type: 'bool' },
     },
     positional: 0,

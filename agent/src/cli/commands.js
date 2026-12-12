@@ -298,16 +298,23 @@ async function resolveTexts(ctx, { alias, targetsFile, text, rating, limit }) {
 async function cmdGen(ctx) {
   const f = ctx.args.flags;
   if (!f.alias && !f.name) throw new AppError(CODES.USAGE_ERROR, 'gen requires --alias (or --name)');
-  const { generateMany, pickBand, settings } = require('../core/genReview');
+  const { generateMany, pickStyle, settings, toTargetsLine } = require('../core/genReview');
   const count = Math.max(1, Math.min(10, Number(f.count || 1)));
   const s = settings(ctx.cfg);
+  const out = f.out ? String(f.out) : (f.targetsOut ? String(f.targetsOut) : null);
   if (f.dryRun) {
-    const bands = Array.from({ length: count }, () => pickBand(ctx.cfg));
+    const styles = Array.from({ length: count }, () => pickStyle(ctx.cfg));
     return {
       ok: true, code: CODES.OK, exit: EXIT.OK,
-      summary: { mode: 'dry-run', count, model: s.model, plan: bands.map(b => `${b.band}:${b.min}-${b.max}`).join(' ') },
-      data: { bands, settings: { model: s.model, longRatio: s.longRatio, longRange: s.longRange, shortRange: s.shortRange, minWords: s.minWords, maxWords: s.maxWords } },
-      next: ['node agent/bin/cli.js gen --alias ' + (f.alias || '<alias>') + ' --count ' + count + ' --json'],
+      summary: { mode: 'dry-run', count, model: s.model, plan: styles.map(b => `${b.name}:${b.minWords}-${b.maxWords}`).join(' ') },
+      data: {
+        styles,
+        settings: {
+          model: s.model, minWords: s.minWords, maxWords: s.maxWords,
+          weights: Object.fromEntries(Object.entries(s.styles).map(([k, v]) => [k, v.weight])),
+        },
+      },
+      next: ['node agent/bin/cli.js gen --alias ' + (f.alias || '<alias>') + ' --count ' + count + ' --out targets.txt --json'],
     };
   }
   const rows = await generateMany({
@@ -315,11 +322,29 @@ async function cmdGen(ctx) {
     count, hint: f.hint, log: ctx.log,
   });
   const avg = Math.round(rows.reduce((n, r) => n + r.words, 0) / rows.length);
+  let outFile = null;
+  if (out) {
+    outFile = path.isAbsolute(out) ? out : path.resolve(ctx.root, out);
+    const lines = rows.map(r => toTargetsLine({ alias: f.alias || f.name, rating: f.rating || 5, text: r.text }));
+    try {
+      atomicWrite(outFile, lines.join('\n') + '\n');
+    } catch (e) {
+      throw new AppError(CODES.CONFIG_ERROR, `cannot write --out ${outFile}: ${String(e.message || e).slice(0, 160)}`, {
+        hint: 'Use a writable path; the generated reviews are still returned in data.reviews.',
+      });
+    }
+  }
   return {
     ok: true, code: CODES.OK, exit: EXIT.OK,
-    summary: { generated: rows.length, model: s.model, avgWords: avg, bands: rows.map(r => r.band).join(','), words: rows.map(r => r.words).join(',') },
-    data: { reviews: rows, model: s.model },
-    next: ['node agent/bin/cli.js post --alias ' + (f.alias || '<alias>') + ' --rating 5 --text auto --json'],
+    summary: {
+      generated: rows.length, model: s.model, avgWords: avg,
+      styles: rows.map(r => r.style).join(','), words: rows.map(r => r.words).join(','),
+      out: outFile ? path.basename(outFile) : 'none',
+    },
+    data: { reviews: rows, model: s.model, out: outFile },
+    next: outFile
+      ? ['node agent/bin/cli.js seed --targets ' + path.basename(outFile) + ' --accounts <file> --json']
+      : ['node agent/bin/cli.js gen --alias ' + (f.alias || '<alias>') + ' --count 1 --out targets.txt --json'],
   };
 }
 
@@ -690,6 +715,17 @@ async function cmdPost(ctx) {
 
 async function cmdBatch(ctx) {
   const f = ctx.args.flags;
+  // Generating content in the posting loop makes a batch hostage to a single
+  // 10-50s LLM call (or one provider outage). Anything above 3 jobs must come
+  // from a pre-generated targets file so a human can review it first.
+  if (!f.dryRun && /^auto$/i.test(String(f.text == null ? '' : f.text).trim())) {
+    const limit = f.all ? Number.MAX_SAFE_INTEGER : Number(f.limit || ctx.cfg.limits.default);
+    if (limit > 3) {
+      throw new AppError(CODES.USAGE_ERROR, `batch --text auto is capped at --limit 3 (got ${limit})`, {
+        hint: 'Pre-generate the text, then run the batch from the file: node agent/bin/cli.js gen --alias <A> --count N --out targets.txt --json && node agent/bin/cli.js batch --targets targets.txt --accounts <file> --json',
+      });
+    }
+  }
   if (!f.dryRun) {
     const paused = await guardOneShot(ctx);
     if (paused) {

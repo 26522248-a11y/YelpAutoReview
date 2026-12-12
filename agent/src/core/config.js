@@ -92,9 +92,10 @@ const DEFAULTS = {
     targetDefaultH: [24, 48],
     allowCrossMetro: true,
   },
-  // Review generation (`gen`, `--text auto`). Length is bimodal on purpose:
-  // 30% long / 70% short (3:7). The API key never lives here; it is read from
-  // the env var named by apiKeyEnv.
+  // Review generation (`gen`, `--text auto`). Style is a weighted mixture of
+  // four natural personas (`styles.<name>.weight`); a single rigid template is
+  // itself a fingerprint. The API key is read from the env var named by
+  // apiKeyEnv, never from this file.
   gen: {
     enabled: true,
     baseUrl: null,        // null -> built-in OpenCode inference gateway
@@ -103,12 +104,15 @@ const DEFAULTS = {
     temperature: 1.05,
     maxTokens: 2400,
     timeoutMs: 60000,
-    minWords: 80,
+    minWords: 25,         // global outer guard; each style has its own range
     maxWords: 400,
-    longRatio: 0.3,
-    longRange: [200, 400],
-    shortRange: [80, 170],
     maxAttempts: 3,
+    styles: {
+      quick: { weight: 25, minWords: 25, maxWords: 75, minSentences: 2, maxSentences: 3, maxExclaim: 0, requireDetail: false },
+      standard: { weight: 45, minWords: 75, maxWords: 160, minSentences: 4, maxSentences: 7, maxExclaim: 0, requireDetail: false },
+      detailed: { weight: 20, minWords: 160, maxWords: 320, minSentences: 5, maxSentences: 10, maxExclaim: 0, requireDetail: true },
+      enthusiastic: { weight: 10, minWords: 40, maxWords: 130, minSentences: 2, maxSentences: 6, maxExclaim: 2, requireDetail: false },
+    },
   },
   adapters: {
     yelpHost: 'www.yelp.com',
@@ -167,9 +171,13 @@ const D = {
   nums: { type: 'array:number' },
 };
 
+const GEN_STYLE = {
+  weight: D.num, minWords: D.num, maxWords: D.num,
+  minSentences: D.num, maxSentences: D.num, maxExclaim: D.num, requireDetail: D.bool,
+};
+
 const SCHEMA = {
-  dataDir: D.str,
-  proxiesFile: D.strNull,
+  dataDir: D.str,  proxiesFile: D.strNull,
   offline: D.bool,
   limits: { default: D.num, reconMax: D.num },
   timeouts: {
@@ -213,8 +221,10 @@ const SCHEMA = {
   gen: {
     enabled: D.bool, baseUrl: D.strNull, model: D.str, apiKeyEnv: D.str,
     temperature: D.num, maxTokens: D.num, timeoutMs: D.num,
-    minWords: D.num, maxWords: D.num, longRatio: D.num,
-    longRange: D.nums, shortRange: D.nums, maxAttempts: D.num,
+    minWords: D.num, maxWords: D.num, maxAttempts: D.num,
+    styles: {
+      quick: GEN_STYLE, standard: GEN_STYLE, detailed: GEN_STYLE, enthusiastic: GEN_STYLE,
+    },
   },
 
   adapters: {
@@ -410,10 +420,13 @@ function validate(cfg) {
   if (!['impit', 'http', 'browser'].includes(String(cfg.adapters.actionTransport))) errors.push('adapters.actionTransport must be impit|http|browser');
   if (cfg.gen) {
     if (!(Number(cfg.gen.minWords) < Number(cfg.gen.maxWords))) errors.push('gen.minWords must be < gen.maxWords');
-    if (!(Number(cfg.gen.longRatio) >= 0 && Number(cfg.gen.longRatio) <= 1)) errors.push('gen.longRatio must be 0..1 (0.3 = 30% long)');
-    for (const k of ['longRange', 'shortRange']) {
-      const r = cfg.gen[k];
-      if (!Array.isArray(r) || r.length !== 2 || !(Number(r[0]) < Number(r[1]))) errors.push(`gen.${k} must be [min, max] with min < max`);
+    const styles = (cfg.gen && cfg.gen.styles) || {};
+    for (const [name, st] of Object.entries(styles)) {
+      if (!st) continue;
+      if (!(Number(st.minWords) < Number(st.maxWords))) errors.push(`gen.styles.${name}.minWords must be < maxWords`);
+      if (!(Number(st.minSentences) <= Number(st.maxSentences))) errors.push(`gen.styles.${name}.minSentences must be <= maxSentences`);
+      if (!(Number(st.weight) >= 0)) errors.push(`gen.styles.${name}.weight must be >= 0`);
+      if (!(Number(st.maxExclaim) >= 0)) errors.push(`gen.styles.${name}.maxExclaim must be >= 0`);
     }
   }
   return errors;

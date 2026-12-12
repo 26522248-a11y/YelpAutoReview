@@ -3,17 +3,58 @@
 //
 // The LLM is a dependency of the *content* only: it runs before seeding, so a
 // failed generation aborts with a config error and never touches Chrome, the
-// proxy pool or Yelp. Prompt/validation live here so every entry point (`gen`,
-// `post --text auto`, `batch --text auto`) enforces the same rules.
+// proxy pool or Yelp. `gen --out` writes a targets file that `seed`/`batch`
+// consume later, which keeps the 10-50s LLM round-trip out of the posting path.
 //
-// Length policy is deliberately bimodal: 30% long (200-400 words) and 70%
-// short (80-170 words). A flat uniform draw would produce a wall of similar
-// sizes, which is itself a fingerprint.
+// Style policy is deliberately a mixture, not one template: a wall of 300-word
+// reviews with exactly one downside and one `$` price is a statistical
+// fingerprint. Four personas are drawn with configurable weights and each one
+// has its own length/sentence/punctuation contract.
 
 const crypto = require('crypto');
 const { AppError, CODES } = require('./errors');
 
 const SESSION = crypto.randomUUID();
+
+// ---- styles ---------------------------------------------------------------
+
+// weight is a relative share (percent-ish; normalized at pick time).
+const STYLES = {
+  quick: {
+    weight: 25,
+    minWords: 25, maxWords: 75,
+    minSentences: 2, maxSentences: 3,
+    maxExclaim: 0,
+    requireDetail: false,
+    desc: 'a busy customer: short, blunt, kind. No downside needed, no price/hour required.',
+  },
+  standard: {
+    weight: 45,
+    minWords: 75, maxWords: 160,
+    minSentences: 4, maxSentences: 7,
+    maxExclaim: 0,
+    requireDetail: false,
+    desc: 'an ordinary visit: 1-2 concrete details, usually positive, sometimes one small nitpick.',
+  },
+  detailed: {
+    weight: 20,
+    minWords: 160, maxWords: 320,
+    minSentences: 5, maxSentences: 10,
+    maxExclaim: 0,
+    requireDetail: true,
+    desc: 'a full walkthrough: context, sequence of events, a concrete detail (day, wait, price or after-effect).',
+  },
+  enthusiastic: {
+    weight: 10,
+    minWords: 40, maxWords: 130,
+    minSentences: 2, maxSentences: 6,
+    maxExclaim: 2,
+    requireDetail: false,
+    desc: 'genuinely excited: warm voice, at most two exclamation marks, never ALL CAPS.',
+  },
+};
+
+const STYLE_NAMES = Object.keys(STYLES);
 
 const DEFAULTS = {
   enabled: true,
@@ -23,34 +64,54 @@ const DEFAULTS = {
   temperature: 1.05,
   maxTokens: 2400,
   timeoutMs: 60000,
-  minWords: 80,
+  minWords: 25,
   maxWords: 400,
-  longRatio: 0.3,          // 3:7 long:short (30% long, 70% short)
-  longRange: [200, 400],
-  shortRange: [80, 170],
+  styles: STYLES,
   maxAttempts: 3,
 };
 
 const KEY_ENVS = ['LLM_API_KEY', 'OPENCODE_API_KEY', 'VENICE_API_KEY'];
 
-const SYS = `You write Yelp reviews that read like a real customer, never like a marketer or an AI.
-Rules:
+const BASE_RULES = `You write Yelp reviews that read like a real customer, never like a marketer or an AI.
 - First person, past tense, casual American English.
-- Use contractions. Vary sentence length; some very short sentences are good.
-- At least three concrete details: day/time, wait, staff action, tool/product, price, parking, or after-effect.
-- Include one small neutral note or minor downside. Never fake enthusiasm.
+- Use contractions. Vary sentence length.
 - Never start with "I recently", "I had the pleasure", "Amazing", "Stopped in", "Stopped by", "Highly recommend", or the business name.
-- No emoji, no exclamation marks, no bullet lists, no headings, no markdown.
+- No emoji, no bullet lists, no headings, no markdown, no ALL CAPS.
 - Do not mention that you are writing a review.
-- Stay inside the requested word range. Count the words before answering.
-Return strict JSON: {"reviews":["...","..."]} and nothing else.`;
+- Stay inside the requested word range. Count the words before answering.`;
+
+const STYLE_RULES = {
+  quick: `Style: quick. 2-3 short sentences, 25-75 words. Say what you came for and whether it was good.
+Do not invent a downside and do not force a price or a time of day. One exclamation mark is not needed.`,
+  standard: `Style: standard. 4-7 sentences, 75-160 words. One or two concrete details (wait, price, staff action, result).
+Most of the time it is a straight positive review; roughly a third of the time add one small honest nitpick.`,
+  detailed: `Style: detailed. 5-10 sentences, 160-320 words. Tell the story of the visit with context (why you went, what happened, how it ended).
+Include at least one concrete detail: a day, a wait, a price, or an after-effect.`,
+  enthusiastic: `Style: enthusiastic. 2-6 sentences, 40-130 words. Warm, genuinely pleased tone.
+You may use at most two exclamation marks in the whole review, and never more than one in a row.`,
+};
+
+function sysFor(styleName) {
+  return `${BASE_RULES}\n${STYLE_RULES[styleName] || STYLE_RULES.standard}\nReturn strict JSON: {"reviews":["...","..."]} and nothing else.`;
+}
+
+// Legacy export kept for callers/tests that still import SYS.
+const SYS = sysFor('standard');
 
 // ---- text helpers ----------------------------------------------------------
 
 const words = t => String(t || '').trim().split(/\s+/).filter(Boolean);
 const wordCount = t => words(t).length;
 const sentences = t => (String(t || '').match(/[.!?](\s|$)/g) || []).length;
+const exclaims = t => (String(t || '').match(/!/g) || []).length;
 const firstWords = (t, n = 6) => words(t).slice(0, n).join(' ').toLowerCase();
+const hasEmoji = t => /[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/u.test(String(t || ''));
+const isShouty = t => {
+  const letters = String(t || '').replace(/[^A-Za-z]/g, '');
+  if (letters.length < 20) return false;
+  const upper = String(t || '').replace(/[^A-Z]/g, '').length;
+  return upper / letters.length > 0.6;
+};
 
 function grams(t, n = 3) {
   const s = ' ' + String(t || '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim() + ' ';
@@ -108,8 +169,9 @@ function clean(s) {
   let t = String(s || '').replace(/\s+/g, ' ').trim();
   t = t.replace(/^["'`]+|["'`]+$/g, '').trim();
   t = t.replace(/^Review:\s*/i, '');
-  t = t.replace(/!+/g, '.');
-  t = t.replace(/\s+([.,;:])/g, '$1');
+  // Keep single exclamation marks; collapse spammy runs to one.
+  t = t.replace(/!{2,}/g, '!');
+  t = t.replace(/\s+([.,;:!?])/g, '$1');
   if (t && !/[.!?]$/.test(t)) t += '.';
   return t;
 }
@@ -123,51 +185,102 @@ function num(v, fallback) {
 
 // ---- policy ---------------------------------------------------------------
 
+function normStyle(name, over) {
+  const base = STYLES[name] || STYLES.standard;
+  const o = (over && typeof over === 'object') ? over : {};
+  const minWords = Math.max(1, num(o.minWords, base.minWords));
+  const maxWords = Math.max(minWords + 1, num(o.maxWords, base.maxWords));
+  return {
+    name: STYLES[name] ? name : 'standard',
+    weight: Math.max(0, num(o.weight, base.weight)),
+    minWords,
+    maxWords,
+    minSentences: Math.max(1, num(o.minSentences, base.minSentences)),
+    maxSentences: Math.max(1, num(o.maxSentences, base.maxSentences)),
+    maxExclaim: Math.max(0, num(o.maxExclaim, base.maxExclaim)),
+    requireDetail: o.requireDetail === undefined ? base.requireDetail : !!o.requireDetail,
+    desc: base.desc,
+  };
+}
+
 function settings(cfg) {
   const g = (cfg && cfg.gen && typeof cfg.gen === 'object') ? cfg.gen : {};
   const out = { ...DEFAULTS };
-  for (const [k, v] of Object.entries(g)) if (v !== undefined && v !== null) out[k] = v;
-  const pair = (v, fallback) => (Array.isArray(v) && v.length === 2 && Number.isFinite(Number(v[0])) && Number.isFinite(Number(v[1]))
-    ? [Math.min(Number(v[0]), Number(v[1])), Math.max(Number(v[0]), Number(v[1]))]
-    : fallback);
-  out.longRange = pair(g.longRange, DEFAULTS.longRange);
-  out.shortRange = pair(g.shortRange, DEFAULTS.shortRange);
-  out.minWords = num(g.minWords, DEFAULTS.minWords);
-  out.maxWords = num(g.maxWords, DEFAULTS.maxWords);
-  out.longRatio = Math.max(0, Math.min(1, num(g.longRatio, DEFAULTS.longRatio)));
+  for (const [k, v] of Object.entries(g)) {
+    if (k === 'styles' || v === undefined || v === null) continue;
+    out[k] = v;
+  }
+  out.minWords = Math.max(1, num(g.minWords, DEFAULTS.minWords));
+  out.maxWords = Math.max(out.minWords + 1, num(g.maxWords, DEFAULTS.maxWords));
   out.maxAttempts = Math.max(1, num(g.maxAttempts, DEFAULTS.maxAttempts));
+  out.styles = {};
+  const over = (g.styles && typeof g.styles === 'object') ? g.styles : {};
+  for (const name of STYLE_NAMES) out.styles[name] = normStyle(name, over[name]);
   return out;
 }
 
-// 7:3 by default: most reviews long, the rest short. Exposed so tests (and the
-// dry-run summary) can reason about the mix without calling the LLM.
-function pickBand(cfg, rng = Math.random) {
+// Deterministic weighted draw. Used both by generateOne (seeded) and by
+// `gen --dry-run` so the operator can inspect the mix without calling the LLM.
+function pickStyle(cfg, rng = Math.random) {
   const s = settings(cfg);
-  const long = rng() < s.longRatio;
-  const [min, max] = long ? s.longRange : s.shortRange;
-  return { band: long ? 'long' : 'short', min, max };
+  const list = STYLE_NAMES.map(name => ({ ...s.styles[name], name }));
+  const total = list.reduce((n, st) => n + Math.max(0, st.weight), 0);
+  if (!(total > 0)) return { ...s.styles.standard };
+  let r = Math.max(0, Math.min(1, Number(rng()) || 0)) * total;
+  for (const st of list) {
+    r -= Math.max(0, st.weight);
+    if (r <= 0) return { ...st };
+  }
+  return { ...list[list.length - 1] };
 }
 
+function styleForSeed(cfg, seed) {
+  const h = crypto.createHash('sha1').update(String(seed)).digest();
+  const r = h.readUInt32BE(0) / 0x100000000;
+  return pickStyle(cfg, () => r);
+}
+
+// Backwards-compatible shape for callers that only knew "band".
+function pickBand(cfg, rng = Math.random) {
+  const st = pickStyle(cfg, rng);
+  return { band: st.name, style: st.name, min: st.minWords, max: st.maxWords };
+}
+
+// validate(text, { cfg, style|styleName, avoid })
+// Bounds come from the drawn style; the global min/max is only the outer guard.
 function validate(text, opts = {}) {
   const t = String(text || '').trim();
   if (!t) return { ok: false, reason: 'empty', words: 0 };
-  const wc = wordCount(t);
   const s = settings(opts.cfg);
-  const min = num(opts.minWords, s.minWords);
-  const max = num(opts.maxWords, s.maxWords);
-  if (wc < min) return { ok: false, reason: `words:${wc}<${min}`, words: wc };
-  if (wc > max) return { ok: false, reason: `words:${wc}>${max}`, words: wc };
-  if (t.length < 120) return { ok: false, reason: `chars:${t.length}<120`, words: wc };
-  if (sentences(t) < 4) return { ok: false, reason: `sentences:${sentences(t)}<4`, words: wc };
+  const style = opts.style
+    ? normStyle(opts.style.name || opts.style.band || 'standard', opts.style)
+    : normStyle(opts.styleName || 'standard', s.styles[opts.styleName || 'standard']);
+  const wc = wordCount(t);
+  // Punctuation violations are length-independent: report them first so a
+  // spammy review is never misdiagnosed as "too short".
+  const ex = exclaims(t);
+  if (/!!+/.test(t)) return { ok: false, reason: 'exclaim_spam', words: wc, style: style.name };
+  if (ex > style.maxExclaim) return { ok: false, reason: `exclaim:${ex}>${style.maxExclaim}`, words: wc, style: style.name };
+  const min = Math.max(1, num(opts.minWords, style.minWords));
+  const max = Math.max(min + 1, num(opts.maxWords, style.maxWords));
+  if (wc < min) return { ok: false, reason: `words:${wc}<${min}`, words: wc, style: style.name };
+  if (wc > max) return { ok: false, reason: `words:${wc}>${max}`, words: wc, style: style.name };
+  if (t.length < 60) return { ok: false, reason: `chars:${t.length}<60`, words: wc, style: style.name };
+  const sc = sentences(t);
+  if (sc < style.minSentences || sc > style.maxSentences) {
+    return { ok: false, reason: `sentences:${sc}!${style.minSentences}-${style.maxSentences}`, words: wc, style: style.name };
+  }
+  if (hasEmoji(t)) return { ok: false, reason: 'emoji', words: wc, style: style.name };
+  if (isShouty(t)) return { ok: false, reason: 'all_caps', words: wc, style: style.name };
   const banned = BANNED_OPEN.find(re => re.test(t));
-  if (banned) return { ok: false, reason: `opening:${banned}`, words: wc };
-  if (!DETAIL.test(t)) return { ok: false, reason: 'no_detail', words: wc };
+  if (banned) return { ok: false, reason: `opening:${banned}`, words: wc, style: style.name };
+  if (style.requireDetail && !DETAIL.test(t)) return { ok: false, reason: 'no_detail', words: wc, style: style.name };
   const cliches = CLICHE.filter(re => re.test(t)).length;
-  if (cliches >= 2) return { ok: false, reason: `cliche:${cliches}`, words: wc };
+  if (cliches >= 2) return { ok: false, reason: `cliche:${cliches}`, words: wc, style: style.name };
   const avoid = Array.isArray(opts.avoid) ? opts.avoid : [];
-  if (avoid.some(x => firstWords(x, 6) === firstWords(t, 6))) return { ok: false, reason: 'same_opening', words: wc };
-  if (avoid.some(x => similarity(x, t) >= 0.40)) return { ok: false, reason: 'similar_text', words: wc };
-  return { ok: true, words: wc };
+  if (avoid.some(x => firstWords(x, 6) === firstWords(t, 6))) return { ok: false, reason: 'same_opening', words: wc, style: style.name };
+  if (avoid.some(x => similarity(x, t) >= 0.40)) return { ok: false, reason: 'similar_text', words: wc, style: style.name };
+  return { ok: true, words: wc, style: style.name };
 }
 
 // ---- transport ------------------------------------------------------------
@@ -181,14 +294,16 @@ function resolveKey(s) {
   return { key: null, env: null };
 }
 
-function buildPrompt({ band, count, name, alias, rating, hint, avoid, rng = Math.random }) {
+function buildPrompt({ style, count, name, alias, rating, hint, avoid, rng = Math.random }) {
+  const st = style && style.name ? style : normStyle('standard', style);
   const angle = pick(ANGLES, rng);
   const detail = pick(DETAILS, rng);
   return [
     `Business: ${name || alias}${alias && name ? ` (${String(alias).replace(/-/g, ' ')})` : ''}.`,
     `Rating: ${rating || 5}/5. Write ${count} different reviews.`,
-    `Length: each review must be between ${band.min} and ${band.max} words (${band.band} review).`,
-    `Angle: ${angle}. Each review must include a concrete detail about ${detail}.`,
+    `Length: each review must be between ${st.minWords} and ${st.maxWords} words, ${st.minSentences}-${st.maxSentences} sentences (${st.name} style).`,
+    `Angle: ${angle}.`,
+    st.requireDetail ? `Each review must include a concrete detail about ${detail}.` : `If it fits naturally, mention something concrete such as ${detail}.`,
     hint ? `Notes: ${hint}.` : '',
     avoid && avoid.length
       ? 'Do not reuse these existing reviews, their opening words, or their sequence of details:\n- ' + avoid.slice(-8).map(x => String(x).slice(0, 200)).join('\n- ')
@@ -213,10 +328,12 @@ function parseReviews(txt) {
   return body ? [body] : [];
 }
 
-// One round-trip. Retries on 408/429/5xx and on transport errors.
-async function call({ s, key, prompt, count, fetchImpl, log }) {
+// One round-trip. Retries on 408/429/5xx and on transport errors. A failure is
+// LLM_ERROR (not NO_TEXT): "the provider is down" and "the model wrote nothing
+// usable" need different operator actions.
+async function call({ s, key, prompt, count, styleName, fetchImpl, log }) {
   const doFetch = fetchImpl || globalThis.fetch;
-  if (typeof doFetch !== 'function') throw new AppError(CODES.CONFIG_ERROR, 'fetch is unavailable (Node 18+)');
+  if (typeof doFetch !== 'function') throw new AppError(CODES.LLM_ERROR, 'fetch is unavailable (Node 18+)');
   let lastErr = null;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
@@ -232,7 +349,7 @@ async function call({ s, key, prompt, count, fetchImpl, log }) {
           temperature: Number(s.temperature),
           top_p: 0.95,
           max_tokens: Math.min(8000, Number(s.maxTokens) + Number(count || 1) * 600),
-          messages: [{ role: 'system', content: SYS }, { role: 'user', content: prompt }],
+          messages: [{ role: 'system', content: sysFor(styleName || 'standard') }, { role: 'user', content: prompt }],
         }),
         signal: AbortSignal.timeout(Number(s.timeoutMs) || DEFAULTS.timeoutMs),
       });
@@ -242,7 +359,7 @@ async function call({ s, key, prompt, count, fetchImpl, log }) {
         throw e;
       }
       const json = await res.json().catch(() => ({}));
-      if (!res.ok) throw new AppError(CODES.CONFIG_ERROR, `llm ${res.status}: ${JSON.stringify(json).slice(0, 200)}`, {
+      if (!res.ok) throw new AppError(CODES.LLM_ERROR, `llm ${res.status}: ${JSON.stringify(json).slice(0, 200)}`, {
         hint: 'Check gen.model / gen.baseUrl / the API key env (LLM_API_KEY).',
       });
       const content = (json.choices && json.choices[0] && json.choices[0].message && json.choices[0].message.content) || '';
@@ -254,15 +371,16 @@ async function call({ s, key, prompt, count, fetchImpl, log }) {
       if (attempt < 3) await new Promise(r => setTimeout(r, 700 * attempt));
     }
   }
-  throw new AppError(CODES.CONFIG_ERROR, `llm unreachable: ${String(lastErr && lastErr.message || lastErr).slice(0, 200)}`, {
-    hint: 'Network/SSL problem reaching gen.baseUrl; generation runs before Chrome so nothing was posted.',
+  throw new AppError(CODES.LLM_ERROR, `llm unreachable: ${String(lastErr && lastErr.message || lastErr).slice(0, 200)}`, {
+    hint: 'Network/SSL problem reaching gen.baseUrl; nothing was posted. Pre-generate with `gen --out` and run batch later.',
   });
 }
 
 // ---- public API -----------------------------------------------------------
 
-// Generate one review. Band is drawn once (7:3 long:short); attempts stay in
-// that band, and only after they all fail fall back to the global 80-400 range.
+// Generate one review. The style is drawn once (or taken from opts.style /
+// opts.seed); attempts stay inside that style, and only if every attempt misses
+// does it fall back to a candidate that still passes the global 25-400 guard.
 async function generateOne(opts = {}) {
   const s = settings(opts.cfg);
   if (s.enabled === false) throw new AppError(CODES.CONFIG_ERROR, 'gen.enabled is false; disable --text auto or enable it');
@@ -273,7 +391,9 @@ async function generateOne(opts = {}) {
     });
   }
   const rng = typeof opts.rng === 'function' ? opts.rng : Math.random;
-  const band = opts.band || pickBand(opts.cfg, rng);
+  const style = opts.style
+    ? normStyle(opts.style.name || opts.style.band || 'standard', opts.style)
+    : (opts.seed ? styleForSeed(opts.cfg, opts.seed) : pickStyle(opts.cfg, rng));
   const avoid = (opts.avoid || []).slice();
   const started = Date.now();
   let relaxed = null;
@@ -282,24 +402,32 @@ async function generateOne(opts = {}) {
   for (let i = 0; i < s.maxAttempts; i++) {
     attempts++;
     const prompt = buildPrompt({
-      band, count: 2, name: opts.name, alias: opts.alias, rating: opts.rating,
+      style, count: 2, name: opts.name, alias: opts.alias, rating: opts.rating,
       hint: opts.hint || opts.notes || '', avoid, rng,
     });
-    const got = await call({ s, key: keyInfo.key, prompt, count: 2, fetchImpl: opts.fetch, log: opts.log });
+    const got = await call({
+      s, key: keyInfo.key, prompt, count: 2, styleName: style.name,
+      fetchImpl: opts.fetch, log: opts.log,
+    });
     for (const t of got) {
-      const v = validate(t, { cfg: opts.cfg, minWords: s.minWords, maxWords: s.maxWords, avoid });
+      const v = validate(t, { cfg: opts.cfg, style, avoid });
       if (!v.ok) continue;
-      if (v.words >= band.min && v.words <= band.max) {
-        return { text: t, words: v.words, band: band.band, model: s.model, keyEnv: keyInfo.env, attempts, ms: Date.now() - started };
-      }
-      if (!relaxed) relaxed = { text: t, words: v.words };
+      return { text: t, words: v.words, style: style.name, band: style.name, model: s.model, keyEnv: keyInfo.env, attempts, ms: Date.now() - started };
+    }
+    for (const t of got) {
+      const v = validate(t, {
+        cfg: opts.cfg,
+        style: { name: 'standard', minWords: s.minWords, maxWords: s.maxWords, minSentences: 2, maxSentences: 10, maxExclaim: 2, requireDetail: false },
+        avoid,
+      });
+      if (v.ok) { relaxed = { text: t, words: v.words }; break; }
     }
   }
   if (relaxed) {
-    return { text: relaxed.text, words: relaxed.words, band: 'off', model: s.model, keyEnv: keyInfo.env, attempts, ms: Date.now() - started };
+    return { text: relaxed.text, words: relaxed.words, style: 'off', band: 'off', model: s.model, keyEnv: keyInfo.env, attempts, ms: Date.now() - started };
   }
-  throw new AppError(CODES.NO_TEXT, `llm produced no acceptable review in ${attempts} attempt(s)`, {
-    hint: `Widen gen.${band.band}Range (${band.min}-${band.max} words) or raise gen.maxAttempts.`,
+  throw new AppError(CODES.NO_TEXT, `llm produced no acceptable ${style.name} review in ${attempts} attempt(s)`, {
+    hint: `Loosen gen.styles.${style.name} (${style.minWords}-${style.maxWords} words) or raise gen.maxAttempts; or pre-generate with gen --out.`,
   });
 }
 
@@ -307,14 +435,28 @@ async function generateMany(opts = {}) {
   const n = Math.max(1, Number(opts.count || 1));
   const out = [];
   const rng = typeof opts.rng === 'function' ? opts.rng : Math.random;
+  const base = opts.seed != null ? String(opts.seed) : (opts.alias ? String(opts.alias) : 'gen');
   for (let i = 0; i < n; i++) {
-    const r = await generateOne({ ...opts, rng, avoid: [...(opts.avoid || []), ...out.map(x => x.text)] });
+    const r = await generateOne({
+      ...opts,
+      rng,
+      // Deterministic per (alias, index): the same batch replays identically,
+      // while every review still draws its own style from the mixture.
+      seed: opts.style ? undefined : `${base}:${i}`,
+      avoid: [...(opts.avoid || []), ...out.map(x => x.text)],
+    });
     out.push(r);
   }
   return out;
 }
 
+// targets.txt line: alias|need|rating|text  (one line per generated review)
+function toTargetsLine({ alias, rating, text }) {
+  const safe = String(text || '').replace(/[\r\n]+/g, ' ').trim();
+  return `${alias}|1|${Number(rating) || 5}|${safe}`;
+}
+
 module.exports = {
-  DEFAULTS, SYS, generateOne, generateMany, pickBand, validate, buildPrompt,
-  settings, resolveKey, clean, wordCount, similarity, parseReviews,
+  DEFAULTS, STYLES, STYLE_NAMES, SYS, generateOne, generateMany, pickStyle, pickBand, styleForSeed,
+  validate, buildPrompt, settings, resolveKey, clean, wordCount, similarity, parseReviews, toTargetsLine, sysFor,
 };

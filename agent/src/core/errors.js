@@ -41,6 +41,7 @@ const CODES = Object.freeze({
   PAGE_LOAD_INCOMPLETE: 'PAGE_LOAD_INCOMPLETE',
   TARGET_NOT_ENRICHED: 'TARGET_NOT_ENRICHED',
   ACCOUNT_GEO_UNPINNED: 'ACCOUNT_GEO_UNPINNED',
+  LLM_ERROR: 'LLM_ERROR',
   UNKNOWN_ERROR: 'UNKNOWN_ERROR',
 });
 
@@ -59,7 +60,7 @@ const PERMANENT = new Set([
   CODES.SCHEMA_DRIFT, CODES.RESPONSE_TOO_LARGE, CODES.ACCOUNT_BANNED, CODES.AUTH_INVALID,
   CODES.VALIDATION_FAILED, CODES.CONFIG_ERROR, CODES.USAGE_ERROR, CODES.TARGET_CONDITION_NOT_MET,
   CODES.NEEDS_EMAIL, CODES.TARGET_NOT_ENRICHED, CODES.ACCOUNT_GEO_UNPINNED,
-  CODES.PINNED_PROXY_DEAD,
+  CODES.PINNED_PROXY_DEAD, CODES.LLM_ERROR,
 ]);
 
 class AppError extends Error {
@@ -161,6 +162,10 @@ function hintFor(code, outcome) {
       return 'Sessions expired. Re-auth accounts (login farm) or mark them, then: node agent/bin/cli.js retry-dead --state DEAD --json';
     case CODES.RATE_LIMITED:
       return 'Back off and rotate IP: wait, then run with --rate 0.3 --limit 3 --json';
+    case CODES.LLM_ERROR:
+      return 'Review generator could not reach the LLM. Pre-generate content with: node agent/bin/cli.js gen --alias <A> --count N --out targets.txt --json, then seed/batch from that file.';
+    case CODES.NO_TEXT:
+      return 'The generator produced nothing usable. Pre-generate with: node agent/bin/cli.js gen --alias <A> --count N --out targets.txt --json (inspect the text before posting).';
     case CODES.LINK_ROTATE_RETRY:
       return 'Magic link hit a dirty exit; the item is parked on the link retry backoff. No action needed unless it repeats after recon.linkMaxAttempts.';
     case CODES.TIMEOUT:

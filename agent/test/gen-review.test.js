@@ -3,15 +3,18 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('path');
+const fs = require('fs');
 
-const { tmpDir, TEXT } = require('./helpers');
+const { tmpDir, TEXT, runCli } = require('./helpers');
 const { Bridge } = require('../src/state/bridge');
 const { load: loadConfig, validateConfigFile } = require('../src/core/config');
 const { parse, usageText } = require('../src/cli/args');
 const { AppError, CODES } = require('../src/core/errors');
 const {
-  pickBand, validate, generateOne, generateMany, settings, wordCount, parseReviews, clean,
+  pickStyle, pickBand, validate, generateOne, generateMany, settings, wordCount,
+  parseReviews, clean, toTargetsLine, STYLE_NAMES,
 } = require('../src/core/genReview');
+const { parseTargetsFile } = require('../src/state/seed');
 
 const FILLER = [
   [
@@ -31,10 +34,9 @@ const FILLER = [
   ],
 ];
 
-// Deterministic body of roughly `n` words with a concrete detail and >= 4
-// sentences, so validation (not luck) is what the assertions measure. `v`
-// selects a different vocabulary so two bodies are genuinely dissimilar.
-function makeReview(n, v = 0) {
+// Deterministic body of roughly `n` words. `v` selects a different vocabulary so
+// two bodies are genuinely dissimilar; `sentences` pads to the wanted count.
+function makeReview(n, v = 0, opts = {}) {
   const vocab = FILLER[v % FILLER.length];
   const openers = [
     ['She', 'started', 'on', 'my', 'left', 'hand', 'and', 'did', 'not', 'rush', 'it.'],
@@ -43,14 +45,19 @@ function makeReview(n, v = 0) {
   ];
   const out = openers[v % openers.length].slice();
   let i = 0;
+  const padEvery = Math.max(6, Math.floor(n / 4));
   while (out.length < n - 14) {
-    if (i && i % 17 === 0) out.push('I', 'noticed', 'the', 'station', 'was', 'wiped', 'down.');
+    if (i && i % padEvery === 0) out.push('I', 'noticed', 'the', 'station', 'was', 'wiped', 'down.');
     out.push(vocab[i % vocab.length]);
     i++;
   }
-  out.push('Total', 'was', '$65', 'before', 'tip', 'on', 'a', 'Saturday', 'with', 'about', 'forty', 'minutes', 'wait', 'overall.');
+  if (opts.detail !== false) {
+    out.push('Total', 'was', '$65', 'before', 'tip', 'on', 'a', 'Saturday', 'with', 'about', 'forty', 'minutes', 'wait', 'overall.');
+  } else {
+    out.push('Everything', 'felt', 'clean', 'and', 'nobody', 'rushed', 'me', 'out', 'the', 'door', 'afterwards', 'either', 'at', 'all.');
+  }
   const t = out.join(' ').replace(/\s+([.,])/g, '$1').replace(/^./, c => c.toUpperCase());
-  return t;
+  return opts.exclaim ? t.replace(/\.$/, '!') : t;
 }
 
 function llmResponse(texts, status = 200) {
@@ -61,10 +68,10 @@ function llmResponse(texts, status = 200) {
   };
 }
 
-// Simple deterministic rng so a 7:3 (here 3:7) split can be asserted exactly.
+// Deterministic rng (mid-bucket) so a weighted split can be asserted exactly.
 function rampRng(n = 1000) {
   let i = 0;
-  return () => (i++ % n) / n;
+  return () => ((i++ % n) + 0.5) / n;
 }
 
 let savedKey;
@@ -73,93 +80,124 @@ test.after(() => {
   if (savedKey === undefined) delete process.env.LLM_API_KEY; else process.env.LLM_API_KEY = savedKey;
 });
 
-test('gen band split is 30% long / 70% short inside 80-400 words', () => {
+test('gen style mix matches the configured weights (25/45/20/10)', () => {
   const rng = rampRng(1000);
-  const bands = Array.from({ length: 1000 }, () => pickBand({}, rng));
-  const long = bands.filter(b => b.band === 'long');
-  assert.equal(long.length, 300, '30% of draws must be long');
-  assert.equal(bands.length - long.length, 700);
-  for (const b of bands) {
-    if (b.band === 'long') assert.deepEqual([b.min, b.max], [200, 400]);
-    else assert.deepEqual([b.min, b.max], [80, 170]);
-  }
+  const draws = Array.from({ length: 1000 }, () => pickStyle({}, rng));
+  const counts = draws.reduce((m, d) => { m[d.name] = (m[d.name] || 0) + 1; return m; }, {});
+  assert.deepEqual(Object.keys(counts).sort(), [...STYLE_NAMES].sort());
+  assert.equal(counts.quick, 250);
+  assert.equal(counts.standard, 450);
+  assert.equal(counts.detailed, 200);
+  assert.equal(counts.enthusiastic, 100);
   const s = settings({});
-  assert.equal(s.minWords, 80);
+  assert.equal(s.minWords, 25);
   assert.equal(s.maxWords, 400);
+  assert.deepEqual([s.styles.quick.minWords, s.styles.quick.maxWords], [25, 75]);
+  assert.deepEqual([s.styles.detailed.minWords, s.styles.detailed.maxWords], [160, 320]);
+  assert.deepEqual([s.styles.enthusiastic.minWords, s.styles.enthusiastic.maxWords], [40, 130]);
+  assert.equal(s.styles.enthusiastic.maxExclaim, 2);
+  assert.equal(s.styles.detailed.requireDetail, true);
 });
 
-test('gen settings let config override the ranges but keep them inside the schema', () => {
-  const s = settings({ gen: { longRatio: 0.5, longRange: [250, 390], shortRange: [90, 150], maxWords: 390 } });
-  assert.equal(s.longRatio, 0.5);
-  assert.deepEqual(s.longRange, [250, 390]);
-  assert.deepEqual(s.shortRange, [90, 150]);
-  const errors = validateConfigFile({ agent: { gen: { longRatio: 0.3 } } });
-  assert.deepEqual(errors, []);
-  assert.ok(validateConfigFile({ agent: { gen: { bogus: 1 } } }).some(e => /gen\.bogus/.test(e)));
+test('gen style weights are configurable and validated', () => {
+  const s = settings({ gen: { styles: { quick: { weight: 100 }, standard: { weight: 0 } } } });
+  assert.equal(s.styles.quick.weight, 100);
+  assert.equal(s.styles.standard.weight, 0);
+  assert.equal(s.styles.detailed.weight, 20, 'untouched styles keep their default weight');
+  assert.deepEqual(validateConfigFile({ agent: { gen: { styles: { quick: { weight: 5 } } } } }), []);
+  assert.ok(validateConfigFile({ agent: { gen: { styles: { quick: { bogus: 1 } } } } }).some(e => /gen\.styles\.quick\.bogus/.test(e)));
 });
 
-test('gen validate rejects short, cliche-stacked and detail-free text', () => {
-  assert.equal(validate(makeReview(120)).ok, true, 'well-formed 120-word review must pass');
-  const short = validate('Fine. It was fine. Nothing else to say.');
-  assert.equal(short.ok, false);
-  const noDetail = validate(makeReview(120).replace(/\$65|Saturday|forty minutes/g, 'it'));
+test('gen quick style passes without a downside, price or time detail', () => {
+  const text = 'Got a gel set on my lunch break today. They were fast, the shape held up for two weeks, and I was back at my desk with time to spare.';
+  const v = validate(text, { styleName: 'quick' });
+  assert.equal(v.ok, true, JSON.stringify(v));
+  assert.equal(wordCount(text) < 75, true);
+  // detailed requires the concrete detail
+  const noDetail = validate(makeReview(200, 0, { detail: false }), { styleName: 'detailed' });
   assert.equal(noDetail.ok, false);
   assert.equal(noDetail.reason, 'no_detail');
-  const stacked = validate(makeReview(120) + ' Amazing service, perfect staff, highly recommend.');
-  assert.equal(stacked.ok, false);
+  // standard does not require it
+  assert.equal(validate(makeReview(120, 0, { detail: false }), { styleName: 'standard' }).ok, true);
 });
 
-test('gen generateOne accepts the first review that lands inside the drawn band', async () => {
-  const text = makeReview(120);
+test('gen enthusiastic allows one exclamation but rejects spam', () => {
+  const ok = validate(makeReview(90, 0, { exclaim: true }), { styleName: 'enthusiastic' });
+  assert.equal(ok.ok, true, JSON.stringify(ok));
+  const spam = validate(makeReview(90, 0) + ' Loved it!!!', { styleName: 'enthusiastic' });
+  assert.equal(spam.ok, false);
+  assert.equal(spam.reason, 'exclaim_spam');
+  const tooMany = validate('Great! Really good! The staff were kind, the shape held up for two weeks, the price was fair and I am glad I went back again this month!', { styleName: 'enthusiastic' });
+  assert.equal(tooMany.ok, false);
+  assert.match(tooMany.reason, /^exclaim:/);
+  // quick/standard do not allow exclamation at all
+  assert.equal(validate(makeReview(50, 0, { exclaim: true }), { styleName: 'quick' }).ok, false);
+  // emoji stays banned in every style
+  assert.equal(validate(makeReview(50, 0) + ' 🙂', { styleName: 'quick' }).reason, 'emoji');
+});
+
+test('gen validate rejects short, cliche-stacked and repeated text in every style', () => {
+  assert.equal(validate('Fine. It was fine. Nothing else to say.').ok, false);
+  const stacked = validate(makeReview(120) + ' Amazing service, perfect staff, highly recommend.', { styleName: 'standard' });
+  assert.equal(stacked.ok, false);
+  const base = makeReview(120, 0);
+  const again = validate(base, { styleName: 'standard', avoid: [base] });
+  assert.equal(again.ok, false);
+  assert.ok(['same_opening', 'similar_text'].includes(again.reason), again.reason);
+});
+
+test('gen generateOne uses the drawn style and accepts the first in-range review', async () => {
+  const text = makeReview(50);
   const calls = [];
   const out = await generateOne({
     cfg: {}, alias: 'biz-x', rating: 5,
-    band: { band: 'short', min: 80, max: 170 },
+    style: { name: 'quick', minWords: 25, maxWords: 75, minSentences: 2, maxSentences: 3 },
     fetch: async (url, init) => { calls.push({ url, init }); return llmResponse([text]); },
   });
-  assert.equal(out.band, 'short');
+  assert.equal(out.style, 'quick');
   assert.equal(out.attempts, 1);
-  assert.equal(out.model, 'deepseek-v4.1-flash');
-  assert.ok(out.words >= 80 && out.words <= 170, `words=${out.words}`);
+  assert.ok(out.words >= 25 && out.words <= 75, `words=${out.words}`);
   assert.equal(calls.length, 1);
   assert.match(calls[0].url, /chat\/completions$/);
   assert.match(calls[0].init.headers.authorization, /^Bearer /);
+  const sys = JSON.parse(calls[0].init.body).messages[0].content;
+  assert.match(sys, /quick/i, 'per-style system prompt is sent');
 });
 
-test('gen generateOne retries a too-long candidate and keeps the band', async () => {
+test('gen generateOne retries an out-of-style candidate and keeps the style', async () => {
   let n = 0;
   const out = await generateOne({
     cfg: {}, alias: 'biz-x',
-    band: { band: 'short', min: 80, max: 170 },
-    fetch: async () => llmResponse(n++ === 0 ? [makeReview(320)] : [makeReview(110)]),
+    style: { name: 'quick', minWords: 25, maxWords: 75, minSentences: 2, maxSentences: 3 },
+    fetch: async () => llmResponse(n++ === 0 ? [makeReview(200)] : [makeReview(50)]),
   });
   assert.equal(out.attempts, 2);
-  assert.equal(out.band, 'short');
-  assert.ok(wordCount(out.text) <= 170);
+  assert.equal(out.style, 'quick');
+  assert.ok(wordCount(out.text) <= 75);
 });
 
-test('gen generateOne falls back to the global range instead of failing when the band keeps missing', async () => {
+test('gen generateOne falls back to the global 25-400 range instead of failing', async () => {
   const out = await generateOne({
     cfg: {}, alias: 'biz-x',
-    band: { band: 'short', min: 80, max: 170 },
-    fetch: async () => llmResponse([makeReview(300)]),
+    style: { name: 'quick', minWords: 25, maxWords: 75, minSentences: 2, maxSentences: 3 },
+    fetch: async () => llmResponse([makeReview(140)]),
   });
-  assert.equal(out.band, 'off');
-  assert.ok(out.words > 170 && out.words <= 400);
+  assert.equal(out.style, 'off');
+  assert.ok(out.words > 75 && out.words <= 400);
 });
 
-test('gen generateOne hard-fails when the LLM never returns an acceptable review', async () => {
+test('gen generateOne hard-fails with NO_TEXT when nothing is usable', async () => {
   await assert.rejects(
     generateOne({
       cfg: {}, alias: 'biz-x',
-      band: { band: 'short', min: 80, max: 170 },
+      style: { name: 'quick', minWords: 25, maxWords: 75, minSentences: 2, maxSentences: 3 },
       fetch: async () => llmResponse(['Way too short.']),
     }),
     (e) => e instanceof AppError && e.code === CODES.NO_TEXT,
   );
 });
 
-test('gen generateOne reports a missing key as a config error, not a network one', async () => {
+test('gen missing key is a config error, unreachable provider is LLM_ERROR', async () => {
   const saved = {};
   for (const k of ['LLM_API_KEY', 'OPENCODE_API_KEY', 'VENICE_API_KEY']) { saved[k] = process.env[k]; delete process.env[k]; }
   try {
@@ -170,30 +208,70 @@ test('gen generateOne reports a missing key as a config error, not a network one
   } finally {
     for (const [k, v] of Object.entries(saved)) if (v !== undefined) process.env[k] = v;
   }
+  await assert.rejects(
+    generateOne({
+      cfg: {}, alias: 'biz-x',
+      fetch: async () => { throw new Error('ECONNREFUSED'); },
+    }),
+    (e) => e instanceof AppError && e.code === CODES.LLM_ERROR,
+  );
 });
 
 test('gen generateMany batches distinct reviews and feeds them back as avoid', async () => {
-  const bodies = [makeReview(120, 0), makeReview(140, 1), makeReview(160, 2)];
+  const bodies = [makeReview(50, 0), makeReview(60, 1), makeReview(55, 2)];
   let i = 0;
   const out = await generateMany({
     cfg: {}, alias: 'biz-x', count: 2,
+    style: { name: 'quick', minWords: 25, maxWords: 75, minSentences: 2, maxSentences: 3 },
     fetch: async () => llmResponse([bodies[Math.min(i++, bodies.length - 1)]]),
   });
   assert.equal(out.length, 2);
   assert.notEqual(out[0].text, out[1].text);
 });
 
-test('gen parses fenced/prose JSON and cleans punctuation', () => {
+test('gen parses fenced/prose JSON and keeps a single exclamation mark', () => {
   assert.deepEqual(parseReviews('```json\n{"reviews":["a!","b"]}\n```'), ['a!', 'b']);
   assert.deepEqual(parseReviews('sure: {"reviews":["x?","y!"]}'), ['x?', 'y!']);
-  assert.equal(clean('  "Great!"  '), 'Great.');
+  assert.equal(clean('  "Great!"  '), 'Great!');
+  assert.equal(clean('Great!!!'), 'Great!');
+  assert.equal(clean('no period'), 'no period.');
 });
 
-test('gen command is registered and dry-run draws bands without calling the LLM', () => {
-  const parsed = parse(['gen', '--alias', 'biz-x', '--count', '2', '--dry-run', '--json']);
+test('gen --out line format round-trips through parseTargetsFile', () => {
+  const line = toTargetsLine({ alias: 'biz-x', rating: 4, text: 'Short and sweet. It worked out fine.' });
+  assert.equal(line, 'biz-x|1|4|Short and sweet. It worked out fine.');
+  const dir = tmpDir('gen-out');
+  const file = path.join(dir, 'targets.txt');
+  fs.writeFileSync(file, line + '\n' + toTargetsLine({ alias: 'biz-y', rating: 5, text: TEXT }) + '\n');
+  const parsed = parseTargetsFile(file, null, null);
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].alias, 'biz-x');
+  assert.equal(parsed[0].rating, 4);
+  assert.equal(parsed[0].texts[0].text, 'Short and sweet. It worked out fine.');
+  assert.equal(parsed[1].alias, 'biz-y');
+  assert.equal(parsed[1].texts[0].text, TEXT);
+});
+
+test('gen command exposes --out/--targets-out and dry-run draws styles without the LLM', () => {
+  const parsed = parse(['gen', '--alias', 'biz-x', '--count', '2', '--out', 'targets.txt', '--json']);
   assert.equal(parsed.cmd, 'gen');
-  assert.equal(parsed.flags.count, 2);
+  assert.equal(parsed.flags.out, 'targets.txt');
+  const alias = parse(['gen', '--alias', 'biz-x', '--targets-out', 't.txt', '--json']);
+  assert.equal(alias.flags.targetsOut, 't.txt');
   assert.match(usageText(), /gen\s+generate review text/);
+  const res = runCli(['gen', '--alias', 'biz-x', '--count', '2', '--dry-run', '--json', '--data', tmpDir('gen-dry')]);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.deepEqual(res.json.data.styles.map(s => s.name).length, 2);
+  assert.equal(res.json.summary.mode, 'dry-run');
+});
+
+test('batch refuses --text auto above 3 jobs and points at gen --out', () => {
+  const dir = tmpDir('batch-auto-guard');
+  const res = runCli(['batch', '--text', 'auto', '--limit', '10', '--offline', '--json', '--data', dir]);
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+  assert.equal(res.json.code, 'USAGE_ERROR');
+  assert.match(res.json.error.message, /capped at --limit 3/);
+  assert.match(res.json.error.hint, /gen --alias .* --out/);
 });
 
 test('seed plan applies generated per-alias text from textsByAlias', () => {
@@ -214,4 +292,10 @@ test('seed plan applies generated per-alias text from textsByAlias', () => {
     const payload = JSON.parse(bridge.db.prepare('SELECT payload_json FROM items').get().payload_json);
     assert.equal(payload.text, TEXT);
   } finally { bridge.close(); }
+});
+
+test('legacy pickBand still maps onto a style name', () => {
+  const band = pickBand({}, () => 0);
+  assert.equal(band.band, 'quick');
+  assert.deepEqual([band.min, band.max], [25, 75]);
 });
