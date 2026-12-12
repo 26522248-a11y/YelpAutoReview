@@ -14,6 +14,7 @@ const {
   pickStyle, pickBand, validate, generateOne, generateMany, settings, wordCount,
   parseReviews, clean, toTargetsLine, STYLE_NAMES,
 } = require('../src/core/genReview');
+const { genContext } = require('../src/cli/commands');
 const { parseTargetsFile } = require('../src/state/seed');
 
 const FILLER = [
@@ -176,14 +177,15 @@ test('gen generateOne retries an out-of-style candidate and keeps the style', as
   assert.ok(wordCount(out.text) <= 75);
 });
 
-test('gen generateOne falls back to the global 25-400 range instead of failing', async () => {
-  const out = await generateOne({
-    cfg: {}, alias: 'biz-x',
-    style: { name: 'quick', minWords: 25, maxWords: 75, minSentences: 2, maxSentences: 3 },
-    fetch: async () => llmResponse([makeReview(140)]),
-  });
-  assert.equal(out.style, 'off');
-  assert.ok(out.words > 75 && out.words <= 400);
+test('gen generateOne rejects an out-of-style review instead of silently downgrading', async () => {
+  await assert.rejects(
+    generateOne({
+      cfg: {}, alias: 'biz-x',
+      style: { name: 'quick', minWords: 25, maxWords: 75, minSentences: 2, maxSentences: 3 },
+      fetch: async () => llmResponse([makeReview(140)]),
+    }),
+    (e) => e instanceof AppError && e.code === CODES.NO_TEXT && !/style:'off'/.test(String(e.message)),
+  );
 });
 
 test('gen generateOne hard-fails with NO_TEXT when nothing is usable', async () => {
@@ -298,4 +300,63 @@ test('legacy pickBand still maps onto a style name', () => {
   const band = pickBand({}, () => 0);
   assert.equal(band.band, 'quick');
   assert.deepEqual([band.min, band.max], [25, 75]);
+});
+
+
+// ---------- Commit 5: prompt context / rating empathy / no style downgrade ----------
+
+test('a 2-star review gets disappointment instructions, not praise', async () => {
+  const calls = [];
+  await generateOne({
+    cfg: {}, alias: 'biz-x', rating: 2,
+    style: { name: 'standard', minWords: 75, maxWords: 160, minSentences: 4, maxSentences: 7 },
+    fetch: async (url, init) => { calls.push(init); return llmResponse([makeReview(120)]); },
+  });
+  const sys = JSON.parse(calls[0].body).messages[0].content;
+  assert.match(sys, /1-2 stars/i);
+  assert.match(sys, /disappointed/i);
+  assert.doesNotMatch(sys, /4-5 stars\. Positive/);
+});
+
+test('the prompt carries business/category/city/visit moment/persona/cross-metro/avoid', async () => {
+  const calls = [];
+  const avoid = ['an older review body that must not be repeated verbatim'];
+  await generateOne({
+    cfg: {}, alias: 'biz-x', rating: 5, name: 'Paradise Nails', category: 'Nail Salons',
+    city: 'Beaverton', timeContext: 'Sunday evening', persona: { tone: 'blunt', age: 41 },
+    isCrossMetro: true, avoid,
+    style: { name: 'standard', minWords: 75, maxWords: 160, minSentences: 4, maxSentences: 7 },
+    fetch: async (url, init) => { calls.push(init); return llmResponse([makeReview(120)]); },
+  });
+  const user = JSON.parse(calls[0].body).messages[1].content;
+  assert.match(user, /Paradise Nails/);
+  assert.match(user, /Nail Salons/);
+  assert.match(user, /Beaverton/);
+  assert.match(user, /Sunday evening/);
+  assert.match(user, /persona/i);
+  assert.match(user, /out of town/i);
+  assert.match(user, /older review body/);
+});
+
+test('genContext samples a visit from real hours and pulls account persona/history', () => {
+  const dir = tmpDir('gen-context');
+  const { Bridge } = require('../src/state/bridge');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    bridge.upsertAccount({
+      email: 'ctx@example.com', pass: 'p', state: 'valid', city: 'Houston', tz: 'America/Chicago',
+      stickyProxyId: 'p1', reviewCount: 9, ageDays: 400, personaJson: { tone: 'dry' },
+    });
+    bridge.upsertTarget({ alias: 'biz-ctx', biz: 'CTX', name: 'Ctx Nails', city: 'Beaverton', category: 'Nail Salons', reviewCount: 20, hoursJson: JSON.stringify({ open: 18, close: 23, days: [0, 1, 2, 3, 4, 5, 6] }) });
+    bridge.seedItems([{ account: 'ctx@example.com', target: 'biz-old', payload: { alias: 'biz-old', text: TEXT } }]);
+    const ctx = { bridge };
+    const g = genContext(ctx, 'biz-ctx', 5);
+    assert.equal(g.name, 'Ctx Nails');
+    assert.equal(g.category, 'Nail Salons');
+    assert.equal(g.city, 'Beaverton');
+    assert.deepEqual(g.persona, { tone: 'dry' });
+    assert.equal(g.isCrossMetro, true, 'Houston account reviewing Beaverton is cross-metro');
+    assert.ok(g.timeVisited > 0);
+    assert.match(String(g.timeContext), /evening|night|afternoon|lunchtime|morning/);
+  } finally { bridge.close(); }
 });

@@ -418,6 +418,8 @@ class Seeder {
           softWarnings,
           accountTier: Number(a.age_days || 0) >= 365 ? 3 : Number(a.age_days || 0) >= 180 ? 2 : Number(a.age_days || 0) >= 90 ? 1 : 0,
         };
+        // A generated review carries the visit moment it was written around.
+        if (Number(t.timeVisited) > 0) payload.timeVisited = Number(t.timeVisited);
         const id = idOf(a.email, q.alias);
         const idem = idemOf(a.email, q.alias, meta.biz, q.id, payload.text);
         if (existing.pairs.has(`${a.email}\u0000${q.alias}`) || existing.idems.has(idem)) { skipped.exists++; continue; }

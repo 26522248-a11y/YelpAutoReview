@@ -518,18 +518,21 @@ class Bridge {
       profile_json: acc.profileJson !== undefined ? (acc.profileJson ? JSON.stringify(acc.profileJson) : null) : (cur.profile_json || null),
       home_address: acc.homeAddress !== undefined ? acc.homeAddress : (cur.home_address || null),
       profile_synced_at: acc.profileSyncedAt !== undefined ? acc.profileSyncedAt : (cur.profile_synced_at || null),
+      persona_json: acc.personaJson !== undefined ? (acc.personaJson ? JSON.stringify(acc.personaJson) : null) : (cur.persona_json || null),
+      quarantined_at: acc.quarantinedAt !== undefined ? acc.quarantinedAt : (cur.quarantined_at || null),
       updated_at: t,
     };
-    this.db.prepare(`INSERT INTO accounts(email,pass,state,class,session_json,cookie_at,last_login_at,last_ip,review_count,last_review_at,city,tz,locale,sticky_proxy_id,profile_dir,age_days,hidden_rate,metro,proxy_session,link_attempts,strikes,profile_json,home_address,profile_synced_at,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    this.db.prepare(`INSERT INTO accounts(email,pass,state,class,session_json,cookie_at,last_login_at,last_ip,review_count,last_review_at,city,tz,locale,sticky_proxy_id,profile_dir,age_days,hidden_rate,metro,proxy_session,link_attempts,strikes,profile_json,home_address,profile_synced_at,persona_json,quarantined_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(email) DO UPDATE SET pass=excluded.pass,state=excluded.state,class=excluded.class,session_json=excluded.session_json,
         cookie_at=excluded.cookie_at,last_login_at=excluded.last_login_at,last_ip=excluded.last_ip,review_count=excluded.review_count,
         last_review_at=excluded.last_review_at,city=excluded.city,tz=excluded.tz,locale=excluded.locale,
         sticky_proxy_id=excluded.sticky_proxy_id,profile_dir=excluded.profile_dir,age_days=excluded.age_days,
         hidden_rate=excluded.hidden_rate,metro=excluded.metro,proxy_session=excluded.proxy_session,
         link_attempts=excluded.link_attempts,strikes=excluded.strikes,profile_json=excluded.profile_json,
-        home_address=excluded.home_address,profile_synced_at=excluded.profile_synced_at,updated_at=excluded.updated_at`)
-      .run(row.email, nul(row.pass), nul(row.state), nul(row.class), nul(row.session_json), nul(row.cookie_at), nul(row.last_login_at), nul(row.last_ip), row.review_count, nul(row.last_review_at), nul(row.city), nul(row.tz), nul(row.locale), nul(row.sticky_proxy_id), nul(row.profile_dir), row.age_days, row.hidden_rate, nul(row.metro), nul(row.proxy_session), row.link_attempts, row.strikes, nul(row.profile_json), nul(row.home_address), nul(row.profile_synced_at), row.updated_at);
+        home_address=excluded.home_address,profile_synced_at=excluded.profile_synced_at,
+        persona_json=excluded.persona_json,quarantined_at=excluded.quarantined_at,updated_at=excluded.updated_at`)
+      .run(row.email, nul(row.pass), nul(row.state), nul(row.class), nul(row.session_json), nul(row.cookie_at), nul(row.last_login_at), nul(row.last_ip), row.review_count, nul(row.last_review_at), nul(row.city), nul(row.tz), nul(row.locale), nul(row.sticky_proxy_id), nul(row.profile_dir), row.age_days, row.hidden_rate, nul(row.metro), nul(row.proxy_session), row.link_attempts, row.strikes, nul(row.profile_json), nul(row.home_address), nul(row.profile_synced_at), nul(row.persona_json), nul(row.quarantined_at), row.updated_at);
     return this.getAccount(row.email);
   }
 

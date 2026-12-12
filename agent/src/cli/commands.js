@@ -265,6 +265,50 @@ function isAutoText(t) {
 // `--text auto` -> one LLM review per alias, generated before seeding so a
 // failed generation aborts with zero Chrome and zero Yelp traffic. A dry-run
 // must stay 0 network, so it plans against a placeholder instead.
+// Read-only generation context for one alias. Nothing here opens a write
+// transaction: the LLM call that follows never sits inside SQLite.
+function genContext(ctx, alias, rating) {
+  const policy = require('../core/policy');
+  const { sampleTimeVisited, visitContext, hoursFromText } = require('../content/timing');
+  let target = null;
+  try { target = ctx.bridge.getTarget(alias); } catch (e) { target = null; }
+  let account = null;
+  try {
+    account = ctx.bridge.db.prepare(
+      "SELECT * FROM accounts WHERE state='valid' AND city IS NOT NULL AND tz IS NOT NULL ORDER BY review_count DESC, age_days DESC LIMIT 1",
+    ).get() || null;
+  } catch (e) { account = null; }
+  const hours = policy.parseHours(target && target.hours_json) || hoursFromText(target && target.hours_json) || null;
+  const visit = sampleTimeVisited({
+    now: Date.now(), seed: 'ctx:' + alias, hours: hours || undefined, minDays: 1, maxDays: 21,
+  });
+  let persona = null;
+  if (account && account.persona_json) {
+    try { persona = JSON.parse(account.persona_json); } catch (e) { persona = null; }
+  }
+  const city = (target && target.city) || (account && account.city) || null;
+  const tz = (target && target.tz) || (account && account.tz) || null;
+  const avoid = [];
+  try {
+    const rows = ctx.bridge.db.prepare(
+      "SELECT payload_json FROM items WHERE (target=? OR account=?) AND payload_json IS NOT NULL ORDER BY updated_at DESC LIMIT 10",
+    ).all(String(alias), account ? String(account.email) : '');
+    for (const row of rows) {
+      try { const p = JSON.parse(row.payload_json); if (p && p.text && avoid.length < 10) avoid.push(String(p.text)); } catch (e) { /* ignore */ }
+    }
+  } catch (e) { /* ignore */ }
+  return {
+    name: (target && target.name) || '',
+    city,
+    category: (target && target.category) || null,
+    persona,
+    timeVisited: visit.ts,
+    timeContext: visitContext(visit.ts, tz),
+    isCrossMetro: !!(account && target && account.city && target.city && !policy.sameArea(account.city, target.city)),
+    avoid,
+  };
+}
+
 async function resolveTexts(ctx, { alias, targetsFile, text, rating, limit }) {
   if (!isAutoText(text)) return { auto: false, text, textsByAlias: null, deferred: false, generated: [] };
   if (ctx.args.flags.dryRun) return { auto: true, text: AUTO_PLACEHOLDER, textsByAlias: null, deferred: true, generated: [] };
@@ -280,17 +324,20 @@ async function resolveTexts(ctx, { alias, targetsFile, text, rating, limit }) {
   const textsByAlias = new Map();
   const generated = [];
   for (const a of aliases.slice(0, cap)) {
-    let name = '';
-    try {
-      const row = ctx.bridge.getTarget(a);
-      name = (row && row.name) || '';
-    } catch (e) { name = ''; }
+    // Phase 1 context (read-only): business, city, category, the reviewer
+    // persona/history and the visit moment. Generation then happens outside any
+    // DB transaction; the same timestamp is written into the item payload so the
+    // story and the form metadata cannot drift.
+    const genCtx = genContext(ctx, a, rating || 5);
     const r = await generateOne({
-      cfg: ctx.cfg, alias: a, name, rating: rating || 5,
-      avoid: [...textsByAlias.values()].map(x => x.text), log: ctx.log,
+      cfg: ctx.cfg, alias: a, name: genCtx.name, rating: rating || 5,
+      category: genCtx.category, city: genCtx.city, timeContext: genCtx.timeContext,
+      persona: genCtx.persona, isCrossMetro: genCtx.isCrossMetro,
+      avoid: [...textsByAlias.values()].map(x => x.text).concat(genCtx.avoid),
+      log: ctx.log,
     });
-    textsByAlias.set(a, r);
-    generated.push({ alias: a, words: r.words, band: r.band, attempts: r.attempts, ms: r.ms });
+    textsByAlias.set(a, { ...r, timeVisited: genCtx.timeVisited });
+    generated.push({ alias: a, words: r.words, style: r.style, attempts: r.attempts, ms: r.ms, visit: genCtx.timeContext });
   }
   return { auto: true, text: null, textsByAlias, deferred: false, generated };
 }
@@ -1357,6 +1404,6 @@ function needsLock(parsed) {
 module.exports = {
   REGISTRY, needsLock, statusData, flatStatus,
   cmdStatus, cmdHealth, cmdInspect, cmdSeed, cmdImportDone, cmdRun, cmdPost, cmdBatch, cmdRetryDead, cmdClean, cmdBackup, cmdDoctor, cmdSnapshot, cmdProxies, cmdPause, cmdResume, cmdHelp, cmdVersion,
-  cmdIdentity, cmdObserve, cmdProfiles, cmdGen,
+  cmdIdentity, cmdObserve, cmdProfiles, cmdGen, genContext,
   selectResourceCode,
 };

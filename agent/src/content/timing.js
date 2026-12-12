@@ -98,6 +98,24 @@ function sampleTimeVisited(opts = {}) {
   };
 }
 
+// Human-readable "Tuesday evening" for a sampled visit, in the business tz.
+// Keeps the generated story and the form metadata saying the same thing.
+function visitContext(ts, tz) {
+  const ms = Number(ts) * 1000;
+  if (!Number.isFinite(ms) || ms <= 0) return null;
+  const zone = String(tz || '').trim() || 'UTC';
+  try {
+    const fmt = new Intl.DateTimeFormat('en-US', { timeZone: zone, weekday: 'long', hour: 'numeric', hour12: false });
+    const parts = fmt.formatToParts(new Date(ms));
+    const weekday = (parts.find(p => p.type === 'weekday') || {}).value || '';
+    const hour = Number((parts.find(p => p.type === 'hour') || {}).value) % 24;
+    const period = hour < 11 ? 'morning' : hour < 14 ? 'lunchtime' : hour < 18 ? 'afternoon' : 'evening';
+    return `${weekday} ${period}`.trim();
+  } catch (e) {
+    return null;
+  }
+}
+
 // Opening hours parsed from the business page, when available. Falls back to a
 // generic dinner-service window rather than inventing one.
 function hoursFromText(text) {
@@ -129,4 +147,4 @@ function plausible(tsSec, nowMs, opts = {}) {
   return { ok: true, ageDays: Math.round(ageDays * 10) / 10 };
 }
 
-module.exports = { sampleTimeVisited, hoursFromText, plausible, DEFAULT_HOURS, weekendWeight };
+module.exports = { visitContext, sampleTimeVisited, hoursFromText, plausible, DEFAULT_HOURS, weekendWeight };

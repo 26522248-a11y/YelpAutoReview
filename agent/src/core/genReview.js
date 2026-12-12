@@ -91,8 +91,17 @@ Include at least one concrete detail: a day, a wait, a price, or an after-effect
 You may use at most two exclamation marks in the whole review, and never more than one in a row.`,
 };
 
-function sysFor(styleName) {
-  return `${BASE_RULES}\n${STYLE_RULES[styleName] || STYLE_RULES.standard}\nReturn strict JSON: {"reviews":["...","..."]} and nothing else.`;
+// A 2-star review written in the 5-star voice is a giveaway. The rating is part
+// of the style contract, not an afterthought.
+function ratingRules(rating) {
+  const r = Number(rating) || 5;
+  if (r <= 2) return 'Rating context: 1-2 stars. Sound genuinely disappointed: describe what went wrong and why it mattered. Do not praise the business.';
+  if (r === 3) return 'Rating context: 3 stars. Mixed: one or two things worked, at least one did not. No gushing and no rage.';
+  return 'Rating context: 4-5 stars. Positive, in the chosen persona voice. A small honest nitpick is allowed but not required.';
+}
+
+function sysFor(styleName, rating) {
+  return `${BASE_RULES}\n${STYLE_RULES[styleName] || STYLE_RULES.standard}\n${ratingRules(rating)}\nReturn strict JSON: {"reviews":["...","..."]} and nothing else.`;
 }
 
 // Legacy export kept for callers/tests that still import SYS.
@@ -295,13 +304,18 @@ function resolveKey(s) {
   return { key: null, env: null };
 }
 
-function buildPrompt({ style, count, name, alias, rating, hint, avoid, rng = Math.random }) {
+function buildPrompt({ style, count, name, alias, rating, hint, avoid, rng = Math.random, category, city, timeContext, persona, isCrossMetro }) {
   const st = style && style.name ? style : normStyle('standard', style);
   const angle = pick(ANGLES, rng);
   const detail = pick(DETAILS, rng);
   return [
     `Business: ${name || alias}${alias && name ? ` (${String(alias).replace(/-/g, ' ')})` : ''}.`,
+    category ? `Business category: ${category}.` : '',
+    city ? `City: ${city}.` : '',
     `Rating: ${rating || 5}/5. Write ${count} different reviews.`,
+    timeContext ? `When you visited: ${timeContext}. Keep the story consistent with that moment (do not describe a busy Saturday night if it was a quiet Tuesday morning).` : '',
+    persona && typeof persona === 'object' ? `Reuse this reviewer persona: ${JSON.stringify(persona).slice(0, 300)}.` : '',
+    isCrossMetro ? 'You are visiting from out of town: do not claim to be a local regular who comes every week.' : '',
     `Length: each review must be between ${st.minWords} and ${st.maxWords} words, ${st.minSentences}-${st.maxSentences} sentences (${st.name} style).`,
     `Angle: ${angle}.`,
     st.requireDetail ? `Each review must include a concrete detail about ${detail}.` : `If it fits naturally, mention something concrete such as ${detail}.`,
@@ -332,7 +346,7 @@ function parseReviews(txt) {
 // One round-trip. Retries on 408/429/5xx and on transport errors. A failure is
 // LLM_ERROR (not NO_TEXT): "the provider is down" and "the model wrote nothing
 // usable" need different operator actions.
-async function call({ s, key, prompt, count, styleName, fetchImpl, log }) {
+async function call({ s, key, prompt, count, styleName, rating, fetchImpl, log }) {
   const doFetch = fetchImpl || globalThis.fetch;
   if (typeof doFetch !== 'function') throw new AppError(CODES.LLM_ERROR, 'fetch is unavailable (Node 18+)');
   let lastErr = null;
@@ -350,7 +364,7 @@ async function call({ s, key, prompt, count, styleName, fetchImpl, log }) {
           temperature: Number(s.temperature),
           top_p: 0.95,
           max_tokens: Math.min(8000, Number(s.maxTokens) + Number(count || 1) * 600),
-          messages: [{ role: 'system', content: sysFor(styleName || 'standard') }, { role: 'user', content: prompt }],
+          messages: [{ role: 'system', content: sysFor(styleName || 'standard', rating) }, { role: 'user', content: prompt }],
         }),
         signal: AbortSignal.timeout(Number(s.timeoutMs) || DEFAULTS.timeoutMs),
       });
@@ -397,7 +411,6 @@ async function generateOne(opts = {}) {
     : (opts.seed ? styleForSeed(opts.cfg, opts.seed) : pickStyle(opts.cfg, rng));
   const avoid = (opts.avoid || []).slice();
   const started = Date.now();
-  let relaxed = null;
   let attempts = 0;
 
   for (let i = 0; i < s.maxAttempts; i++) {
@@ -405,9 +418,11 @@ async function generateOne(opts = {}) {
     const prompt = buildPrompt({
       style, count: 2, name: opts.name, alias: opts.alias, rating: opts.rating,
       hint: opts.hint || opts.notes || '', avoid, rng,
+      category: opts.category, city: opts.city, timeContext: opts.timeContext,
+      persona: opts.persona, isCrossMetro: !!opts.isCrossMetro,
     });
     const got = await call({
-      s, key: keyInfo.key, prompt, count: 2, styleName: style.name,
+      s, key: keyInfo.key, prompt, count: 2, styleName: style.name, rating: opts.rating,
       fetchImpl: opts.fetch, log: opts.log,
     });
     for (const t of got) {
@@ -415,18 +430,9 @@ async function generateOne(opts = {}) {
       if (!v.ok) continue;
       return { text: t, words: v.words, style: style.name, band: style.name, model: s.model, keyEnv: keyInfo.env, attempts, ms: Date.now() - started };
     }
-    for (const t of got) {
-      const v = validate(t, {
-        cfg: opts.cfg,
-        style: { name: 'standard', minWords: s.minWords, maxWords: s.maxWords, minSentences: 2, maxSentences: 10, maxExclaim: 2, requireDetail: false },
-        avoid,
-      });
-      if (v.ok) { relaxed = { text: t, words: v.words }; break; }
-    }
   }
-  if (relaxed) {
-    return { text: relaxed.text, words: relaxed.words, style: 'off', band: 'off', model: s.model, keyEnv: keyInfo.env, attempts, ms: Date.now() - started };
-  }
+  // No silent downgrade: a review outside the approved style contract is never
+  // posted "because it was close". The item stops and the operator decides.
   throw new AppError(CODES.NO_TEXT, `llm produced no acceptable ${style.name} review in ${attempts} attempt(s)`, {
     hint: `Loosen gen.styles.${style.name} (${style.minWords}-${style.maxWords} words) or raise gen.maxAttempts; or pre-generate with gen --out.`,
   });
