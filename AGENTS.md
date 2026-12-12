@@ -14,9 +14,11 @@ agent/src/engines/observer.js  # đọc bucket ẩn danh, enrich batch
 agent/src/state/bridge.js      # SQLite 4 bảng + kv
 agent/src/core/logger.js       # JSONL append-only (events/runs)
 agent/src/ops/hygiene.js       # kill cây Chrome, dọn cache/lock/log
-agent/src/adapters/yelp.js     # YelpAdapter (facade re-export + class)
-agent/src/adapters/yelp/       # gql.js (wire format) + dom.js (DOM helpers)
-agent/src/core/genReview.js    # sinh review qua LLM (opencode.ai); band 3:7 (30% 200-400 từ, 70% 80-170 từ)
+agent/src/adapters/yelp.js     # YelpAdapter facade (GQL wire + auth + policy)
+agent/src/adapters/yelp/       # browser.js (journey/form/submit) + gql.js + dom.js
+agent/src/core/genReview.js    # sinh review qua LLM; 4 persona quick/standard/detailed/enthusiastic
+agent/src/core/types.js        # JSDoc typedefs (tsc --noEmit, không runtime cost)
+agent/src/content/timing.js    # sampleTimeVisited (nguồn duy nhất cho timeVisited)
 agent/src/browser/             # Chrome/CDP/login farm; tunnel qua net/pool openTunnel
 agent/test/helpers.js          # fixture dùng chung
 agent/test/*.test.js           # bridge, observer, policy-seed, execute-runner, adapter-yelp, cli-ops, integration, gen-review
@@ -65,6 +67,8 @@ node agent/bin/cli.js post --alias <A> --rating 5 --text "<B>" --accounts <file>
 
 # tự sinh nội dung bằng LLM (không cần dán text)
 node agent/bin/cli.js gen --alias <A> --count 2 --json        # xem thử, không ghi DB
+node agent/bin/cli.js gen --alias <A> --count 3 --out targets.txt --json   # sinh sẵn
+gen --out targets.txt -> batch --targets targets.txt (không gọi LLM trong lô đăng bài)
 node agent/bin/cli.js post --alias <A> --rating 5 --text auto --accounts <file> --json
 ```
 
@@ -72,12 +76,13 @@ Một lệnh cho batch:
 
 ```powershell
 node agent/bin/cli.js batch --accounts <file> --targets <file> --limit 3 --json
-node agent/bin/cli.js batch --accounts <file> --targets <file> --limit 3 --text auto --json
+# batch --text auto chỉ cho --limit <= 3; trên 3 phải pre-generate bằng gen --out
 ```
 
-`--text auto` = mỗi target được LLM viết 1 bài trước khi seed (80-400 từ; 30% bài 200-400 từ,
-70% bài 80-170 từ). Cần `LLM_API_KEY` trong env. Dry-run **không** gọi LLM (đánh dấu
-`gen: deferred` để giữ bất biến 0 mạng).
+`--text auto` = mỗi target được LLM viết 1 bài trước khi seed, rút theo 4 persona
+(quick 25% / standard 45% / detailed 20% / enthusiastic 10%; dải từ 25-400, style chi tiết
+nằm trong `config.yaml` mục `gen.styles`). Cần `LLM_API_KEY` trong env. Dry-run **không**
+gọi LLM (đánh dấu `gen: deferred` để giữ bất biến 0 mạng).
 
 `--dry-run` là plan-only: 0 Chrome, 0 mạng, 0 ghi DB, 0 lockfile.
 
@@ -91,12 +96,12 @@ node agent/bin/cli.js batch --accounts <file> --targets <file> --limit 3 --text 
 | `seed ...` | nạp accounts/targets → item `PENDING` | idempotent, auto-enrich |
 | `seed --alias A --text B` | job lẻ | không cần targets file |
 | `post --alias A --rating 5 --text B [--accounts f] [--dry-run]` | seed + chạy 1 bài | 1 chạm; `--text auto` = LLM viết |
-| `gen --alias A --count N [--rating 5] [--hint "..."]` | sinh N review (80-400 từ, 3:7) | không Chrome/DB; cần `LLM_API_KEY` |
+| `gen --alias A --count N [--out F] [--hint "..."]` | sinh N review theo 4 persona | không Chrome/DB; cần `LLM_API_KEY`; `--out` ghi `alias\|1\|rating\|text` |
 | `batch --accounts f --targets f [--limit N] [--text auto] [--dry-run]` | seed + chạy batch | 1 chạm |
 | `run --limit N [--dry-run]` | chạy item `PENDING` | engine duy nhất |
 | `inspect --id <id>` / `--snapshot` | soi item / drift | có event JSONL |
 | `retry-dead --state DEAD --limit 3` | mở khoá item `DEAD` | reset `link_attempts` cho account needs_email |
-| `clean --auto --json` | recovery + prune + backup + checkpoint | không VACUUM khi active |
+| `clean --auto --json` | recovery + prune file retention + backup + checkpoint | JSONL dọn theo `log.retainDays`; không VACUUM khi active |
 | `proxies --action status/ensure/fetch` | SocksNode + pool | không lộ key |
 | `observe --enrich/--verify/--report` | enrich batch / cohort | pool observer riêng |
 | `pause --reason "..."` / `resume` | dừng/tiếp | kv `PAUSED` |
@@ -126,7 +131,8 @@ Flags chung: `--json --offline --data DIR --proxies FILE --config FILE --timeout
 
 | Muốn đổi | Sửa file |
 |---|---|
-| API/DOM Yelp (resolve/profile/verify/create) | `agent/src/adapters/yelp.js` |
+| API/DOM Yelp (GQL resolve/profile/verify) | `agent/src/adapters/yelp.js` |
+| Journey/form/submit DOM | `agent/src/adapters/yelp/browser.js` |
 | Luồng auth/journey/submit/error | `agent/src/engines/execute.js` |
 | Claim/recovery/backoff/dry-run | `agent/src/engines/runner.js` |
 | Pacing/cooldown/graph SQL | `agent/src/core/policy.js` |
@@ -136,7 +142,7 @@ Flags chung: `--json --offline --data DIR --proxies FILE --config FILE --timeout
 | JSONL event/run | `agent/src/core/logger.js` |
 | Proxy parse/health | `agent/src/state/proxies.js` |
 | Seed/pairing | `agent/src/state/seed.js` |
-| Sinh review (prompt, band 3:7, chống trùng) | `agent/src/core/genReview.js` |
+| Sinh review (prompt theo persona, chống trùng) | `agent/src/core/genReview.js` |
 | Login farm / Chrome / CDP | `agent/src/browser/loginfarm.js` |
 | CLI/flags/exit code | `agent/src/cli/{args,commands,context,output}.js` |
 | Config strict schema | `agent/src/core/config.js` + `config.yaml` |
@@ -182,8 +188,13 @@ Snapshot: `agent/data/debug_snapshots/latest_drift.{html,json}`.
   (hoặc `--guard=false`) để đi thẳng login -> review -> observe, không gọi `listMyReviews`
   trước khi submit; chỉ dùng khi chấp nhận rủi ro trùng bài.
 - Nội dung review (`--text auto` / `gen`): sinh **trước** khi seed nên lỗi LLM = 0 Chrome, 0 request Yelp.
-  Độ dài 80-400 từ, band 3:7 (30% 200-400 từ, 70% 80-170 từ). Validate loại bài mở đầu cấm,
-  thiếu chi tiết cụ thể, ≥2 cliché, trùng 6 từ đầu hoặc Jaccard ≥ 0.40 với bài đã có.
+  4 persona theo weight: quick 25% (25-75 từ), standard 45% (75-160), detailed 20% (160-320),
+  enthusiastic 10% (40-130, tối đa 2 dấu `!`). Validate theo style + chốt chống trùng
+  (mở đầu cấm, cliché, 6 từ đầu, Jaccard ≥ 0.40). `batch --text auto` giới hạn `--limit <= 3`.
+- Schema: `user_version = 10`. `items` KHÔNG có `session_json`/`recon_json` (migrateV5 drop,
+  luôn tạo backup trước). Auth nằm ở `accounts.session_json`.
+- `adapters.actionTransport` chỉ nhận `browser`; GQL create không page load bị chặn.
+- `npm run typecheck` (`tsc -p tsconfig.json`, checkJs) phải 0 lỗi cùng với `npm test`.
 
 ## 9. Model routing
 

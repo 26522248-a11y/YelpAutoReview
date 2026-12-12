@@ -50,6 +50,13 @@ node agent/bin/cli.js post --alias <A> --rating 5 --text "<B>" --accounts inbox.
 node agent/bin/cli.js batch --accounts inbox.txt --targets maps.txt --limit 3 --json
 node agent/bin/cli.js batch --accounts inbox.txt --targets maps.txt --limit 3 --dry-run --json
 
+# content: pre-generate offline (4 persona), review it, then post from the file
+node agent/bin/cli.js gen --alias <A> --count 3 --out targets.txt --json
+node agent/bin/cli.js batch --accounts inbox.txt --targets targets.txt --limit 3 --json
+
+# quality gate
+tsc -p tsconfig.json        # = npm run typecheck, 0 errors
+
 # queue thủ công
 node agent/bin/cli.js seed --accounts inbox.txt --targets maps.txt --limit 10 --json
 node agent/bin/cli.js run --limit 3 --json
@@ -64,6 +71,9 @@ node agent/bin/cli.js pause --reason "..." --json
 node agent/bin/cli.js resume --json
 node agent/bin/daemon.js
 ```
+
+`batch --text auto` chỉ cho `--limit <= 3`; lô lớn hơn phải đi qua `gen --out` trước để
+duyệt nội dung và không treo lô vì một lần gọi LLM 10-50s.
 
 `--dry-run` là plan-only: 0 Chrome, 0 mạng, 0 ghi DB, 0 lockfile. Mặc định mọi batch là
 `--limit 10`; `--all` phải chỉ định rõ.

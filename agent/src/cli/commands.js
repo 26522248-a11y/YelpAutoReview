@@ -927,8 +927,8 @@ function cmdClean(ctx) {
   const before = ctx.bridge.dbBytes();
   const plan = {
     recovered: 0,
-    events: 0,
-    runs: 0,
+    eventFiles: 0,
+    snapshotFiles: 0,
     snapshots: 0,
     cache: 0,
     profiles: 0,
@@ -948,19 +948,20 @@ function cmdClean(ctx) {
   if (!dryRun && lock && isStale(lock) && ctx.lock && !ctx.lock.held) {
     try { fs.unlinkSync(ctx.cfg.lockFile); plan.staleLock = true; } catch (e) {}
   }
-  // Retention windows for JSONL events/runs are fixed policy, not config: they
-  // are only overridable per invocation with --events-days/--runs-days.
-  const eventsDays = f.eventsDays == null ? 30 : f.eventsDays;
-  const runsDays = f.runsDays == null ? 90 : f.runsDays;
+  // JSONL retention is a file-level policy (log.retainDays, applied by
+  // hygiene.pruneRuntimeFiles). There is no per-SQLite event/run table to prune.
   const keep = f.keepSnapshots == null ? ctx.cfg.snapshot.keep : f.keepSnapshots;
   if (dryRun) {
     // A dry-run is also the daemon's shutdown flush: checkpoint WAL only.
     plan.checkpoint = ctx.bridge.checkpoint();
   }
   if (!dryRun) {
-    const pruned = ctx.bridge.prune({ eventsDays, runsDays });
-    plan.events = pruned.events;
-    plan.runs = pruned.runs;
+    // File-level retention: events-*.jsonl + old drift snapshots by log.retainDays.
+    try {
+      const files = require('../ops/hygiene').pruneRuntimeFiles(ctx.cfg, { log: ctx.log });
+      plan.eventFiles = files.logs.length;
+      plan.snapshotFiles = files.snapshots.length;
+    } catch (e) { /* retention is best effort */ }
     plan.snapshots = pruneSnapshots(
       ctx.cfg.snapshot.dir,
       auto ? Math.min(keep, 20) : keep,
@@ -1037,8 +1038,7 @@ function cmdClean(ctx) {
     summary: {
       mode: dryRun ? 'dry-run' : (auto ? 'auto' : 'applied'),
       recoveredRunning: plan.recovered,
-      events: plan.events,
-      runs: plan.runs,
+      eventFiles: plan.eventFiles || 0,
       snapshots: plan.snapshots,
       cache: plan.cache,
       profiles: plan.profiles,

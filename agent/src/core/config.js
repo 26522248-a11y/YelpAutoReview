@@ -118,7 +118,7 @@ const DEFAULTS = {
     yelpHost: 'www.yelp.com',
     protocol: 'auto',
     fingerprint: 'chrome',           // chrome | node (TLS/HTTP2 shape)
-    actionTransport: 'browser',      // browser (default) | impit (debug) | http
+    actionTransport: 'browser',      // browser is the only supported mutation transport
     maxBodyBytes: 4 * 1024 * 1024,
     reviewOrigin: 'biz-details-war-button',
   },
@@ -417,7 +417,7 @@ function validate(cfg) {
   if (Number(cfg.limits.default) > Number(cfg.limits.reconMax)) errors.push('limits.default > limits.reconMax');
   if (!['auto', 'h1', 'h2'].includes(String(cfg.adapters.protocol))) errors.push('adapters.protocol must be auto|h1|h2');
   if (!['chrome', 'node'].includes(String(cfg.adapters.fingerprint))) errors.push('adapters.fingerprint must be chrome|node');
-  if (!['impit', 'http', 'browser'].includes(String(cfg.adapters.actionTransport))) errors.push('adapters.actionTransport must be impit|http|browser');
+  if (String(cfg.adapters.actionTransport) !== 'browser') errors.push('adapters.actionTransport must be browser (GQL create without a page load is not allowed)');
   if (cfg.gen) {
     if (!(Number(cfg.gen.minWords) < Number(cfg.gen.maxWords))) errors.push('gen.minWords must be < gen.maxWords');
     const styles = (cfg.gen && cfg.gen.styles) || {};

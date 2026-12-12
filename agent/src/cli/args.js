@@ -143,10 +143,8 @@ const COMMANDS = {
     mutating: true,
   },
   clean: {
-    summary: 'sweep leases, prune events/runs/snapshots, checkpoint WAL',
+    summary: 'sweep leases, prune runtime files/snapshots, checkpoint WAL',
     flags: {
-      'events-days': { type: 'int', min: 0, max: 3650 },
-      'runs-days': { type: 'int', min: 0, max: 3650 },
       'keep-snapshots': { type: 'int', min: 0, max: 1000 },
       auto: { type: 'bool' },
       vacuum: { type: 'bool' },

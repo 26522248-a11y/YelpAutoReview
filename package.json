@@ -20,7 +20,6 @@
     "agent:soak": "node agent/bin/soak.js --json --hours 24"
   },
   "dependencies": {
-    "impit": "^0.14.9",
     "yaml": "^2.9.1"
   },
   "devDependencies": {

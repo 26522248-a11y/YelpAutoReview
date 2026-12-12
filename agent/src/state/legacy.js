@@ -129,14 +129,20 @@ function readStageBridge(dirOrFile) {
     return out;
   }
   try {
-    const rows = db.prepare("SELECT id,account,target,payload_json,recon_json,result_json,created_at,updated_at FROM items WHERE state IN ('ACTION_DONE','DONE') ORDER BY updated_at ASC").all();
+    // A stage DB can be either the legacy shape (with recon_json) or the v10
+    // shape (column dropped). Select only the columns it actually has.
+    const cols = new Set(db.prepare('PRAGMA table_info(items)').all().map(r => r.name));
+    const select = ['id', 'account', 'target', 'payload_json'];
+    if (cols.has('recon_json')) select.push('recon_json');
+    select.push('result_json', 'created_at', 'updated_at');
+    const rows = db.prepare(`SELECT ${select.join(',')} FROM items WHERE state IN ('ACTION_DONE','DONE') ORDER BY updated_at ASC`).all();
     for (const r of rows) {
       out.items.push({
         id: r.id,
         account: r.account,
         target: r.target,
         payload: parseJson(r.payload_json, {}) || {},
-        recon: parseJson(r.recon_json, null),
+        recon: r.recon_json === undefined ? null : parseJson(r.recon_json, null),
         result: parseJson(r.result_json, {}) || {},
         createdAt: Number(r.created_at) || null,
         updatedAt: Number(r.updated_at) || null,

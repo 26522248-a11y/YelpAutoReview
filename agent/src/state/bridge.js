@@ -41,9 +41,9 @@ const TRANSITIONS = {
   DEAD: ['PENDING'],
 };
 
-const JSON_COLS = ['payload_json', 'session_json', 'recon_json', 'result_json', 'drift_json'];
+const JSON_COLS = ['payload_json', 'result_json', 'drift_json'];
 const PATCH_COLS = new Set([
-  'payload_json', 'session_json', 'recon_json', 'result_json', 'drift_json',
+  'payload_json', 'result_json', 'drift_json',
   'error_code', 'error_msg', 'next_run_at', 'priority',
   'attempts', 'mutated',
 ]);
@@ -101,6 +101,7 @@ class Bridge {
     this.migrateV2();
     this.migrateV3();
     this.migrateV4();
+    this.migrateV5();
   }
 
   init() {
@@ -116,8 +117,6 @@ class Bridge {
         mutated INTEGER NOT NULL DEFAULT 0,
         next_run_at INTEGER NOT NULL DEFAULT 0,
         payload_json TEXT,
-        session_json TEXT,
-        recon_json TEXT,
         result_json TEXT,
         drift_json TEXT,
         error_code TEXT,
@@ -305,6 +304,20 @@ class Bridge {
     this._addColumn('accounts', 'home_address', 'TEXT');
     this._addColumn('accounts', 'profile_synced_at', 'INTEGER');
     this.db.exec('PRAGMA user_version=9');
+  }
+
+  // v5: the per-item session/recon blobs are dead weight. Auth state belongs on
+  // accounts (session_json), and recon data never made it into the payload.
+  // A restore point is mandatory because DROP COLUMN is destructive.
+  migrateV5() {
+    if (this.schemaVersion() >= 10) return;
+    const version = this.schemaVersion();
+    if (version > 0 && version < 10) this.autoBackupBeforeMigration('v4');
+    for (const col of ['session_json', 'recon_json']) {
+      if (!this._hasColumn('items', col)) continue;
+      try { this.db.exec(`ALTER TABLE items DROP COLUMN ${col}`); } catch (e) { /* very old SQLite: leave it */ }
+    }
+    this.db.exec('PRAGMA user_version=10');
   }
 
   close() {
@@ -649,15 +662,14 @@ class Bridge {
     this._tx(() => {
       const ins = this.db.prepare(`INSERT OR IGNORE INTO items
         (id,account,target,state,idem_key,priority,attempts,next_run_at,
-         payload_json,recon_json,result_json,created_at,updated_at)
-        VALUES (?,?,?,'DONE',?,?,1,0,?,?,?,?,?)`);
+         payload_json,result_json,created_at,updated_at)
+        VALUES (?,?,?,'DONE',?,?,1,0,?,?,?,?)`);
       for (const it of items) {
         const id = it.id || idOf(it.account, it.target);
         const idem = it.idemKey || idemOf(it.account, it.target, it.payload && it.payload.biz, it.payload && it.payload.queueId, it.payload && it.payload.text);
         const r = ins.run(
           id, it.account, it.target, idem, num(it.priority),
           JSON.stringify(it.payload || {}),
-          it.recon ? JSON.stringify(it.recon) : null,
           JSON.stringify(it.result || {}),
           Number(it.createdAt) || t,
           Number(it.updatedAt) || t,
@@ -676,7 +688,7 @@ class Bridge {
       if (!cur) return { changed: false, reason: 'missing' };
       if (cur.state === 'DONE') return { changed: false, reason: 'terminal' };
       const r = this.db.prepare(`UPDATE items SET state='DONE', result_json=?, payload_json=COALESCE(?,payload_json),
-        idem_key=?, session_json=NULL, next_run_at=0, error_code=NULL, error_msg=NULL,
+        idem_key=?, next_run_at=0, error_code=NULL, error_msg=NULL,
         attempts=MAX(attempts,1), updated_at=?
         WHERE id=? AND state<>'DONE'`)
         .run(JSON.stringify(opts.result || {}), opts.payload ? JSON.stringify(opts.payload) : null,
@@ -857,7 +869,7 @@ class Bridge {
       const cur = this.get(id);
       if (!cur) throw new AppError(CODES.UNKNOWN_ERROR, `missing item ${id}`);
       const r = this._transition(id, [cur.state], 'PENDING', {
-        next_run_at: now(), session_json: null,
+        next_run_at: now(),
         attempts: 0, mutated: 0, error_code: null, error_msg: null,
         result_json: null, drift_json: null,
       });
@@ -1038,12 +1050,6 @@ class Bridge {
       at: e.ts, itemId: e.itemId, stage: e.stage, type: e.type, code: e.code,
       data: redactDeep(e.data, { maxString: 200, maxDepth: 3 }),
     }));
-  }
-
-  prune() {
-    // JSONL retention is a file-level job owned by the Runner/hygiene; SQLite no
-    // longer stores logs.
-    return { events: 0, runs: 0 };
   }
 
   archiveItems(opts = {}) {

@@ -88,7 +88,7 @@ agent/src/core/config.js          DEFAULTS + SCHEMA strict + derived paths
 agent/src/core/errors.js          CODES / EXIT / classifyError / hintFor
 agent/src/core/policy.js          cooldown, weekly cap, preflight, checkGraph
 agent/src/core/sample.js          mulberry32 seeded RNG (mọi random đều tất định)
-agent/src/core/timing.js          sampleTimeVisited + hoursFromText
+agent/src/content/timing.js       sampleTimeVisited + hoursFromText (single source of truth)
 agent/src/core/geo.js             METROS + stateName + deriveProfile + travelCheck
 agent/src/core/genReview.js       sinh review bằng LLM (band 3:7)
 agent/src/core/lock.js            RunLock (file lock + TTL + stale detect)
@@ -112,7 +112,10 @@ agent/src/engines/daemonEngine.js vòng lặp 24/7 (step(), pause, recycle)
 agent/src/engines/execute.js      engine duy nhất: auth + journey + submit + persist
 agent/src/engines/observer.js     enrich công khai + check cohort + report
 
-agent/src/adapters/yelp.js        YelpAdapter: GQL + DOM + browser transport
+agent/src/adapters/yelp.js        YelpAdapter facade: GQL wire + policy + auth (~530 dòng)
+agent/src/adapters/yelp/browser.js  browser/DOM transport (journey, form, submit, tap)
+agent/src/adapters/yelp/gql.js      GQL batch/parse thuần
+agent/src/adapters/yelp/dom.js      DOM/HTML thuần (CTA, classify, encid)
 agent/src/adapters/yelp/gql.js    wire format GQL (batch, cookie header, parse)
 agent/src/adapters/yelp/dom.js    pure functions DOM/HTML (CTA, classify, encid)
 agent/src/adapters/mock.js        adapter offline cho test (fault injection)
@@ -181,7 +184,8 @@ _local/                           proxy pool + archive + file tạm (gitignored)
 3.5. Validation runtime (`validate(cfg)`)
   limits, timeouts, action.ratePerSec, chrome.launchMin<=Max, adapters.protocol,
   adapters.fingerprint, adapters.actionTransport, gen.minWords<maxWords,
-  gen.longRatio 0..1, gen.longRange/shortRange [min,max].
+  gen.styles.<name>.minWords<maxWords, minSentences<=maxSentences, weight>=0, maxExclaim>=0.
+  adapters.actionTransport chỉ được là `browser` (GQL create không có page load bị chặn).
 
 --------------------------------------------------------------------------------
 4. VÒNG ĐỜI MỘT LỆNH CLI (từng bước)
@@ -343,7 +347,7 @@ File: `agent/src/state/bridge.js`
   next_run_at INTEGER        ms; claim chỉ lấy next_run_at <= now
   payload_json               {alias,name,rating,text,queueId,accountClass,tz,city,
                               softWarnings,accountTier,timeVisited?}
-  session_json, recon_json   chỗ dành cho auth state / recon (hiện không dùng)
+  (v10) KHÔNG còn session_json / recon_json: auth nằm ở accounts.session_json, recon đã bỏ
   result_json                {verdict,encid,reviewId,status,code,via,timeVisited,shape}
   drift_json, error_code, error_msg, created_at, updated_at
   UNIQUE(account,target), index (state,next_run_at,priority), (account,state),
@@ -394,6 +398,10 @@ File: `agent/src/state/bridge.js`
 
 6.9. Migration / backup
   - `init()` tạo bảng, thêm cột thiếu (`_addColumn`), `PRAGMA user_version`.
+  Chuỗi migration: v2 (4 trạng thái) -> v3 (4 bảng) -> v4 (profile) -> v5 (drop cột chết).
+  `migrateV5()` luôn `autoBackupBeforeMigration('v4')` khi `0 < version < 10`, drop
+  `items.session_json` + `items.recon_json` nếu còn, rồi `PRAGMA user_version=10`.
+  Read-only Bridge (`status`/`health`/`inspect`) KHÔNG chạy migration và không ghi đĩa.
   - Trước migration: `autoBackupBeforeMigration()` dùng VACUUM INTO.
   - `integrity()`, `optimize()` (PRAGMA optimize), `checkpoint()`, `vacuum()`.
 
@@ -496,7 +504,7 @@ File: `agent/src/core/policy.js`
     - near-biclique: mật độ cạnh giữa nhóm account/target vượt ngưỡng
   Trả `{wouldBlock, blockers:['overlap:..'|'lockstep:..'|'density:..']}`.
 
-8.6. sampleTimeVisited (content/timing.js)
+8.6. sampleTimeVisited (agent/src/content/timing.js — nguồn duy nhất)
   Hỗn hợp: 60% trong 1-14 ngày, 25% 15-45, 15% 46-max; hệ số cuối tuần; giờ rơi
   trong khung mở cửa (open..close-1), lệch về tối (max của 2 draw), phút/giây ngẫu
   nhiên; luôn cách hiện tại >= ~1.05 ngày. Seed tất định theo item.
@@ -585,7 +593,7 @@ File: `agent/src/engines/execute.js` → `runJob(item)`
 10.7. Gọi adapter
   `adapter.create(ctx, job)` với timeout browserCreateMs (+2s), AbortSignal:
   - `actionTransport: browser` (mặc định) -> toàn bộ journey + submit trong Chrome
-  - `impit`/`http` -> GQL trực tiếp (debug/backup)
+  - transport khác `browser` -> CONFIG_ERROR (không cho GQL create thiếu page load)
   Kết quả được `assertCreateShape(res)` kiểm tra field bắt buộc.
 
 10.8. Xử lý verdict
@@ -675,7 +683,8 @@ File: `agent/src/browser/loginfarm.js`
 --------------------------------------------------------------------------------
 12. ADAPTER YELP — GQL và DOM
 --------------------------------------------------------------------------------
-File: `agent/src/adapters/yelp.js` (+ yelp/gql.js, yelp/dom.js)
+File: `agent/src/adapters/yelp.js` (facade) + `yelp/browser.js` + `yelp/gql.js` + `yelp/dom.js`
+Browser methods được gắn vào prototype bằng Object.assign nên chữ ký không đổi.
 
 12.1. GQL wire
   - `_gql(ctx, op, docId, vars, type, timeout)` POST `https://www.yelp.com/gql/batch`
@@ -727,7 +736,8 @@ File: `agent/src/adapters/yelp.js` (+ yelp/gql.js, yelp/dom.js)
   - `ctaKindOf` / `pickReviewCta`: write/draft/edit, tránh link header chung.
   - `editorLengthVerdict`: short <95%, overlong >105%.
   - `encidFromReviewShare(url,biz)`.
-  - `timeVisitedFor(ts,tz,seed)`: đưa về 10-17h local, 2-9 ngày trước.
+  - `timeVisitedFor(ts,tz,seed)`: DEPRECATED, giữ để tương thích; adapter KHÔNG còn gọi.
+  `_createInput` forward `job.timeVisited` nguyên giá trị; fallback = sampleTimeVisited 11:00-20:00.
 
 12.5. DriftError
   Khi thiếu field DOM/GQL: ném DriftError kèm `stage,status,body,missing,journey,url`.
@@ -861,6 +871,8 @@ File: `agent/src/engines/observer.js`
   - `head(lines,maxBytes)` trả đoạn đầu đã strip để agent đọc khi drift.
 
 16.6. Retention/clean (commands.cmdClean)
+  Lưu ý: JSONL events/runs dọn theo file (`hygiene.pruneRuntimeFiles`, `log.retainDays`);
+  KHÔNG còn `bridge.prune()` hay flag `--events-days/--runs-days`.
   - recoverRunning, xoá lock stale, prune events (30d), runs (90d), snapshots
     (keep/7d), cache farm (24h), với `--auto`: kill orphan Chrome, prune profiles
     (6h), archive DONE (30d)/DEAD (60d) ra CSV, optimize, backup hằng ngày
@@ -881,41 +893,50 @@ File: `agent/src/core/genReview.js`
   enabled, baseUrl (null -> https://opencode.ai/inference/go/openai/v1/chat/completions),
   model (deepseek-v4.1-flash), apiKeyEnv (LLM_API_KEY, fallback OPENCODE_API_KEY,
   VENICE_API_KEY), temperature 1.05, maxTokens 2400, timeoutMs 60000,
-  minWords 80, maxWords 400, longRatio 0.3,
-  longRange [200,400], shortRange [80,170], maxAttempts 3.
+  minWords 25, maxWords 400, maxAttempts 3,
+  styles{quick,standard,detailed,enthusiastic} (mỗi style có weight/min-max words/
+  min-max sentences/maxExclaim/requireDetail).
 
-17.2. Band 3:7
-  `pickBand()`: rng < longRatio -> long [200,400]; ngược lại short [80,170].
-  Mặc định 30% bài dài, 70% bài ngắn. Mỗi lần gọi = 1 draw; `gen --count N` =
-  N draw độc lập (xem `cmdGen --dry-run` để biết mix dự kiến).
+17.2. Persona mix (thay cho band cứng)
+  `pickStyle()` weighted draw, mặc định: quick 25% (25-75 từ, 2-3 câu, không bắt
+  buộc khuyết điểm/giá/giờ), standard 45% (75-160, 4-7 câu, thường khen thuần),
+  detailed 20% (160-320, 5-10 câu, bắt buộc chi tiết), enthusiastic 10% (40-130,
+  tối đa 2 dấu `!`). Draw tất định theo seed (`alias:index`) để batch replay được;
+  `gen --count N` = N draw. `gen --dry-run` in mix dự kiến mà không gọi LLM.
 
-17.3. Prompt (SYS)
-  - Ngôi 1, quá khứ, casual American English, contractions, câu ngắn xen kẽ.
-  - >= 3 chi tiết cụ thể (ngày/giờ, chờ, hành động nhân viên, dụng cụ, giá, đỗ xe,
-    hiệu quả sau).
-  - Đúng 1 khuyết điểm nhỏ; không sáo rỗng; không emoji/!; không markdown.
-  - Không mở đầu bằng các cụm bị chặn; không lặp tên doanh nghiệp.
-  - Trả JSON {"reviews":[...]}.
+17.3. Prompt (SYS theo từng style)
+  - Base: ngôi 1, quá khứ, casual American English, contractions, câu ngắn xen kẽ.
+  - quick: khen thẳng, không ép khuyết điểm/giá/giờ.
+  - standard: 1-2 chi tiết thực tế; ~60% khen thuần, ~40% có 1 góp ý nhỏ.
+  - detailed: kể trình tự trải nghiệm + bắt buộc 1 chi tiết cụ thể.
+  - enthusiastic: giọng hào hứng, tối đa 2 dấu `!`, không ALL CAPS.
+  - Chung: không emoji/markdown, không mở đầu bằng cụm bị chặn, không lặp tên quán,
+    trả JSON {"reviews":[...]}.
 
-17.4. validate(text)
-  - 80..400 từ (minWords/maxWords), >=120 ký tự, >=4 câu.
-  - không mở đầu cấm (BANNED_OPEN), phải có DETAIL (regex ngày/giờ/số phút/$).
+17.4. validate(text, {style})
+  - Khoảng từ/câu lấy từ style được rút (global guard 25..400).
+  - Chặn `!!+` và số dấu `!` > maxExclaim của style; emoji/ALL CAPS luôn bị chặn.
+  - DETAIL (ngày/giờ/phút/$) chỉ bắt buộc với `detailed` (requireDetail).
   - <2 cliché, không trùng 6 từ đầu, Jaccard(trigram*0.6, 5-gram) < 0.40 so với
-    `avoid`.
+    `avoid` — giữ nguyên vì đây là chốt chống trùng thật.
 
 17.5. generateOne()
   - resolve key env -> thiếu = CONFIG_ERROR (không phải network error).
   - vòng maxAttempts: build prompt (angle/detail random, avoid list) -> gọi gateway
     (retry 3 lần cho 408/429/5xx/timeout) -> parseReviews (chịu JSON hỏng/fence) ->
     clean -> validate.
-  - Ưu tiên bài nằm **trong band**; nếu hết lượt mà chỉ có bài hợp lệ ngoài band ->
-    trả `band:'off'` (vẫn trong 80-400). Không có bài nào hợp lệ -> NO_TEXT.
+  - Ưu tiên bài nằm **trong style**; nếu hết lượt mà chỉ có bài hợp lệ ngoài style ->
+    trả `style:'off'` (vẫn trong 25-400). Không có bài nào hợp lệ -> NO_TEXT; lỗi
+    provider/mạng -> `LLM_ERROR` (hint: pre-generate bằng `gen --out`).
 
 17.6. Nối vào CLI
   - `seed --text auto`: sinh 1 bài/target trước khi plan; số alias bị chặn bởi
     `limit` (không gọi LLM cho target không thể chạy).
-  - `post/batch --text auto`: như trên; text sinh xong mới seed; lỗi LLM -> 0 Chrome,
+  - `post --text auto`: như trên; text sinh xong mới seed; lỗi LLM -> 0 Chrome,
     0 request Yelp.
+  - `batch --text auto` chỉ cho `--limit <= 3`; trên 3 phải `gen --out targets.txt`
+    rồi `batch --targets targets.txt` (tránh treo lô vì 1 lần gọi LLM 10-50s).
+  - `gen --out <file>` ghi `alias|1|rating|text` (đọc lại bằng parseTargetsFile).
   - `--dry-run`: dùng placeholder, đánh dấu `gen: {deferred:true}`, không gọi LLM.
   - `--hint "..."` thêm ngữ cảnh cho prompt.
 
@@ -1001,7 +1022,7 @@ File: `agent/src/ops/sheetSync.js`
   SCHEMA_DRIFT (exit 3)
     DOM/GQL đổi. `inspect --snapshot` -> đọc `missing` + `head` -> sửa
     adapters/yelp.* -> `npm test` -> `retry-dead --code SCHEMA_DRIFT`.
-  PROXY_DEAD / PINNED_PROXY_DEAD / PINNED_PROXY_DEAD (exit 4)
+  PROXY_DEAD / PINNED_PROXY_DEAD (exit 4)
     `proxies --action status`, `doctor --probe`; nạp thêm (`proxies --action fetch`
     --state <bang> --session sticky) rồi `identity --action pin --repin` nếu cần.
   RATE_LIMITED / TIMEOUT (exit 2)
@@ -1024,7 +1045,8 @@ File: `agent/src/ops/sheetSync.js`
     geo), execute+runner (mock faults: drift/rate/proxy/session/needs_email/link),
     adapter-yelp (DOM/GQL parse), observer (chunk/429/verify/report), cli-ops
     (status/clean/backup/retry-dead/lock), profiles (saveProfile + sheet grid),
-    gen-review (band 3:7, validate, retry, missing key).
+    gen-review (4 style + weight, validate theo style, retry, missing key, gen --out,
+    batch guard), typecheck (npm run typecheck = tsc --noEmit, 0 lỗi).
   - Sau mọi thay đổi bắt buộc:
       npm test
       node agent/bin/cli.js run --offline --limit 2 --dry-run --json --data <tmp>
@@ -1048,7 +1070,7 @@ File: `agent/src/ops/sheetSync.js`
     `Seeder.autoEnrich`. Field mới -> targets + `upsertTarget`.
 
 22.4. Thay đổi cách submit
-  - adapters/yelp.js `_createInBrowser` (journey) / `_submitViaDom` (form) /
+  - adapters/yelp/browser.js `_createInBrowser` (journey) / `_submitViaDom` (form) /
     `_selectStar` / `_openReviewForm` / `_classify`.
   - Giữ nguyên hợp đồng: trả {verdict, encid, status, code, via, shape, journey}.
 

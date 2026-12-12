@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 // Split suite: shared helpers live in ./helpers.js.
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -33,9 +33,9 @@ test('bridge: idempotent seed, exclusive claim, completion, reset', () => {
   const dir = tmpDir('bridge');
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
   try {
-    assert.equal(bridge.schemaVersion(), 9);
+    assert.equal(bridge.schemaVersion(), 10);
     const cols = bridge.db.prepare('PRAGMA table_info(items)').all().map(r => r.name);
-    for (const gone of ['lease_owner', 'lease_until', 'lease_until_mono', 'lease_boot_id']) {
+    for (const gone of ['lease_owner', 'lease_until', 'lease_until_mono', 'lease_boot_id', 'session_json', 'recon_json']) {
       assert.ok(!cols.includes(gone), `${gone} must be gone`);
     }
     const items = [{ account: 'a@b.c', target: 'biz-1', payload: { text: TEXT } }];
@@ -215,7 +215,7 @@ test('bridge: 8 legacy states migrate to 4 with a VACUUM INTO backup', () => {
     const states = bridge.db.prepare('SELECT state, COUNT(*) n FROM items GROUP BY state ORDER BY state').all();
     const map = Object.fromEntries(states.map(r => [r.state, Number(r.n)]));
     assert.deepEqual(map, { DEAD: 1, DONE: 1, PENDING: 4, RUNNING: 2 });
-    assert.equal(bridge.schemaVersion(), 9);
+    assert.equal(bridge.schemaVersion(), 10);
     const backups = fs.readdirSync(dir).filter(f => /^bridge\.db\.v1-backup-.*\.db$/.test(f));
     assert.equal(backups.length, 1, 'pre-migration snapshot must exist');
     const old = new DatabaseSync(path.join(dir, backups[0]), { readOnly: true });
@@ -223,6 +223,57 @@ test('bridge: 8 legacy states migrate to 4 with a VACUUM INTO backup', () => {
       assert.equal(old.prepare("SELECT state FROM items WHERE id='i0'").get().state, 'NEW', 'backup is pre-migration');
     } finally { old.close(); }
   } finally { bridge.close(); }
+});
+
+test('migrateV5 drops dead items columns, keeps rows, and writes a restore point', () => {
+  const dir = tmpDir('migrate-v5');
+  const file = path.join(dir, 'bridge.db');
+  const { DatabaseSync } = require('node:sqlite');
+  const raw = new DatabaseSync(file);
+  raw.exec(`
+    CREATE TABLE items (id TEXT PRIMARY KEY, account TEXT NOT NULL, target TEXT NOT NULL,
+      state TEXT NOT NULL, idem_key TEXT NOT NULL,
+      priority INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, mutated INTEGER NOT NULL DEFAULT 0,
+      next_run_at INTEGER NOT NULL DEFAULT 0, payload_json TEXT, session_json TEXT, recon_json TEXT,
+      result_json TEXT, drift_json TEXT, error_code TEXT, error_msg TEXT,
+      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(account,target), UNIQUE(idem_key));
+    CREATE TABLE accounts (email TEXT PRIMARY KEY, pass TEXT, state TEXT, class TEXT, session_json TEXT,
+      cookie_at INTEGER, last_login_at INTEGER, last_ip TEXT, review_count INTEGER NOT NULL DEFAULT 0,
+      last_review_at INTEGER, last_action_at INTEGER, updated_at INTEGER NOT NULL,
+      city TEXT, tz TEXT, locale TEXT, sticky_proxy_id TEXT, profile_dir TEXT, age_days INTEGER,
+      hidden_rate REAL, metro TEXT, proxy_session TEXT, link_attempts INTEGER DEFAULT 0, strikes INTEGER DEFAULT 0,
+      profile_json TEXT, home_address TEXT, profile_synced_at INTEGER);
+    CREATE TABLE targets (alias TEXT PRIMARY KEY, biz TEXT, name TEXT, city TEXT, tz TEXT,
+      hours_json TEXT, review_count INTEGER DEFAULT 0, enriched_at INTEGER, last_action_at INTEGER, updated_at INTEGER NOT NULL);
+    CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE observer_checks (id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL,
+      business_alias TEXT NOT NULL, review_encid TEXT NOT NULL, cohort_day INTEGER NOT NULL, due_at INTEGER NOT NULL,
+      checked_at INTEGER, bucket TEXT, raw_status TEXT, config_tag TEXT, UNIQUE(review_encid, cohort_day));
+    INSERT INTO items(id,account,target,state,idem_key,payload_json,session_json,recon_json,created_at,updated_at)
+      VALUES('keep1','a@x.com','biz-1','DONE','idem-1','{"text":"hello"}','{"cookies":[]}','{"x":1}',1,2);
+    INSERT INTO observer_checks(item_id,business_alias,review_encid,cohort_day,due_at)
+      VALUES('keep1','biz-1','REV1',1,999),('keep1','biz-1','REV1',3,999),('keep1','biz-1','REV1',7,999),('keep1','biz-1','REV1',30,999);
+    PRAGMA user_version=9;
+  `);
+  raw.close();
+  const b = new Bridge(file, {});
+  try {
+    assert.equal(b.schemaVersion(), 10);
+    const cols = b.db.prepare('PRAGMA table_info(items)').all().map(r => r.name);
+    assert.ok(!cols.includes('session_json'), 'items.session_json dropped');
+    assert.ok(!cols.includes('recon_json'), 'items.recon_json dropped');
+    assert.equal(b.get('keep1').state, 'DONE');
+    assert.equal(b.get('keep1').payload.text, 'hello');
+    assert.equal(Number(b.db.prepare('SELECT COUNT(*) n FROM observer_checks').get().n), 4);
+    const backups = fs.readdirSync(dir).filter(f => /^bridge\.db\.[a-z0-9]+-backup-.*\.db$/.test(f));
+    assert.ok(backups.length >= 1, 'v5 must snapshot before dropping columns');
+    assert.ok(backups.some(f => /\.v4-backup-/.test(f)), `pre-migration tag should be v4: ${backups.join(',')}`);
+    const old = new DatabaseSync(path.join(dir, backups[0]), { readOnly: true });
+    try {
+      const oldCols = old.prepare('PRAGMA table_info(items)').all().map(r => r.name);
+      assert.ok(oldCols.includes('session_json'), 'backup is pre-migration');
+    } finally { old.close(); }
+  } finally { b.close(); }
 });
 
 test('sqlite perf: composite indexes, batch upsert in one transaction, VACUUM INTO backup', () => {
@@ -335,4 +386,5 @@ test('events/runs go to append-only JSONL and secrets are masked', () => {
     assert.ok(lines[1].ts.includes('T'), 'timestamp must not be eaten by redaction');
   } finally { bridge.close(); }
 });
+
 

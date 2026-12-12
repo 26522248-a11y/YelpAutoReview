@@ -103,7 +103,7 @@ agent:
     yelpHost: www.yelp.com
     protocol: auto                  # auto | h1 | h2
     fingerprint: chrome             # chrome | node
-    actionTransport: browser        # browser (default) | impit (debug) | http
+    actionTransport: browser        # browser is the only supported mutation transport
     maxBodyBytes: 4194304
     reviewOrigin: biz-details-war-button
 
