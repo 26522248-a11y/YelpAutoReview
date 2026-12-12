@@ -160,6 +160,11 @@ function encidFromReviewShare(url, biz) {
   return m[2];
 }
 
+// DEPRECATED: this clamped every timestamp into 10:00-17:00 local and 2-9 days
+// ago, which is wrong for evening businesses and inconsistent with the seeder.
+// The single source of truth is content/timing.sampleTimeVisited(hours_json);
+// adapters must forward job.timeVisited verbatim. Kept only for callers/tests
+// that still import it.
 function timeVisitedFor(ts, tz, seedKey) {
   const dayMs = 86400e3;
   const nowMs = Date.now();

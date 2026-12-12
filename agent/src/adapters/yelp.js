@@ -10,6 +10,7 @@ const { proxyToUrl } = require('../net/proxyUrl');
 const hygiene = require('../ops/hygiene');
 const { launchStagger, closeBrowserAndProfile, isCdpDisconnectError, killBrowserTree, profileDirOfChild } = require('../ops/chrome');
 const { createSeededRng } = require('../core/sample');
+const { sampleTimeVisited } = require('../content/timing');
 
 const HOST = 'www.yelp.com';
 const DOC_VERIFY = 'b63898b6758757ed72037460fdc3aa902b09c4b2099947245537c2dd0c7cf34e';
@@ -24,7 +25,7 @@ const {
 const {
   tzOffsetMs, PAGE_MIN_BYTES, classifyPageLoad, ctaKindOf, pickReviewCta,
   editorLengthVerdict, REVIEW_CTA_PICK_FN, REVIEW_CTA_CLICK_JS, journeyProbeJs,
-  encidFromReviewShare, timeVisitedFor,
+  encidFromReviewShare,
 } = dom;
 
 class YelpAdapter {
@@ -224,11 +225,23 @@ class YelpAdapter {
         || 'biz-details-war-button',
     };
     if (job.timeVisited !== false) {
-      const tz = job.tz || (this.cfg && this.cfg.recon && this.cfg.recon.defaultTz) || null;
-      // ExecuteEngine samples timeVisited from the target's hours_json. Respect
-      // it verbatim; timeVisitedFor() is only the no-hours fallback.
+      // ExecuteEngine samples timeVisited from the target's real hours_json
+      // (evening businesses included). That value is the single source of truth:
+      // it is forwarded verbatim and later stored in result.timeVisited. Only a
+      // caller that never sampled (no hours, adapter used standalone) falls back
+      // to the generic 11:00-20:00 window here.
       const direct = Number(job.timeVisited);
-      input.timeVisited = Number.isFinite(direct) && direct > 0 ? direct : timeVisitedFor(job.ts, tz, job.id);
+      if (Number.isFinite(direct) && direct > 0) {
+        input.timeVisited = direct;
+      } else {
+        input.timeVisited = sampleTimeVisited({
+          now: Date.now(),
+          seed: `adapter:${job.id || job.alias || 'unknown'}`,
+          hours: { open: 11, close: 20, days: [0, 1, 2, 3, 4, 5, 6] },
+          minDays: 1,
+          maxDays: 21,
+        }).ts;
+      }
     }
     return input;
   }
@@ -1336,7 +1349,9 @@ class YelpAdapter {
         if (journey.origin) origin = journey.origin;
         // The /biz page already carries the hours text. Recompute timeVisited
         // from it before the form is filled, so a missing hours_json does not
-        // force an extra browser or a second navigation.
+        // force an extra browser or a second navigation. The resolved value is
+        // used as-is (no clamp back into a 10:00-17:00 window): a 18:00-23:00
+        // business must produce an evening timestamp.
         if (typeof input.resolveVisit === 'function' && journey.hours) {
           try {
             const ts = input.resolveVisit(journey.hours);
@@ -1346,7 +1361,6 @@ class YelpAdapter {
             }
           } catch (e) { /* hours are soft: keep the sampled fallback */ }
         }
-        if (journey.tz && !input.timeVisited) input.timeVisited = timeVisitedFor(input.ts, journey.tz, input.id);
       }
 
       const pageError = () => {

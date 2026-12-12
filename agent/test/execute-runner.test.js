@@ -242,8 +242,58 @@ test('hours are backfilled from the journey and timeVisited stays inside them', 
 });
 
 
-test('timeVisited falls back to 11:00-20:00 and schedules four observer cohorts', async () => {
-  const dir = tmpDir('hours-default');
+test('evening hours keep the evening hour and the 15-days-ago date (no 10-17 clamp)', async () => {
+  const dir = tmpDir('hours-evening');
+  pinAccount(dir); pinTarget(dir, 'biz-1', { hoursJson: JSON.stringify({ open: 18, close: 23, days: [0, 1, 2, 3, 4, 5, 6] }) });
+  seedItem(dir);
+  const fifteenDaysAgo = Math.floor((Date.now() - 15 * 86400e3) / 1000);
+  // A visit 15 days back at 19:30 local (UTC-8 in winter -> 03:30Z next day).
+  const visitTs = fifteenDaysAgo - (fifteenDaysAgo % 86400) + 19 * 3600;
+  let sent = null;
+  const b0 = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const row = b0.db.prepare('SELECT payload_json FROM items').get();
+    const payload = JSON.parse(row.payload_json);
+    payload.timeVisited = visitTs;
+    b0.db.prepare('UPDATE items SET payload_json=?').run(JSON.stringify(payload));
+  } finally { b0.close(); }
+  const adapter = {
+    openProfile: async () => ({ loggedIn: true, loginRequired: false, browser: fakeBrowser(), session: { cookies: [{ name: 'zss', value: 'v' }], ua: 'ua' } }),
+    create: async (ctx, job) => {
+      sent = Number(job.timeVisited);
+      const direct = Number(job.timeVisited);
+      if (job.onPhase) await job.onPhase('submit');
+      return { status: 200, verdict: 'created', encid: 'REV-E', shape: {}, timeVisited: direct };
+    },
+    close() {},
+  };
+  const { res } = await runJobWith(dir, adapter);
+  assert.equal(res.state, 'DONE');
+  assert.equal(sent, visitTs, 'the sampled timestamp reaches the adapter untouched');
+  const b = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const row = b.db.prepare('SELECT result_json FROM items').get();
+    const result = JSON.parse(row.result_json);
+    assert.equal(Number(result.timeVisited), visitTs, 'payload and result_json agree exactly');
+    const daysAgo = (Date.now() / 1000 - Number(result.timeVisited)) / 86400;
+    assert.ok(daysAgo > 14 && daysAgo < 16, `daysAgo=${daysAgo}`);
+  } finally { b.close(); }
+});
+
+test('adapter fallback samples inside 11:00-20:00 when no timeVisited is supplied', () => {
+  const adapter = Object.create(YelpAdapter.prototype);
+  adapter.cfg = { adapters: {}, recon: {} };
+  const input = adapter._createInput({ biz: 'B', text: TEXT, rating: 5, id: 'item-fb', alias: 'biz-fb' });
+  const d = new Date(Number(input.timeVisited) * 1000);
+  const hour = d.getUTCHours();
+  assert.ok(hour >= 11 && hour <= 19, `hour=${hour}`);
+  const daysAgo = (Date.now() / 1000 - Number(input.timeVisited)) / 86400;
+  assert.ok(daysAgo >= 1 && daysAgo <= 22, `daysAgo=${daysAgo}`);
+  // Explicit false means "do not send a visit date at all".
+  assert.equal(adapter._createInput({ biz: 'B', text: TEXT, rating: 5, timeVisited: false }).timeVisited, undefined);
+});
+
+test('timeVisited falls back to 11:00-20:00 and schedules four observer cohorts', async () => {  const dir = tmpDir('hours-default');
   pinAccount(dir); pinTarget(dir, 'biz-1', { hoursJson: null }); seedItem(dir);
   const { res, row } = await runJobWith(dir, profileAdapter());
   assert.equal(res.state, 'DONE');
