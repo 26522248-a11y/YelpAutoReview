@@ -955,7 +955,9 @@ function pruneCache(dir, hours) {
 function cmdBackup(ctx) {
   const f = ctx.args.flags;
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const out = f.out ? path.resolve(ctx.root, f.out) : `${ctx.cfg.bridge.file}.v1-backup-${stamp}.db`;
+  // Canonical name. Older builds wrote `.v1-backup-*`; retention still reads
+  // both shapes so an existing backup directory keeps working.
+  const out = f.out ? path.resolve(ctx.root, f.out) : `${ctx.cfg.bridge.file}.backup-${stamp}.db`;
   const r = ctx.bridge.backupDatabase(out);
   if (!r.ok) {
     throw new AppError(CODES.CONFIG_ERROR, `backup failed: ${r.error}`, {

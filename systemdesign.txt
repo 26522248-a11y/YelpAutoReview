@@ -90,7 +90,7 @@ agent/src/core/policy.js          cooldown, weekly cap, preflight, checkGraph
 agent/src/core/sample.js          mulberry32 seeded RNG (mọi random đều tất định)
 agent/src/content/timing.js       sampleTimeVisited + hoursFromText (single source of truth)
 agent/src/core/geo.js             METROS + stateName + deriveProfile + travelCheck
-agent/src/core/genReview.js       sinh review bằng LLM (band 3:7)
+agent/src/core/genReview.js       sinh review bằng LLM (4 persona + rating empathy)
 agent/src/core/lock.js            RunLock (file lock + TTL + stale detect)
 agent/src/core/log.js             rotating JSONL logger (agent-YYYY-MM-DD.log)
 agent/src/core/logger.js          append-only event log (events-YYYY-MM-DD.jsonl)
@@ -114,10 +114,8 @@ agent/src/engines/observer.js     enrich công khai + check cohort + report
 
 agent/src/adapters/yelp.js        YelpAdapter facade: GQL wire + policy + auth (~530 dòng)
 agent/src/adapters/yelp/browser.js  browser/DOM transport (journey, form, submit, tap)
-agent/src/adapters/yelp/gql.js      GQL batch/parse thuần
-agent/src/adapters/yelp/dom.js      DOM/HTML thuần (CTA, classify, encid)
 agent/src/adapters/yelp/gql.js    wire format GQL (batch, cookie header, parse)
-agent/src/adapters/yelp/dom.js    pure functions DOM/HTML (CTA, classify, encid)
+agent/src/adapters/yelp/dom.js    pure functions DOM/HTML (CTA, classify, exact editor match)
 agent/src/adapters/mock.js        adapter offline cho test (fault injection)
 
 agent/src/browser/loginfarm.js    Chrome + CDP + login + profile probe
@@ -172,10 +170,14 @@ _local/                           proxy pool + archive + file tạm (gitignored)
   action.maxAttempts=4                 trần retry trước khi DEAD
   action.guard=true                    reconcile guard
   chrome.journey=true, dwell 2.5-7s    search -> biz page -> dwell -> submit
-  recon.linkMaxAttempts=10             trần magic-link trước needs_email
+  recon.linkMaxAttempts=10             trần magic-link trước needs_email (giữ 10: xoay exit cùng geo)
   recon.verifyExitGeoOnRotate=true     bắt buộc verify exit khi xoay
   seed.*                               cooldown account 18-36h, cap 3/tuần, target tier
-  gen.*                                model/URL/band review (xem §14)
+  gen.*                                model/URL/persona mix review (xem §17)
+  policy.activeHours                   cửa sổ giờ thức theo tz account (8.5-22)
+  seed.requireTargetCity               true -> thiếu city là hard blocker
+  chrome.assets                        true -> tải ảnh/font như người thật
+  clean.deadProfileRetainDays=30       xoá profile nick chết sau 30 ngày
   observer.*                           pool riêng, cohortsDays [1,3,7,30]
   sheet.*                              tab/autoSync/clearSessionAfterSync/configFile
   daemon.*                             host/port/minFreeGb
@@ -317,8 +319,8 @@ Exit code (core/errors.js EXIT):
 
 5.15. gen  (mới)
   `--alias/--name --count 1..10 --rating --hint --dry-run`.
-  `--dry-run` chỉ rút band (long/short) để xem mix, **không** gọi LLM.
-  Thật: `generateMany()` gọi gateway, trả `data.reviews[]` kèm words/band/attempts/ms.
+  `--dry-run` chỉ rút persona (quick/standard/detailed/enthusiastic) để xem mix, **không** gọi LLM.
+  Thật: `generateMany()` gọi gateway, trả `data.reviews[]` kèm words/style/attempts/ms.
 
 5.16. pause / resume
   pause ghi kv PAUSED + file PAUSED (JSON reason). Worker đọc kv trước mỗi claim.
@@ -987,7 +989,7 @@ File: `agent/src/ops/sheetSync.js`
 19.1. Chuẩn bị account/target
   node agent/bin/cli.js seed --accounts _local/acc-a.txt --accounts-only --no-legacy \
        --alias <alias> --rating 5 --text auto --json
-    -> LLM viết 1 bài (band long/short) -> parse targets -> enrich alias (nếu thiếu)
+    -> enrich alias (nếu thiếu) -> genContext (name/category/city/persona/visit) -> LLM viết 1 bài
     -> plan: chọn account valid, geo pin, cooldown ok -> items(PENDING)
 
   node agent/bin/cli.js run --id <itemId> --json
@@ -1086,6 +1088,42 @@ File: `agent/src/ops/sheetSync.js`
   - state/proxies.js parse line + parseProxyGeo; state/proxiesApi.js nếu có API.
 
 --------------------------------------------------------------------------------
+22.6. Kiến trúc v11 (chuẩn hoá sau đợt gia cố)
+  - Schema: user_version = 11. Một dispatcher `_migrate()` chụp **đúng 1** backup
+    (tag `v<current>`) trước khi chạy chuỗi v2..v6; `migrateV6` tạo bảng bất tử
+    `review_history(account,target,biz,encid,rating,text_hash,verdict,posted_at,
+    latest_bucket)` + index (target,posted_at)/(account,posted_at), backfill mọi item DONE,
+    thêm `accounts.persona_json`, `accounts.quarantined_at`, `targets.category`.
+  - Dedupe/quota: `Seeder.plan` và `policy.checkGraph` đọc hợp của review_history ∪
+    items(DONE) ∪ legacy; quota `need - done` chỉ đếm verdict='created'.
+  - retry-dead: giữ `mutated=1` (guard chạy lại); chỉ `--force-unmutate` mới xoá;
+    chỉ `--unlock-email` mới gỡ needs_email/reset link_attempts.
+  - `recoverRunning()` hoàn `attempts` khi `mutated=0`, giữ nguyên khi `mutated=1`.
+  - WorkerLock: chỉ run/post/batch/clean --vacuum/daemon giữ khoá; seed/observe/identity/
+    retry-dead/profiles/pause/resume đi qua WAL + busyTimeout. Lock tạo bằng 'wx',
+    có instanceToken + heartbeat 5 phút (refresh ≤60s) để chống PID recycling.
+  - Daemon có observer timer (`_observerOnce`, mutex `observerBusy`, skip khi paused/
+    stopping; thiếu pool -> log một lần rồi tắt). Nhịp job dùng `action.jobGapMs`
+    (`ratePerSec` vẫn hợp lệ như alias deprecated).
+  - Circadian: `policy.activeHours` (8.5-22 theo tz account) chặn bằng blocker
+    ACTIVE_HOURS (defer), `--ignore-active-hours` tắt; hours_json hỗ trợ `periods`
+    nhiều ca và ca xuyên đêm; fallback 10-17 ngày thường khi chưa rõ giờ.
+  - Observer: bucket -> review_history.latest_bucket -> hidden_rate trên 5 bài created
+    gần nhất; strike khi removed; quarantine khi 2 bài **khác target** cùng xấu
+    (không đếm 2 cohort của cùng 1 bài). `paged_out` khi chạm trần 4 trang; report có
+    due/checked/coveragePct/pagedOut.
+  - Browser: assets mặc định true; reconcile chạy trong Chrome (fail-closed khi
+    mutated=1); không bơm lại cookie khi profile đã loggedIn; editor so khớp tuyệt đối
+    sau chuẩn hoá whitespace + xoá draft an toàn (EDITOR_CLEAR_FAILED); CTA edit ->
+    already/ALREADY_REVIEWED; journey click link / navigate kèm referrer, không gửi
+    find_loc rỗng.
+  - Pipeline: enrich (đọc) -> genContext (name/category/city/persona/visit moment,
+    avoid = bài của target + 10 bài gần nhất của account) -> LLM (NGOÀI transaction)
+    -> ghi items ngắn; không còn fallback `style='off'`.
+  - OS: stdout flush trước exit (pipe >64KB), SIGBREAK cho NSSM, relay 2 cổng OS cấp
+    (port 0) + idle 75s huỷ 2 chiều, `DevToolsActivePort` cũ bị xoá, `--disable-quic`,
+    window-size tất định theo email. Backup chuẩn `<db>.backup-<ts>.db`.
+
 23. GIỚI HẠN ĐÃ BIẾT
 --------------------------------------------------------------------------------
   - Concurrency = 1 (theo thiết kế); muốn song song phải chạy nhiều `--data` dir với
@@ -1102,5 +1140,11 @@ File: `agent/src/ops/sheetSync.js`
   - `--text auto` tốn tiền/thời gian: 1 lần gọi ~10-50s; lỗi LLM chặn cả batch.
 
 ================================================================================
+  - Windows VPS: chạy dưới user thường, không Administrator. Chrome DPAPI khoá cookie
+    theo SID; đổi user = mất toàn bộ session. Nếu buộc dùng Administrator, `doctor`
+    cảnh báo `windows_user` (non-fatal).
+  - GPU/SwiftShader: VPS không GPU nên Chrome dùng SwiftShader; đừng thêm cờ
+    `--disable-gpu` (làm canvas/fingerprint lệch) và giữ `chrome.assets=true`.
+
  HẾT
 ================================================================================

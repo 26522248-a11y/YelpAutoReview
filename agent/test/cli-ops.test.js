@@ -286,6 +286,15 @@ test('backup CLI creates a readable snapshot via VACUUM INTO', () => {
 });
 
 
+test('backup uses the canonical <db>.backup-<ts>.db name', () => {
+  const dir = tmpDir('backup-name');
+  const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
+  try { bridge.seedItems([{ account: 'b@x.com', target: 'biz-b', payload: { alias: 'biz-b', text: 'a long enough review body here' } }]); } finally { bridge.close(); }
+  const res = runCli(['backup', '--data', dir, '--json']);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(path.basename(res.json.data.file), /^bridge\.db\.backup-.*\.db$/);
+});
+
 test('import-done locks stage completed pairs as DONE and never refires', () => {
   const stage = tmpDir('stage-src');
   const src = new Bridge(path.join(stage, 'bridge.db'), {});

@@ -79,7 +79,8 @@ node agent/bin/cli.js batch --accounts <file> --targets <file> --limit 3 --json
 # batch --text auto chỉ cho --limit <= 3; trên 3 phải pre-generate bằng gen --out
 ```
 
-`--text auto` = mỗi target được LLM viết 1 bài trước khi seed, rút theo 4 persona
+`--text auto` = mỗi target được LLM viết 1 bài trước khi seed (sau enrich, kèm category/city/
+persona/visit moment), rút theo 4 persona
 (quick 25% / standard 45% / detailed 20% / enthusiastic 10%; dải từ 25-400, style chi tiết
 nằm trong `config.yaml` mục `gen.styles`). Cần `LLM_API_KEY` trong env. Dry-run **không**
 gọi LLM (đánh dấu `gen: deferred` để giữ bất biến 0 mạng).
@@ -191,10 +192,16 @@ Snapshot: `agent/data/debug_snapshots/latest_drift.{html,json}`.
   4 persona theo weight: quick 25% (25-75 từ), standard 45% (75-160), detailed 20% (160-320),
   enthusiastic 10% (40-130, tối đa 2 dấu `!`). Validate theo style + chốt chống trùng
   (mở đầu cấm, cliché, 6 từ đầu, Jaccard ≥ 0.40). `batch --text auto` giới hạn `--limit <= 3`.
-- Schema: `user_version = 10`. `items` KHÔNG có `session_json`/`recon_json` (migrateV5 drop,
-  luôn tạo backup trước). Auth nằm ở `accounts.session_json`.
+- Schema: `user_version = 11`. `items` KHÔNG có `session_json`/`recon_json`; có bảng bất tử
+  `review_history` (verdict created/already, latest_bucket) + `accounts.persona_json`/
+  `quarantined_at` + `targets.category`. Migration luôn tạo đúng 1 backup (tag `v<current>`).
+  Auth nằm ở `accounts.session_json`.
 - `adapters.actionTransport` chỉ nhận `browser`; GQL create không page load bị chặn.
 - `npm run typecheck` (`tsc -p tsconfig.json`, checkJs) phải 0 lỗi cùng với `npm test`.
+- `retry-dead` mặc định GIỮ `mutated=1`, không gỡ needs_email; chỉ `--force-unmutate` /
+  `--unlock-email` mới đổi. WorkerLock chỉ áp cho run/post/batch/daemon/clean --vacuum.
+- `policy.activeHours` (8.5-22 theo tz account) + `--ignore-active-hours`; magic-link vẫn
+  tối đa 10 lần xoay exit cùng geo. Backup mặc định `<db>.backup-<ts>.db`.
 
 ## 9. Model routing
 

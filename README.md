@@ -57,6 +57,10 @@ node agent/bin/cli.js batch --accounts inbox.txt --targets targets.txt --limit 3
 # quality gate
 tsc -p tsconfig.json        # = npm run typecheck, 0 errors
 
+# schema 11: review_history is permanent; clean never archives it
+node agent/bin/cli.js backup --json            # -> bridge.db.backup-<ts>.db
+node agent/bin/cli.js retry-dead --id <id> --unlock-email --force-unmutate --json
+
 # queue thủ công
 node agent/bin/cli.js seed --accounts inbox.txt --targets maps.txt --limit 10 --json
 node agent/bin/cli.js run --limit 3 --json
