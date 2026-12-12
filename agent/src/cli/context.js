@@ -50,6 +50,12 @@ function errorEnvelope(cmd, e, startedAt) {
   });
 }
 
+// Signals a CLI process must treat as a graceful stop. NSSM uses CTRL_BREAK
+// (SIGBREAK) on Windows; registering it only there keeps POSIX untouched.
+function signalNames(platform = process.platform) {
+  return platform === 'win32' ? ['SIGINT', 'SIGTERM', 'SIGBREAK'] : ['SIGINT', 'SIGTERM'];
+}
+
 function jsonHintOf(argv) {
   return argv.includes('--json') || process.env.AGENT_JSON === '1' || !process.stdout.isTTY;
 }
@@ -105,6 +111,7 @@ async function runCli(argv) {
   let readOnlyCmd = false;
   let hardTimer = null;
   let sigTimer = null;
+  let alertAfterClose = null;
   const controller = new AbortController();
 
   const finalize = () => {
@@ -113,8 +120,9 @@ async function runCli(argv) {
     if (sigTimer) clearTimeout(sigTimer);
     process.removeListener('uncaughtException', onFatal);
     process.removeListener('unhandledRejection', onFatal);
-    process.removeListener('SIGINT', onSignal);
-    process.removeListener('SIGTERM', onSignal);
+    for (const sig of signalNames()) {
+      try { process.removeListener(sig, onSignal); } catch (e) { /* not registered */ }
+    }
   };
 
   const onFatal = (e) => {
@@ -152,8 +160,9 @@ async function runCli(argv) {
 
   process.once('uncaughtException', onFatal);
   process.once('unhandledRejection', onFatal);
-  process.once('SIGINT', onSignal);
-  process.once('SIGTERM', onSignal);
+  for (const sig of signalNames()) {
+    try { process.once(sig, onSignal); } catch (e) { /* signal unsupported */ }
+  }
 
   try {
     try {
@@ -321,15 +330,19 @@ async function runCli(argv) {
   } catch (e) {
     const env = errorEnvelope(parsed ? parsed.cmd : 'unknown', e, startedAt);
     emit(env, jsonMode);
-    spawnAlert(cfg, parsed ? parsed.cmd : 'unknown', env);
     finalize();
+    // Spawn the alert only after the DB and log streams are closed, so the
+    // detached child cannot inherit an open bridge.db / .log handle on Windows.
+    alertAfterClose = { cfg, cmd: parsed ? parsed.cmd : 'unknown', env };
     return { env, exit: env.exit };
   } finally {
     try { if (lock) lock.release(); } catch (e) {}
     try { if (forensics) forensics.close(); } catch (e) {}
     try { if (bridge) bridge.close(); } catch (e) {}
+    try { if (log && typeof log.close === 'function') log.close(); } catch (e) {}
+    if (alertAfterClose) spawnAlert(alertAfterClose.cfg, alertAfterClose.cmd, alertAfterClose.env);
     cleanup.dispose();
   }
 }
 
-module.exports = { runCli, exitForError, errorEnvelope, jsonHintOf, readLock };
+module.exports = { runCli, exitForError, errorEnvelope, jsonHintOf, readLock, signalNames };

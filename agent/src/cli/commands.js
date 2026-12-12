@@ -84,7 +84,7 @@ async function controlRequest(cfg, path, method = 'GET') {
     const res = await fetch(controlUrl(cfg, path), {
       method,
       headers: { 'x-control-token': token, 'x-agent-token': token },
-      signal: AbortSignal.timeout(300),
+      signal: AbortSignal.timeout(1500),
     });
     if (!res.ok) return null;
     return await res.json();
@@ -1150,6 +1150,13 @@ async function cmdDoctor(ctx) {
     const st = fs.statfsSync(ctx.cfg.dataDir);
     const gb = (st.bavail * st.bsize) / 1e9;
     add('disk', gb > 1, `${gb.toFixed(2)} GB free`, 'Free at least 1 GB', false);
+  // Chrome DPAPI binds cookies to the user SID; running as Administrator keeps
+  // profiles in a shared, privileged context. Non-fatal: warn, do not block.
+  if (process.platform === 'win32') {
+    const user = String(process.env.USERNAME || '');
+    const admin = /^administrator$/i.test(user) || !!(process.env.USERPROFILE && /\\Administrator$/i.test(process.env.USERPROFILE));
+    add('windows_user', true, admin ? `elevated (${user || 'Administrator'})` : (user || 'user'), 'Run under a dedicated non-admin Windows account so DPAPI/Chrome profiles stay per-user', false);
+  }
   } catch (e) { /* statfs unsupported */ }
   const integrity = ctx.bridge.integrity();
   add('bridge', integrity.ok, integrity.ok ? 'quick_check ok' : JSON.stringify(integrity.result || integrity.error), 'Restore bridge.db from backup', true);

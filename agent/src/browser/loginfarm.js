@@ -13,6 +13,45 @@ const { fromCdp, yelpOnly } = require('./cookies');
 const { sleep } = require('./http');
 
 const DEFAULT_SITEKEY = '6660d4df-1884-4ac6-a933-e5f3bd460946';
+// A relay socket that has been silent for this long is a half-open leak.
+const RELAY_IDLE_MS = 75 * 1000;
+const WINDOW_SIZES = [[1366, 768], [1440, 900], [1536, 864], [1600, 900], [1920, 1080]];
+
+// Deterministic desktop size per account: one hardcoded 1000x780 for every
+// account is a fingerprint. Hash keeps it stable across retries.
+function windowSizeFor(seed) {
+  let h = 0;
+  for (const ch of String(seed || 'default')) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  return WINDOW_SIZES[h % WINDOW_SIZES.length];
+}
+
+// Bidirectional relay: idle timeout + error/close destroy both ends.
+function pipeRelay(a, b, live) {
+  live.add(a);
+  let timer = null;
+  const kill = () => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    try { a.destroy(); } catch (e) { /* ignore */ }
+    try { b.destroy(); } catch (e) { /* ignore */ }
+    live.delete(a);
+  };
+  const bump = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(kill, RELAY_IDLE_MS);
+    if (timer.unref) timer.unref();
+  };
+  a.on('data', bump);
+  b.on('data', bump);
+  a.on('error', kill);
+  b.on('error', kill);
+  a.on('close', kill);
+  b.on('close', kill);
+  a.pipe(b);
+  b.pipe(a);
+  bump();
+  return kill;
+}
 const DEFAULT_POST = '/login/%6E%65%77%61%6A%61%78';
 const CHROME = process.env.CHROME || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
 
@@ -44,8 +83,7 @@ function relay(ref, live) {
       const sock = await openTunnel(ref.px, host, port, 20000);
       cs.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       if (head && head.length) sock.write(head);
-      sock.pipe(cs); cs.pipe(sock);
-      sock.on('error', () => cs.destroy()); cs.on('error', () => sock.destroy());
+      pipeRelay(cs, sock, live);
     } catch (e) { try { cs.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch (x) {} }
   });
   return s;
@@ -58,14 +96,13 @@ const listen = (s, p) => new Promise(r => {
 
 async function openBrowser(o = {}) {
   const ref = { px: o.proxy }, live = new Set();
-  let rl = null, LP = 0;
-  for (let k = 0; k < 12 && !rl; k++) {
-    LP = 20000 + Math.floor(Math.random() * 20000);
-    const s = relay(ref, live);
-    if (!(await listen(s, LP))) rl = s; else try { s.close(); } catch (e) {}
-  }
-  if (!rl) throw new Error('relay listen fail');
-  const CP = LP + 1;
+  // Two independent OS-assigned ports: the relay gets one via listen(0) and
+  // Chrome publishes its CDP port through DevToolsActivePort. relayPort + 1 is
+  // no longer reserved, so it cannot collide with another session.
+  const rl = relay(ref, live);
+  if (await listen(rl, 0)) { try { rl.close(); } catch (e) {} throw new Error('relay listen fail'); }
+  const LP = Number((/** @type {any} */ (rl.address()) || {}).port || 0);
+  const [WIN_W, WIN_H] = windowSizeFor(o.seed || o.profileDir || o.proxy || 'default');
   const udd = o.profileDir
     ? path.resolve(o.profileDir)
     : path.join(os.tmpdir(), 'yfarm-' + process.pid + '-' + Date.now() + '-' + Math.random().toString(36).slice(2, 5));
@@ -76,14 +113,15 @@ async function openBrowser(o = {}) {
   try { fs.mkdirSync(CDD, { recursive: true }); } catch (e) {}
   const flags = [
     '--no-first-run', '--no-default-browser-check', '--disable-blink-features=AutomationControlled',
-    '--window-size=1000,780', '--lang=' + (o.locale || 'en-US'), '--user-data-dir=' + udd,
+    '--window-size=' + WIN_W + ',' + WIN_H, '--lang=' + (o.locale || 'en-US'), '--user-data-dir=' + udd,
+    '--disable-quic',
     // Never leak the real IP through WebRTC: all non-proxied UDP is disabled.
     '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
     '--disable-background-timer-throttling', '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
     '--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,Prerender2,SpeculationRulesPrefetch',
     ...(o.assets === false ? ['--blink-settings=imagesEnabled=false', '--disable-remote-fonts'] : []),
     '--disk-cache-dir=' + CDD, '--disk-cache-size=' + (64 * 1024 * 1024), '--media-cache-size=1',
-    '--proxy-server=http://127.0.0.1:' + LP, '--remote-debugging-port=' + CP, 'about:blank',
+    '--proxy-server=http://127.0.0.1:' + LP, '--remote-debugging-port=0', 'about:blank',
   ];
   const chrome = spawn(CHROME, flags, { stdio: 'ignore', windowsHide: true });
   try {
@@ -99,6 +137,19 @@ async function openBrowser(o = {}) {
     }
   }, 5000);
   wd.unref && wd.unref();
+  // Chrome writes the chosen port to <udd>/DevToolsActivePort (line 1). A stale
+  // file from a previous session is deleted by prepareProfileLaunch above.
+  const portFile = path.join(udd, 'DevToolsActivePort');
+  let CP = 0;
+  for (let k = 0; k < 600 && !CP; k++) {
+    await sleep(100);
+    try {
+      const line = String(fs.readFileSync(portFile, 'utf8')).split(/\r?\n/)[0].trim();
+      const n = Number(line);
+      if (Number.isInteger(n) && n > 0) CP = n;
+    } catch (e) { /* not written yet */ }
+  }
+  if (!CP) { try { chrome.kill(); } catch (e) {} try { rl.close(); } catch (e) {} throw new Error('cdp port not published'); }
   let ws = null;
   for (let k = 0; k < 400 && !ws; k++) {
     await sleep(100);
@@ -739,4 +790,4 @@ async function createInPage(B, lane, payload) {
   return { status: o.s || 0, text: String(o.b || '') };
 }
 
-module.exports = { loginFarm, openBrowser, createInPage, captureSession, setupTab, hydrate, arm, mint, csrfOf, checkProfileSession, classifyLoginResponse, relay, locationFromCookies, formatAddress, PROFILE_IN_PAGE, PROFILE_FULL_IN_PAGE, DEFAULT_POST };
+module.exports = { loginFarm, openBrowser, createInPage, captureSession, setupTab, hydrate, arm, mint, csrfOf, checkProfileSession, classifyLoginResponse, relay, pipeRelay, windowSizeFor, locationFromCookies, formatAddress, PROFILE_IN_PAGE, PROFILE_FULL_IN_PAGE, DEFAULT_POST };

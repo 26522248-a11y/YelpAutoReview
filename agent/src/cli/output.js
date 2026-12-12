@@ -6,13 +6,37 @@
 const fs = require('fs');
 const { redactDeep, redactText } = require('../core/redact');
 
+// Windows pipes truncate a >64KB write if the process exits before the buffer
+// drains. Every emit goes through one ordered queue and the CLI awaits
+// flushStdout() (with a hard 2s cap) before process.exit.
+let pending = Promise.resolve();
+
+function writeStdoutAsync(text) {
+  return new Promise((/** @type {(v?: any) => void} */ resolve) => {
+    const done = () => resolve();
+    const out = process.stdout;
+    if (!out || out.destroyed || typeof out.write !== 'function') {
+      try { fs.writeSync(1, Buffer.from(text, 'utf8')); } catch (e) { /* nothing left to try */ }
+      return done();
+    }
+    try {
+      out.write(text, done);
+      if (out.writableNeedDrain) out.once('drain', done);
+    } catch (e) { done(); }
+  });
+}
+
 function writeStdout(text) {
-  const buf = Buffer.from(text, 'utf8');
-  try {
-    fs.writeSync(1, buf);
-  } catch (e) {
-    try { process.stdout.write(text); } catch (x) { /* nothing left to try */ }
-  }
+  pending = pending.then(() => writeStdoutAsync(text)).catch(() => {});
+  return pending;
+}
+
+// Resolve once everything written so far has been flushed, or after maxMs.
+async function flushStdout(maxMs = 2000) {
+  await Promise.race([
+    pending.catch(() => {}),
+    new Promise(resolve => setTimeout(resolve, Math.max(1, Number(maxMs) || 2000))),
+  ]);
 }
 
 function buildEnvelope(opts = {}) {
@@ -109,4 +133,4 @@ function suggestNext({ status, outcome, cmd } = {}) {
   return [...new Set(next)].slice(0, 6);
 }
 
-module.exports = { emit, buildEnvelope, suggestNext, writeStdout, humanLines };
+module.exports = { emit, buildEnvelope, suggestNext, writeStdout, flushStdout, humanLines };

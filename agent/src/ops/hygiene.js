@@ -54,7 +54,14 @@ function isThrowawayProfile(dir) {
 // writer for an account, so a lock that exists here is stale.
 function prepareProfileLaunch(profileDir) {
   if (!profileDir) return [];
-  return cleanStaleProfileLocks(profileDir);
+  const removed = cleanStaleProfileLocks(profileDir);
+  // Always drop the previous CDP port: with --remote-debugging-port=0 a stale
+  // DevToolsActivePort would point at a dead port from the last session.
+  try {
+    const f = path.join(profileDir, 'DevToolsActivePort');
+    if (fs.existsSync(f)) { fs.unlinkSync(f); removed.push('DevToolsActivePort'); }
+  } catch (e) { /* best effort */ }
+  return removed;
 }
 
 // After close: a persistent account profile keeps Cookies/Local Storage/etc and

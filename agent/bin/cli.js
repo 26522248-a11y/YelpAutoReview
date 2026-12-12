@@ -7,14 +7,18 @@ const { runCli } = require('../src/cli/context');
 
 const start = Date.now();
 
+const { flushStdout } = require('../src/cli/output');
+
 runCli(process.argv.slice(2))
-  .then(result => {
+  .then(async result => {
     const code = result && Number.isFinite(result.exit) ? result.exit : 0;
     process.exitCode = code;
-    // Guarantee termination even if a stray socket/timer survived the command.
-    setTimeout(() => process.exit(code), 25);
+    // Flush the whole envelope before exiting: a 25ms timer truncated JSON
+    // larger than the pipe buffer on Windows.
+    await flushStdout(2000);
+    process.exit(code);
   })
-  .catch(err => {
+  .catch(async err => {
     // Last-resort guard: never leak a stack trace into an agent's context.
     const json = process.argv.includes('--json') || process.env.AGENT_JSON === '1' || !process.stdout.isTTY;
     const env = {
@@ -32,5 +36,6 @@ runCli(process.argv.slice(2))
       if (json) process.stdout.write(JSON.stringify(env) + '\n');
       else process.stderr.write(`FAIL bootstrap: ${env.error.message}\n`);
     } catch (e) { /* nothing left */ }
+    await flushStdout(2000);
     process.exit(1);
   });

@@ -25,10 +25,15 @@ class Forensics {
 
   async _outline(body) {
     if (body == null) return { outline: '[no body]', kind: 'none', nodes: 0, truncated: false };
-    const text = typeof body === 'string' ? body : JSON.stringify(body);
+    // Cap the raw string BEFORE any regex/sanitize work: a multi-MB body used to
+    // block the event loop for seconds on a drift.
+    const RAW_CAP = 2 * 1024 * 1024;
+    let text = typeof body === 'string' ? body : JSON.stringify(body);
+    let rawTruncated = false;
+    if (text.length > RAW_CAP) { text = text.slice(0, RAW_CAP); rawTruncated = true; }
     if (/^\s*</.test(text)) {
       const s = sanitizeHtml(text, { maxNodes: this.maxNodes });
-      return { ...s, kind: 'html' };
+      return { ...s, kind: 'html', rawTruncated };
     }
     const shape = shapeOf(text);
     const lines = [];

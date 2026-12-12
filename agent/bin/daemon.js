@@ -39,6 +39,11 @@ async function shutdown(sig) {
 
 process.once('SIGINT', () => shutdown('SIGINT'));
 process.once('SIGTERM', () => shutdown('SIGTERM'));
+// NSSM stop/restart on Windows arrives as CTRL_BREAK (SIGBREAK). shutdown() is
+// idempotent, so a second signal is a no-op.
+if (process.platform === 'win32') {
+  try { process.once('SIGBREAK', () => shutdown('SIGBREAK')); } catch (e) { /* unsupported */ }
+}
 
 process.once('uncaughtException', (err) => {
   alertFatal('daemon_uncaught_exception', err).finally(() => process.exit(1));

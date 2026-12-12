@@ -21,6 +21,11 @@ function maskScalar(v) {
 
 function redactText(input, max = 4000) {
   let t = String(input == null ? '' : input);
+  // Never run the regex battery over an unbounded string: this function is on
+  // the path for every log line and every JSON field. A 160KB value used to
+  // spend ~50s inside the email:password rule (quadratic backtracking).
+  const CAP = Math.max(4000, Number(max || 0) * 4);
+  if (t.length > CAP) t = t.slice(0, CAP);
   // header style: "cookie: a=b; c=d"
   t = t.replace(/\b(cookie|set-cookie)\s*:\s*[^\r\n]*/gi, '$1: ***');
   // name=value for auth-ish cookies
@@ -38,8 +43,9 @@ function redactText(input, max = 4000) {
     /\b(proxy|auth|cred|credential|account|login)\b(\s*[:=]?\s*)("?)[^\s,;"']{2,}:[^\s,;"']+(\3)/gi,
     '$1$2***:***',
   );
-  // bare email:password (never an ISO timestamp: the left side must be an email)
-  t = t.replace(/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}:[^\s,;"']+/g,
+  // bare email:password (never an ISO timestamp: the left side must be an email).
+  // Quantifiers are bounded so the rule stays linear on a long non-matching run.
+  t = t.replace(/[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,255}\.[A-Za-z]{2,24}:[^\s,;"']{1,256}/g,
     m => m.slice(0, m.lastIndexOf(':')) + ':***');
   // key=value / "key": "value"
   t = t.replace(/\b(password|passwd|pwd|token|authorization|api[_-]?key|secret|zss|csrf)\b\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;}]+)/gi, '$1=***');
