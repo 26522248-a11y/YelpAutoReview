@@ -1,0 +1,1076 @@
+================================================================================
+ SYSTEM DESIGN — Yelp Agent v2 (single engine)
+ Repo: C:\Users\Administrator\yelp-VPS1-test
+ Cập nhật: 2026-12-12
+================================================================================
+
+Tài liệu này mô tả **toàn bộ** cách dự án hoạt động, từ bước nhỏ nhất (một dòng
+SQL, một cookie, một click) đến luồng end-to-end (seed -> claim -> login -> review
+-> observer -> sheet). Mọi mục đều chỉ rõ file/hàm chứa logic đó.
+
+--------------------------------------------------------------------------------
+0. TÓM TẮT MỘT TRANG
+--------------------------------------------------------------------------------
+- Một entrypoint CLI: `agent/bin/cli.js` (in ra đúng 1 JSON envelope khi `--json`).
+- Một worker 24/7: `agent/bin/daemon.js` -> `AgentDaemon` -> `DaemonEngine.step()`.
+- Một engine thực thi job: `ExecuteEngine.runJob(item)` (mở Chrome, auth, journey,
+  submit, ghi DB).
+- Một store: SQLite `agent/data/bridge.db` với 4 bảng lõi + `kv` + `observer_checks`.
+- 4 trạng thái item: PENDING -> RUNNING -> DONE | DEAD (và quay lại PENDING khi retry).
+- Mọi thứ khác (proxy, policy, sinh review, đẩy sheet, chống trùng) là hàng phụ trợ
+  quanh 4 thứ trên.
+
+Luồng ngắn nhất của một bài review thật:
+
+  accounts file + targets/alias + text
+        │  seed (Seeder.plan)
+        ▼
+  items(PENDING) ──claim()──► RUNNING ──runJob──► adapter.create() ──► DONE
+        │                                     │
+        │                                     └─ observer_checks (+1d,+3d,+7d,+30d)
+        ▼                                     └─ profile -> accounts -> Google Sheet
+   DEAD / PENDING (theo error taxonomy)
+
+--------------------------------------------------------------------------------
+1. NGUYÊN TẮC THIẾT KẾ (đọc trước khi sửa code)
+--------------------------------------------------------------------------------
+1.1. Single writer
+  - Chỉ một tiến trình được ghi DB tại một thời điểm (`RunLock`, file
+    `agent/data/agent.lock`). Daemon giữ lock suốt vòng đời; CLI one-shot lấy lock
+    theo `needsLock(parsed)`.
+  - Không có nhiều worker song song. Concurrency = 1. Nếu cần scale, scale theo
+    máy/tài khoản bằng nhiều `--data` dir độc lập.
+
+1.2. Không đoán (never guess)
+  - Thiếu city/tz/proxy pin => skip với code (`skipped.geoUnpinned`), không tự bịa.
+  - Target thiếu `biz` => `TARGET_NOT_ENRICHED`, không mở Chrome.
+  - Profile không đọc được => giữ dữ liệu cũ, không ghi đè số 0 (xem §13).
+  - Geo không chứng minh được (`confident:false`) => không pin, không "đoán metro".
+
+1.3. Idempotent + bằng chứng
+  - Mỗi item có `id = sha1(account \0 target)[0:20]` và `idem_key` =
+    sha256(account|target|biz|queueId|sha1(text))[0:32] với `UNIQUE` ở DB.
+  - Trước khi submit lại (retry / mutated=1) phải chứng minh bài chưa lên
+    (reconcile guard).
+  - `mutated=1` được set **trước** thao tác Post.
+
+1.4. Zero-write / zero-network khi dry-run
+  - `run/post/batch/seed --dry-run`: không Chrome, không mạng, không ghi DB,
+    không lockfile (`Runner` nhánh `planOnly`, `Seeder` dùng transaction rồi
+    `ROLLBACK`, `resolveTexts` không gọi LLM).
+
+1.5. Không bí mật trong log
+  - `core/log.js` + `core/logger.js` gọi `redactDeep/redactText` trước khi ghi.
+  - `core/redact.js` che cookie/token/zss/ys/session/authorization/api_key;
+    rule `host:port:user:pass` được áp cho string, không áp cho JSON đã serialize.
+
+1.6. Không xoá thứ không tái tạo được
+  - `profiles/<sha1>` (Chrome persistent profile) không bao giờ bị xoá; chỉ prune
+    `Default/Cache`, `Code Cache`, `GPUCache`, `ShaderCache`, `Crashpad`.
+  - Chỉ profile throwaway (`yfarm-*`, `agent-chrome-*`) được `rm -rf`.
+
+--------------------------------------------------------------------------------
+2. BẢN ĐỒ FILE
+--------------------------------------------------------------------------------
+agent/bin/cli.js                  entrypoint CLI (33 dòng: chỉ nối lifecycle)
+agent/bin/daemon.js               entrypoint daemon (44 dòng)
+agent/bin/alert.js                hook gửi cảnh báo khi CLI lỗi
+agent/bin/soak.js                 chạy soak test N giờ
+agent/bin/scheduled-post.js       runner cho job đã duyệt trước (jobs.json)
+
+agent/src/cli/args.js             parser argv strict (unknown flag = lỗi)
+agent/src/cli/context.js          parse -> config -> log -> bridge -> lock -> command
+agent/src/cli/commands.js         toàn bộ command implementation + REGISTRY
+agent/src/cli/planCommands.js     identity + observe
+agent/src/cli/output.js           buildEnvelope/emit/suggestNext
+
+agent/src/core/config.js          DEFAULTS + SCHEMA strict + derived paths
+agent/src/core/errors.js          CODES / EXIT / classifyError / hintFor
+agent/src/core/policy.js          cooldown, weekly cap, preflight, checkGraph
+agent/src/core/sample.js          mulberry32 seeded RNG (mọi random đều tất định)
+agent/src/core/timing.js          sampleTimeVisited + hoursFromText
+agent/src/core/geo.js             METROS + stateName + deriveProfile + travelCheck
+agent/src/core/genReview.js       sinh review bằng LLM (band 3:7)
+agent/src/core/lock.js            RunLock (file lock + TTL + stale detect)
+agent/src/core/log.js             rotating JSONL logger (agent-YYYY-MM-DD.log)
+agent/src/core/logger.js          append-only event log (events-YYYY-MM-DD.jsonl)
+agent/src/core/forensics.js       drift snapshot sanitize + retention
+agent/src/core/redact.js          che secret
+agent/src/core/cleanup.js         forceExit/dọn tiến trình con
+agent/src/core/schema.js          so khớp field bắt buộc của payload
+agent/src/core/util.js            now/sha1/sha256/sleep/jitter/atomicWrite/...
+
+agent/src/state/bridge.js         SQLite schema, state machine, claim, stats, backup
+agent/src/state/seed.js           Seeder: parse file, autoEnrich, plan, pair accounts
+agent/src/state/proxies.js        ProxyPool: parse, health, pick, pickSameGeo
+agent/src/state/proxiesApi.js     SocksNode API: account/ensure/fetch + key file
+agent/src/state/legacy.js         đọc read-only store YelpAutoReview cũ
+agent/src/state/importDone.js     import lịch sử DONE vào bridge mới
+
+agent/src/engines/runner.js       vòng lặp one-shot CLI (lock, claim, counters)
+agent/src/engines/daemonEngine.js vòng lặp 24/7 (step(), pause, recycle)
+agent/src/engines/execute.js      engine duy nhất: auth + journey + submit + persist
+agent/src/engines/observer.js     enrich công khai + check cohort + report
+
+agent/src/adapters/yelp.js        YelpAdapter: GQL + DOM + browser transport
+agent/src/adapters/yelp/gql.js    wire format GQL (batch, cookie header, parse)
+agent/src/adapters/yelp/dom.js    pure functions DOM/HTML (CTA, classify, encid)
+agent/src/adapters/mock.js        adapter offline cho test (fault injection)
+
+agent/src/browser/loginfarm.js    Chrome + CDP + login + profile probe
+agent/src/browser/cookies.js      cookie jar (zss/ys), dedupe, domain filter
+agent/src/browser/http.js         helper sleep/relay
+agent/src/browser/bw-blocklist.js danh sách host quảng cáo/analytics bị chặn
+
+agent/src/net/pool.js             TCP/TLS/HTTP2 pool + registry theo proxy
+agent/src/net/fingerprint.js      TLS cipher order, h2 SETTINGS, header order
+agent/src/net/proxyUrl.js         proxy <-> URL, authContext
+agent/src/net/exitGeo.js          xác minh state/tz của exit qua ipinfo
+
+agent/src/ops/daemon.js           AgentDaemon: loop + housekeeping + control
+agent/src/ops/daemon + control.js HTTP /health (loopback, token)
+agent/src/ops/hygiene.js          kill process tree, profile policy, prune
+agent/src/ops/chrome.js           list/kill Chrome của agent, launch stagger, close
+agent/src/ops/sheetSync.js        đẩy profile lên Google Sheets
+agent/src/ops/maintenance.js      nén log
+agent/src/ops/notify.js           webhook/telegram
+agent/src/ops/util.js             log file thô, killTree
+agent/src/ops/preview.js          buildPlan cho dry-run (read-only)
+
+agent/test/*.test.js              147 test offline (mock adapter, DB tạm)
+config.yaml                       cấu hình duy nhất (strict schema)
+_local/                           proxy pool + archive + file tạm (gitignored)
+
+--------------------------------------------------------------------------------
+3. CẤU HÌNH
+--------------------------------------------------------------------------------
+3.1. Nguồn & thứ tự ưu tiên
+  CLI flag  >  env  >  config file  >  DEFAULTS (`core/config.js`)
+  Env đặc biệt: AGENT_DATA, AGENT_PROXIES, AGENT_CONFIG, AGENT_OFFLINE,
+  AGENT_JSON, AGENT_HOOK_COMMAND, AGENT_NO_DAEMON, AGENT_DAEMON_TOKEN.
+
+3.2. Strict schema
+  - `validateConfigFile()` từ chối **key lạ** và **sai kiểu** ngay khi boot
+    (`ConfigValidationError`, exit 1). Lý do: một typo như `action.maxDefer` bị bỏ
+    qua im lặng sẽ khiến người vận hành tin rằng guard đang bật trong khi không.
+  - `config.yaml` bọc trong section `agent:`; file `agent/config.json` (nếu có)
+    dùng trực tiếp làm section agent. Ngoài `agent` chỉ cho `runner`, `telemetry`.
+
+3.3. Paths derive (không hardcode)
+  dataDir/{bridge.db, proxies.json, logs/, debug_snapshots/, cache/, tmp/,
+           profiles/, backups/, archive/, agent.lock, PAUSED, PAUSED_NEEDS_HUMAN,
+           runner.pid, telemetry.jsonl, control.token, alerts.json, sheet.json}
+  TMP/TEMP/TMPDIR của process được set = dataDir/tmp để việc reap Chrome chính xác.
+
+3.4. Ý nghĩa các section chính
+  limits.default=10, reconMax=500      chặn "quên --limit"
+  timeouts.*                           ms cho từng phase (login 180s, browserCreate 90s)
+  action.ratePerSec=0.8                delay giữa 2 job = 1000/rate ±10%
+  action.maxAttempts=4                 trần retry trước khi DEAD
+  action.guard=true                    reconcile guard
+  chrome.journey=true, dwell 2.5-7s    search -> biz page -> dwell -> submit
+  recon.linkMaxAttempts=10             trần magic-link trước needs_email
+  recon.verifyExitGeoOnRotate=true     bắt buộc verify exit khi xoay
+  seed.*                               cooldown account 18-36h, cap 3/tuần, target tier
+  gen.*                                model/URL/band review (xem §14)
+  observer.*                           pool riêng, cohortsDays [1,3,7,30]
+  sheet.*                              tab/autoSync/clearSessionAfterSync/configFile
+  daemon.*                             host/port/minFreeGb
+  alerting.*                           webhook/telegram + dedupeSec
+
+3.5. Validation runtime (`validate(cfg)`)
+  limits, timeouts, action.ratePerSec, chrome.launchMin<=Max, adapters.protocol,
+  adapters.fingerprint, adapters.actionTransport, gen.minWords<maxWords,
+  gen.longRatio 0..1, gen.longRange/shortRange [min,max].
+
+--------------------------------------------------------------------------------
+4. VÒNG ĐỜI MỘT LỆNH CLI (từng bước)
+--------------------------------------------------------------------------------
+File: `agent/src/cli/context.js` → `runCli(argv)`
+
+ 1. `bin/cli.js` gọi `runCli(process.argv.slice(2))`; giữ `startedAt`.
+ 2. `parseArgs(argv)` (args.js):
+    - Không có argv -> cmd `status`.
+    - `-h/--help`, `-v/--version` là shortcut.
+    - Token đầu phải là command; flag `--k=v` hoặc `--k v`; bool nhận 1/0/true/false.
+    - Flag lạ = `USAGE_ERROR` (không đoán).
+    - Ràng buộc: `--all` + `--limit` loại trừ nhau; `--from-legacy` + `--no-legacy`
+      loại trừ nhau; positional chỉ dành cho `inspect`/`retry-dead` (id).
+ 3. `jsonMode` = có `--json` || AGENT_JSON=1 || stdout không phải TTY.
+ 4. `loadConfig(...)`: đọc YAML/JSON -> validate schema -> merge DEFAULTS -> derive
+    path -> `validate(cfg)`. Nếu `cfg.errors` và cmd != doctor -> CONFIG_ERROR.
+ 5. cmd read-only? (REGISTRY[cmd].readOnly) -> log là no-op, **không tạo thư mục**,
+    DB mở `readOnly:true` (hoặc `:memory:` nếu chưa có DB), không tạo lockfile.
+    Ngược lại: `ensureDirs`, set TMP*, tạo logger, `cleanStalePidFile`.
+ 6. `Bridge`: mở SQLite (`node:sqlite`), `busyTimeoutMs`, migration, tạo bảng.
+ 7. `Forensics`, `ProxyPool.fromFile(cfg.proxiesFile)`.
+ 8. `needsLock(parsed)` (commands.js) -> `RunLock(file,{cmd,owner,ttlMs,force,
+    allowConcurrent}).acquire()`. TTL = hardTimeout + 120s. Lock stale (PID chết
+    hoặc quá TTL) bị coi là rác và ghi đè; `--force-lock` bỏ qua kiểm tra.
+ 9. `hardTimeoutFor(parsed,cfg)`:
+    - có `--timeout-ms` -> dùng luôn.
+    - cmd khác run/post/batch -> `timeouts.commandMs` (120s).
+    - run/post/batch -> commandMs + limit * (loginMs + browserCreateMs +
+      2*precheckMs + 10s), clamp `maxCommandMs` (7.2h).
+10. `Promise.race([entry.run(ctx), hardPromise])`:
+    - hard timer bắn -> controller.abort(), release lock, đóng DB, in envelope
+      TIMEOUT (exit 2), `cleanup.forceExit(2)`.
+11. Signal SIGINT/SIGTERM -> `controller.abort()`; nếu 10s vẫn chưa xong ->
+    envelope TIMEOUT "interrupted by signal".
+12. Command trả `{ok, code, exit, summary, data, next}` -> `buildEnvelope` thêm
+    `cmd, at, ms, log` -> `emit()`: JSON một dòng ra stdout (hoặc bảng gọn cho TTY).
+13. `command_finished` ghi log; `finally`: release lock, đóng forensics/bridge,
+    `cleanup.dispose()` (reap process con).
+14. Lỗi bất kỳ -> `errorEnvelope()`: classifyError -> code/exit/hint + `next`.
+    `spawnAlert()` chạy `agent/bin/alert.js` detached khi exit != 0 và != LOCKED.
+15. `bin/cli.js` set `process.exitCode` rồi `process.exit(code)` sau 25ms để không
+    treo vì socket/timer sót.
+
+Exit code (core/errors.js EXIT):
+  0 OK | 1 CONFIG/USAGE/LOCKED | 2 TRANSIENT (rate-limit, timeout) |
+  3 SCHEMA_DRIFT | 4 RESOURCE (proxy/session/needs_email)
+
+--------------------------------------------------------------------------------
+5. LỆNH & FLAG (chi tiết hành vi)
+--------------------------------------------------------------------------------
+5.1. status --json (read-only)
+  `statusData()` gom: items total/byState/progress/running, accounts (+geoPinned),
+  observer (total/checked/pending/due/byBucket/survival/alerts), storage (db bytes,
+  log/snapshot/backup dirs), paused (file — kiểm tra PAUSED_NEEDS_HUMAN trước —
+  hoặc kv), telemetry tail, drift mới nhất, lastRuns 3.
+  Không gọi daemon HTTP, không ghi gì.
+
+5.2. health --json
+  Gọi `GET http://127.0.0.1:<daemon.port>/health` (timeout 300ms, header
+  x-control-token). Có -> summary daemon up + queueCounts; không -> fallback status.
+
+5.3. seed
+  Luồng trong `cmdSeed` (commands.js):
+    a. `resolveTexts()`: nếu `--text auto` -> LLM sinh text theo alias (§14).
+    b. `inlineTarget(alias,text,rating)` nếu có `--alias`.
+    c. parse `--targets` (mỗi dòng `alias|need|rating|text`, hoặc URL -> alias).
+    d. `Seeder.autoEnrich()` cho alias thiếu biz/city (trừ `--no-auto-enrich`,
+       `--dry-run`, offline).
+    e. `Seeder.plan()` -> item PENDING (không ghi nếu dry-run).
+  Idempotent: `UNIQUE(account,target)` + `UNIQUE(idem_key)`; chạy lại không nhân đôi.
+
+5.4. post
+  - Bắt buộc `--alias`; `--text` >= 20 ký tự (hoặc `--text auto`).
+  - `guardOneShot()`: từ chối nếu daemon đang chạy; nếu paused -> trả summary paused.
+  - `seedOneShot` (limit 1) -> xác định itemId (sample hoặc row PENDING/DEAD mới
+    nhất của target) -> nếu DONE thì trả luôn; DEAD thì báo cách retry-dead.
+  - `runExecution({limit:1,id})` -> Runner -> ExecuteEngine.
+
+5.5. batch
+  Như post nhưng seed theo `--targets/--accounts` rồi `runExecution({limit})`.
+
+5.6. run
+  `runExecution` mở Runner với limit/all/filter id/account, guard flag, budget =
+  hardTimeout - 750ms. `--dry-run` -> buildPlan (preview.js) không claim.
+
+5.7. inspect
+  `--id` -> chi tiết item + events cuối (mặc định 10) + payload preview + drift.
+  `--snapshot` -> meta drift mới nhất + head (HTML/JSON đã sanitize).
+  Không flag -> list item theo state/account/code/limit.
+
+5.8. retry-dead
+  `--state` (DEAD/PENDING/DONE/RUNNING, default DEAD), `--id`, `--account-id`,
+  `--code`, `--limit/--all`, `--dry-run`.
+  Bảo vệ: reset DONE cần `--all` (vì có thể trùng bài). `Bridge.reset()` đưa về
+  PENDING, xoá error/session/mutated/attempts, reset link_attempts và **gỡ
+  needs_email** (đây là hành động người vận hành có chủ ý).
+
+5.9. clean
+  `--auto` = recovery + prune + archive + backup + checkpoint (+ vacuum nếu paused
+  và quá hạn). Không VACUUM khi có thể đang active. Chi tiết §16.
+
+5.10. backup
+  `bridge.backupDatabase(out)` dùng `VACUUM INTO` (snapshot WAL nhất quán), sau đó
+  `integrity()` (quick_check). Mặc định `<db>.v1-backup-<ts>.db`.
+
+5.11. proxies
+  `--action status|ensure|fetch`; ensure giữ pool >= min; fetch luôn lấy mới;
+  hỗ trợ country/state/city/asn/session/minutes/pool/gateway/os/label.
+  Key đọc từ `--api-key` > `agent/data/socksnode.json` > SOCKSNODE_API_KEY.
+
+5.12. identity
+  `summary|list|show|pin|import`.
+  - pin: ghim city/tz/metro/proxy cho 1 account (`--repin` để ghi đè).
+  - import: CSV header (`email,city,proxy,ageDays,reviews,hiddenRate,social`) hoặc
+    legacy positional; `--auto-pin` chọn exit ít dùng nhất **cùng state**;
+    không bao giờ reset state/link_attempts/strikes/hidden_rate của account cũ.
+
+5.13. observe
+  `--enrich [--alias]`, `--verify --limit N`, `--report`.
+  Dùng pool observer riêng (`observer.proxyPoolPath`), từ chối dùng chung gateway
+  trừ khi `--allow-shared-gateway`.
+
+5.14. profiles
+  Không `--sync-sheet`: đọc snapshot (email/state/class/reviews/friends/photos/name/
+  ageDays/hiddenRate/homeAddress/profileSyncedAt/hasSession).
+  Có `--sync-sheet`: `sheetSync.syncAccounts()`; nếu `sheet.clearSessionAfterSync`
+  thì xoá `accounts.session_json` sau khi ghi thành công.
+
+5.15. gen  (mới)
+  `--alias/--name --count 1..10 --rating --hint --dry-run`.
+  `--dry-run` chỉ rút band (long/short) để xem mix, **không** gọi LLM.
+  Thật: `generateMany()` gọi gateway, trả `data.reviews[]` kèm words/band/attempts/ms.
+
+5.16. pause / resume
+  pause ghi kv PAUSED + file PAUSED (JSON reason). Worker đọc kv trước mỗi claim.
+  resume xoá kv + PAUSED + PAUSED_NEEDS_HUMAN + agent-loop.json + hook-state.json.
+
+5.17. doctor
+  Checks: node>=22.5, node:sqlite, config, dataDir writable, disk free, bridge
+  integrity, proxies, accounts, targets, legacy. `--probe` gọi adapter.probe cho
+  3 proxy đầu. fatal check fail -> exit 1.
+
+5.18. snapshot
+  In meta drift + head (đã strip script/style/svg/base64, che cookie).
+
+--------------------------------------------------------------------------------
+6. MÔ HÌNH DỮ LIỆU (SQLite)
+--------------------------------------------------------------------------------
+File: `agent/src/state/bridge.js`
+
+6.1. items (hàng đợi công việc)
+  id TEXT PK                 sha1(account \0 target)[:20]
+  account, target            email / biz alias
+  state                      PENDING | RUNNING | DONE | DEAD
+  idem_key TEXT UNIQUE       sha256(account|target|biz|queueId|sha1(text))[:32]
+  priority INTEGER           VIP=10, thường=0
+  attempts, mutated          số lần claim / đã chạm nút Post
+  next_run_at INTEGER        ms; claim chỉ lấy next_run_at <= now
+  payload_json               {alias,name,rating,text,queueId,accountClass,tz,city,
+                              softWarnings,accountTier,timeVisited?}
+  session_json, recon_json   chỗ dành cho auth state / recon (hiện không dùng)
+  result_json                {verdict,encid,reviewId,status,code,via,timeVisited,shape}
+  drift_json, error_code, error_msg, created_at, updated_at
+  UNIQUE(account,target), index (state,next_run_at,priority), (account,state),
+  (target,state), (updated_at)
+
+6.2. accounts
+  email PK, pass, state, class, session_json, cookie_at, last_login_at, last_ip,
+  review_count, last_review_at, last_action_at, city, tz, locale, sticky_proxy_id,
+  profile_dir, age_days, hidden_rate, metro, proxy_session, link_attempts, strikes,
+  updated_at, profile_json, home_address, profile_synced_at
+
+  state ý nghĩa: new | valid | needs_email | dead/banned/closed/removed (BLOCKED_STATE)
+
+6.3. targets
+  alias PK, biz (encid), name, city, tz, hours_json, review_count,
+  last_action_at, updated_at, enriched_at
+
+  hours_json dạng {open,close,days:[...]}; thiếu giờ chỉ là soft warning.
+
+6.4. kv
+  k PK, v TEXT. Dùng cho: PAUSED / PAUSED_REASON, last_clean, last_vacuum,
+  sheet:synced:<email>, daemon:telemetry.
+
+6.5. observer_checks
+  id PK autoincrement, item_id, business_alias, review_encid, cohort_day,
+  due_at, checked_at, bucket, raw_status, config_tag
+  UNIQUE(item, cohort) (schedule lại không nhân đôi).
+
+6.6. State machine (TRANSITIONS)
+  PENDING -> RUNNING
+  RUNNING -> DONE | DEAD | PENDING
+  DONE    -> PENDING (chỉ qua reset/retry-dead)
+  DEAD    -> PENDING (chỉ qua retry-dead)
+  Mọi transition kiểm tra state hiện tại trong WHERE; sai -> LEASE_EXPIRED
+  (không âm thầm ghi đè).
+
+6.7. claim() — một transaction
+  SELECT ... WHERE state='PENDING' AND next_run_at<=?
+    AND NOT EXISTS (cùng account đang RUNNING)
+    [AND id=? | AND account=?]
+    ORDER BY priority DESC, next_run_at ASC, updated_at ASC LIMIT 1
+  rồi UPDATE ... SET state='RUNNING', attempts=attempts+1 WHERE id=? AND state='PENDING'
+  => không có cửa sổ 2 worker cùng nhận 1 item.
+
+6.8. Startup recovery
+  `recoverRunning()`: UPDATE items SET state='PENDING' WHERE state='RUNNING'
+  (process chết giữa job không làm kẹt hàng đợi; guard sẽ reconcile trước khi submit).
+
+6.9. Migration / backup
+  - `init()` tạo bảng, thêm cột thiếu (`_addColumn`), `PRAGMA user_version`.
+  - Trước migration: `autoBackupBeforeMigration()` dùng VACUUM INTO.
+  - `integrity()`, `optimize()` (PRAGMA optimize), `checkpoint()`, `vacuum()`.
+
+6.10. Stats / report
+  `stats()`: tổng, byState, ready.pending, progress, driftOpen, errors theo code,
+  targets, accounts{total,valid,withSession,geoPinned}, dbBytes.
+  `observerStats/observerReport`: total/checked/pending/due, byBucket, survival theo
+  cohort (chỉ tính row đã checked, loại 'unknown').
+
+--------------------------------------------------------------------------------
+7. SEED — biến input thành item PENDING
+--------------------------------------------------------------------------------
+File: `agent/src/state/seed.js`
+
+7.1. Parse accounts
+  Mỗi dòng `email:pass` (bỏ dòng trống, `#`). Không có ':' -> bỏ.
+  File thiếu -> CONFIG_ERROR (không tự tạo).
+
+7.2. Parse targets
+  Mỗi dòng `alias|need|rating|text` (text có thể chứa '|' — phần sau được join lại).
+  Phần đầu có thể là URL `https://www.yelp.com/biz/<alias>` -> alias được tách.
+
+7.3. inlineTarget
+  `--alias A --text B` tạo queue row y hệt targets file với `incremental: true`,
+  nghĩa là luôn cần `need` bài MỚI (không trừ `done` đã có).
+
+7.4. autoEnrich
+  Với alias thiếu biz/city: `observer.enrichMany(aliases)` (một batch GQL).
+  Lỗi mạng được trả về trong `enrich.rows[]`, không throw.
+
+7.5. plan() — thứ tự quyết định cho từng cặp (target, account)
+  Bước 0: nguồn accounts = DB accounts ∪ legacy accounts ∪ file accounts
+          (chỉ forward key có giá trị, không blank dữ liệu thật).
+  Bước 1: ghi account/target vào DB (trừ dry-run).
+  Bước 2: dựng bản đồ đã dùng: `usedAccounts`, `usedTexts`, `bridgeDone`,
+          `reviewed` (legacy non-deleted).
+  Bước 3: lọc pool account:
+          - có email + pass
+          - không BLOCKED_STATE (dead/banned/closed/removed/needs_email)
+          - `accountCooldownWait(...) == 0` (18-36h + cap 3/tuần)
+          - có city, tz, sticky_proxy_id
+  Bước 4: sort pool: valid trước, review_count cao trước, age_days cao trước,
+          hidden_rate thấp trước, last_action_at cũ trước, email.
+  Bước 5: với mỗi target:
+          - target phải có `biz` nếu không `skipped.notEnriched`
+          - `left` = need (incremental) hoặc need - done
+          - target cooldown -> skip
+          - texts: loại trùng (đã dùng cho target đó / đã gán), phải >= MIN_TEXT (20)
+          - candidates: account chưa gán, chưa từng làm target này, chưa có trong
+            legacy reviews; xếp hạng geo: same metro (0) > same state (1) >
+            cross-metro (2, chỉ 1 lần/account khi allowCrossMetro)
+          - `policy.checkGraph()` chặn overlap/lockstep/biclique
+          - tạo payload + id + idem, ghi vào items
+  Bước 6: dry-run -> ROLLBACK; thật -> `seedItems()` (INSERT OR IGNORE).
+  Trả plan: items, skipped{...}, sample, targets, limitHit.
+
+7.6. Ghi chú hành vi
+  - `onlyTargets: true` khi one-shot (`--alias`/`--targets`) để không trộn legacy
+    queue vào kế hoạch (tránh post nhầm target cũ).
+  - `--accounts-only` chỉ giữ account từ file.
+  - Seed **không** mở khoá account: needs_email/strikes/link_attempts giữ nguyên.
+
+--------------------------------------------------------------------------------
+8. POLICY — nhịp độ, chống trùng đồ thị
+--------------------------------------------------------------------------------
+File: `agent/src/core/policy.js`
+
+8.1. Cooldown account
+  - `accountCooldownMs`: 18-36h (jitter tất định theo email) bằng `seed.*`.
+  - `accountWeeklyWait`: rolling 7 ngày, cap 3 (config) — lấy mốc `updated_at` của
+    item DONE thứ (N) tính từ cũ đến mới.
+  - `accountCooldownWait` = max(cooldown theo thời gian, weekly).
+
+8.2. Cooldown target (theo review_count)
+  - < targetSmallMax(30): 24-48h
+  - < targetMediumMax(150): 12-24h
+  - >= 150: 6-12h
+  - không rõ: 24-48h
+  Jitter tất định theo alias.
+
+8.3. checkText
+  text >= 20 ký tự (MIN_TEXT). Không kiểm tra nội dung/nội dung cấm ở đây.
+
+8.4. preflight() — chốt duy nhất trước khi mở Chrome
+  Blockers có thứ tự ưu tiên; `waitMs > 0` = chờ được, `waitMs == 0` = cần người:
+    - NO_ACCOUNT
+    - ACCOUNT_BLOCKED (BLOCKED_STATE)
+    - ACCOUNT_GEO_UNPINNED (thiếu city/tz/proxy)
+    - ACCOUNT_COOLDOWN (waitMs)
+    - TARGET_NOT_ENRICHED
+    - TARGET_COOLDOWN (waitMs)
+    - NO_TEXT
+  Warnings (không chặn): missing_city, missing_hours, cross_metro.
+
+8.5. checkGraph() — 3 luật chống lộ liên kết
+  Bỏ qua target lớn (review_count >= 100).
+  Với target nhỏ (<100):
+    - overlap: >2 target nhỏ dùng chung giữa 2 account
+    - lockstep: 2 account review cùng 1 cặp target trong 72h
+    - near-biclique: mật độ cạnh giữa nhóm account/target vượt ngưỡng
+  Trả `{wouldBlock, blockers:['overlap:..'|'lockstep:..'|'density:..']}`.
+
+8.6. sampleTimeVisited (content/timing.js)
+  Hỗn hợp: 60% trong 1-14 ngày, 25% 15-45, 15% 46-max; hệ số cuối tuần; giờ rơi
+  trong khung mở cửa (open..close-1), lệch về tối (max của 2 draw), phút/giây ngẫu
+  nhiên; luôn cách hiện tại >= ~1.05 ngày. Seed tất định theo item.
+
+--------------------------------------------------------------------------------
+9. RUNNER — vòng lặp one-shot
+--------------------------------------------------------------------------------
+File: `agent/src/engines/runner.js`
+
+ 1. Nhận limit (all -> MAX_SAFE), budget ms, filter (id/account).
+ 2. dry-run: buildPlan() -> {mode:'execute', simulate:true, planOnly:true, plan:[]}
+    KHÔNG lấy lock, KHÔNG claim, KHÔNG mạng.
+ 3. Thật: acquire lock (TTL budget+120s) -> `recoverRunning()` -> prune retention.
+ 4. Tạo adapter + ExecuteEngine (1 lần, dùng lại cho mọi item trong lượt).
+ 5. Loop:
+    - dừng nếu: stopping (signal), quá endAt (timeout), bridge paused, không claim
+      được item (no_work), hoặc đạt limit (budget)
+    - `claim(filter)` -> `runJob(item)` -> `_record(res)`
+    - infra streak: DONE reset 0; lỗi thuộc INFRA_CODES (timeout/proxy/drift/
+      challenge/rate-limit...) tăng streak; >= 5 -> dừng `infra_failures`
+    - rate: sleep 1000/rate ±10% (mặc định 0.8/s -> ~1.25s)
+ 6. finally: đóng adapter, release lock.
+ 7. Trả counters {processed, done, already, dead, retry, mutated, errors, drift,
+    proxyDead, rateLimited, stopped, timedOut, state}.
+ 8. `runExecution()` (commands.js) map outcome -> exit code + `recordRun()`.
+
+Lưu ý: crash trong runJob không làm chết runner — engine bắt, đưa item về PENDING
+với next_run_at +2s.
+
+--------------------------------------------------------------------------------
+10. EXECUTE ENGINE — một job, từng bước
+--------------------------------------------------------------------------------
+File: `agent/src/engines/execute.js` → `runJob(item)`
+
+10.1. Chuẩn bị (không mở Chrome)
+  1. payload.alias (fallback item.target); text phải qua `checkText`.
+  2. `_loadAccount(item)` -> row accounts (throw NO_ACCOUNT nếu thiếu).
+  3. `_proxyFor(acc)`:
+     - có `sticky_proxy_id` -> `proxies.byId`; thiếu -> PINNED_PROXY_DEAD
+     - health dead -> PINNED_PROXY_DEAD; cooldown -> PINNED_PROXY_COOLDOWN (retryAfter)
+     - chưa pin -> `proxies.pick({ttl})`, pin vào accounts (stickyProxyId + session)
+  4. `_profileDir(acc)` = acc.profile_dir hoặc profiles/sha1(email) (ghi lại).
+  5. target phải có `biz`, nếu không TARGET_NOT_ENRICHED.
+  6. `policy.preflight()`:
+     - có blocker waitMs -> `bridge.defer()` (PENDING + next_run_at) => KHÔNG tính
+       là attempt thất bại
+     - blocker không chờ được -> `bridge.dead()` / throw NEEDS_EMAIL
+
+10.2. Mở session (một Chrome, tái dùng nếu đã đăng nhập)
+  `_openSession(acc, proxy, profileDir)`:
+   - `readStats = _profileStale(acc)` (chưa có profile hoặc > 24h)
+   - `adapter.openProfile({proxy,tz,locale,profileDir,readStats})` (timeout profileCheckMs)
+   - Nếu loggedIn + có cookie zss/ys:
+       * ctx = cookies + UA từ session; `clearLinkAttempts`; report proxy ok
+       * return {ctx, browser, profile, homeAddress}
+   - Nếu loginRequired -> `_login()` (cold login trong **cùng** Chrome)
+   - Nếu không kết luận được -> TIMEOUT (không xoá cookie, không re-auth tay)
+   - Fallback cho transport không có profile probe: dùng acc.session + validateSession().
+
+10.3. Profile snapshot -> DB -> Sheet
+  - `session.profile || session.homeAddress` -> `bridge.saveProfile()` (merge, không
+    hạ review_count, cập nhật home_address, profile_synced_at).
+  - Nếu `saved.changed` hoặc chưa có kv `sheet:synced:<email>` -> đặt
+    `sheetSyncEmail` để đẩy **sau khi Chrome đóng**.
+
+10.4. timeVisited
+  - payload.timeVisited nếu có; nếu không `sampleTimeVisited(hours, seed=item.id)`.
+  - Nếu target thiếu hours: `resolveVisit(hoursText)` đọc giờ từ trang /biz, lưu
+    hours_json, rồi lấy lại timestamp.
+
+10.5. Reconcile guard (mặc định bật)
+  Điều kiện: `guard && (attempts > 1 || mutated === 1)`.
+  `_existingReview(ctx,item)` -> đọc listMyReviews / bucket; nếu tìm thấy review của
+  account cho biz -> `_completeAlready()` (DONE, verdict 'already', via
+  'reconcile-guard'), không submit lần 2.
+  Tắt bằng `--no-guard` hoặc `action.guard:false`.
+
+10.6. Reserve slot + mutated
+  `reserveTargetSlot()`:
+   - `bridge.reserveTarget(alias, cooldown, 0)`; nếu còn phải chờ -> TARGET_COOLDOWN
+   - `bridge.markMutated(item.id)` (mutated=1) **trước** khi Post
+   - `submitStarted = true`
+  Với transport != browser: reserve ngay trước create. Với browser: reserve qua
+  `onPhase('submit')` do adapter gọi đúng lúc bấm Post.
+
+10.7. Gọi adapter
+  `adapter.create(ctx, job)` với timeout browserCreateMs (+2s), AbortSignal:
+  - `actionTransport: browser` (mặc định) -> toàn bộ journey + submit trong Chrome
+  - `impit`/`http` -> GQL trực tiếp (debug/backup)
+  Kết quả được `assertCreateShape(res)` kiểm tra field bắt buộc.
+
+10.8. Xử lý verdict
+  - created/already:
+      * thiếu encid (already) -> DONE với code CANNOT_CREATE_REVIEW_UPDATE
+      * thiếu encid (created) -> DriftError (missing review_id)
+      * DONE + ghi result; `_bumpAccount` (review_count+1 nếu created),
+        `touchAccountAction`, `_scheduleObserver`, report proxy ok
+  - needs_email -> accounts.state='needs_email' + DEAD(NEEDS_EMAIL)
+  - 429 / RATE.* -> RATE_LIMITED (retryable)
+  - 403/407 -> PROXY_DEAD
+  - html trả về -> SESSION_EXPIRED
+  - NEEDS_EMAIL/UNCONFIRMED/FORBIDDEN trong code -> DEAD(NEEDS_EMAIL)
+  - còn lại -> TARGET_CONDITION_NOT_MET (permanent)
+
+10.9. Error taxonomy -> hành động (catch)
+  - NEEDS_EMAIL: account needs_email + DEAD
+  - LINK_ROTATE_RETRY: PENDING với next_run_at = now + (10-12 phút)
+  - PINNED_PROXY_COOLDOWN / ACCOUNT_COOLDOWN / TARGET_COOLDOWN: defer (PENDING)
+  - PINNED_PROXY_DEAD: DEAD (người vận hành phải repin)
+  - TIMEOUT/NETWORK_TIMEOUT có submitStarted hoặc attempts>1 + guard -> reconcile
+    trước, nếu đã lên -> DONE/already
+  - SCHEMA_DRIFT / permanent / hết maxAttempts -> DEAD
+  - còn lại -> retry backoff `backoffMs(attempts, retryBaseMs, retryMaxMs)` -> PENDING
+
+10.10. finally
+  - `_closeBrowser(browser || this.active, profileDir)`: CDP close 3s -> kill tree;
+    prune cache (giữ profile)
+  - Nếu `sheetSyncEmail` hoặc account có profile mà chưa có kv sync -> `_syncAccountSheet()`
+    (timeout 15s, lỗi chỉ warn; thành công -> kv + clearSession nếu cấu hình)
+
+--------------------------------------------------------------------------------
+11. LOGIN FARM — Chrome, CDP, auth
+--------------------------------------------------------------------------------
+File: `agent/src/browser/loginfarm.js`
+
+11.1. openBrowser(o)
+  - Chọn cổng relay (20000-40000) và spawn Chrome với:
+     --user-data-dir=<profileDir|yfarm-tmp>
+     --proxy-server=http://127.0.0.1:<relayPort>
+     --remote-debugging-port=<relayPort+1>
+     --disable-blink-features=AutomationControlled, --lang, --window-size
+     --force-webrtc-ip-handling-policy=disable_non_proxied_udp
+     --disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,...
+     assets=false -> --blink-settings=imagesEnabled=false, --disable-remote-fonts
+  - Relay TCP->proxy (username/password từ pool) để Chrome không thấy credential.
+  - Watchdog: nếu parent chết -> kill tree Chrome (tránh Chrome mồ côi).
+  - Trả handle {send, sendS, ev, close, first, chrome}.
+
+11.2. setupTab(B, lane, o)
+  Page.enable, Network.enable, focus emulation, timezone override, locale override,
+  bringToFront; nếu assets=false -> Fetch.enable block Image/Media/Font + blocklist.
+
+11.3. checkProfileSession(B, o)
+  - Đọc nav + location + cookie (zss/ys) -> `hasZss`.
+  - Nếu đang ở /profile là login redirect hoặc có #ajax-login -> loginRequired.
+  - Nếu có zss + user_details: loggedIn.
+  - readStats -> `PROFILE_FULL_IN_PAGE` (xem §11.5) -> {stats, homeAddress}.
+
+11.4. loginFarm(o)
+  - Mở browser (hoặc nhận browser do engine đã mở).
+  - Tạo lane (tab) và setupTab cho từng lane.
+  - `hydrate(lane, rounds)`: load trang để JS/DataDome chạy.
+  - `arm(lane, sitekey)`: render hcaptcha invisible; `csrfOf(lane)` lấy csrftok.
+  - POST login (email/pass + token) -> `classifyLoginResponse()`:
+      ok | link (magic link) | bad | captcha | ...
+  - Thành công: `captureSession(B, lane, ip)` lấy cookies Yelp (zss/ys/...),
+    `_sessionFromLogin()` tạo ctx; lưu accounts.session_json, last_login_at,
+    profile_dir; `clearLinkAttempts`; report proxy ok.
+  - Magic link -> `_handleMagicLink()` (xem §11.6).
+
+11.5. PROFILE_FULL_IN_PAGE (đọc danh tính)
+  /profile giờ là "Account Settings": parse `<input name="first_name" ... value>`,
+  `last_name`, `find_loc` (thành phố nhà), `hometown`; fallback JSON
+  `displayName/location/reviewCount/photoCount/friendCount` nếu còn; fallback
+  /user_details. Trả {s, reviews, photos, friends, name, avatar, elite, homeAddress}.
+  Không dùng cookie `location` (đó là geo của lần search, không phải nhà).
+
+11.6. Magic link = exit bẩn
+  `_handleMagicLink(acc, proxy)`:
+   - `recordLinkAttempt` -> nếu >= linkMaxAttempts(10) -> needs_email + NEEDS_EMAIL
+   - `_rotateLoginExit`: tìm exit **cùng state** (`pickSameGeo`), verify geo nếu
+     cấu hình; nếu không có exit state -> `pickByCountry` + verify; nếu vẫn không
+     -> needs_email (KHÔNG đoán)
+   - Thành công: pin exit mới, throw LINK_ROTATE_RETRY (retryAfter 10-12 phút)
+
+--------------------------------------------------------------------------------
+12. ADAPTER YELP — GQL và DOM
+--------------------------------------------------------------------------------
+File: `agent/src/adapters/yelp.js` (+ yelp/gql.js, yelp/dom.js)
+
+12.1. GQL wire
+  - `_gql(ctx, op, docId, vars, type, timeout)` POST `https://www.yelp.com/gql/batch`
+    với body `[{operationName, variables, extensions:{persistedQuery:{sha256Hash}}}]`,
+    header `x-apollo-operation-name`, cookies từ ctx.
+  - `_gqlBatch([...])` gộp nhiều operation trong 1 request (dùng cho enrich).
+  - Doc id cố định: DOC_VERIFY (NotRecommendedReviewsPageData), DOC_CREATE
+    (CreateReview). Nếu Yelp đổi hash -> response lỗi -> DriftError.
+  - `gql.createReviewEntry(json)` quét **mọi** entry trong batch (createReview có
+    thể không ở index 0), nhận diện CANNOT_CREATE_REVIEW_UPDATE.
+  - `gql.cookieHeader()` lọc cookie hết hạn/khác domain/khác path.
+
+12.2. resolve / verify / listMyReviews
+  - resolve(alias): NotRecommendedReviewsPageData -> encid + name.
+  - verify(alias, encids): đọc notRecommendedReviews + adminRemovedReviews để
+    phân loại filtered/removed (nguồn cho observer).
+  - listMyReviews(ctx): feed review của chính account (dùng cho guard).
+
+12.3. Browser transport `_createInBrowser`
+  Thứ tự bắt buộc (mỗi bước đều có timeout):
+   1. mở/attach browser (nếu engine đã mở thì tái dùng), setupTab(tz/locale)
+   2. set cookies từ ctx (best effort, cookie jar vẫn là nguồn chính)
+   3. Page.navigate https://www.yelp.com/ và chờ readyState
+   4. **Journey** `_browseJourney`:
+      - navigate `/search?find_desc=<biz name>&find_loc=<city>` -> đọc page state
+      - navigate `/biz/<alias>` -> dwell ngẫu nhiên `dwellMin..dwellMax`
+      - scroll vài lần, đọc hours text + timezone của page, xác nhận CTA
+      - trả {ok, origin:'biz-details-war-button', hours, tz, form, page,
+        blocked? (CHALLENGE_BLOCKED / PAGE_LOAD_INCOMPLETE)}
+   5. Nếu journey.blocked -> AppError CHALLENGE_BLOCKED/PAGE_LOAD_INCOMPLETE (không
+      phải drift) kèm snapshot HTML.
+   6. `_submitViaDom`:
+      - `REVIEW_CTA_PICK_FN` chọn CTA (ưu tiên href `/writeareview/biz/...`,
+        phân loại write/draft/edit; bỏ link header chung `/writeareview`)
+      - click CTA; chờ textarea/contenteditable xuất hiện (12 vòng x 300-600ms)
+      - `_selectStar(rating)`: click đúng sao; **không** bấm Post nếu chưa xác nhận
+      - focus editor; đọc draft có sẵn; chỉ gõ khi editor rỗng hoặc draft khác text;
+        gõ bằng Input.insertText; verify `editorLengthVerdict` 95-105%
+      - `Network` tap bắt request CreateReview (operationName/shape) để lấy JSON
+      - click Post; chờ response/modal; nếu chuyển trang sang
+        `/review_share/<biz>/review/<encid>` -> encid lấy từ URL (authoritative)
+   7. `_classify(status,text,html,json)` -> verdict created/already/needs_email/
+      create_error/blocked + code.
+
+12.4. DOM primitives (pure, test được)
+  - `classifyPageLoad`: 403/challenge host/trang quá nhỏ => CHALLENGE_BLOCKED /
+    PAGE_LOAD_INCOMPLETE. DataDome sensor **không** bị coi là challenge nếu trang
+    là Yelp thật và >25KB.
+  - `ctaKindOf` / `pickReviewCta`: write/draft/edit, tránh link header chung.
+  - `editorLengthVerdict`: short <95%, overlong >105%.
+  - `encidFromReviewShare(url,biz)`.
+  - `timeVisitedFor(ts,tz,seed)`: đưa về 10-17h local, 2-9 ngày trước.
+
+12.5. DriftError
+  Khi thiếu field DOM/GQL: ném DriftError kèm `stage,status,body,missing,journey,url`.
+  Engine -> `bridge.markDrift()` + snapshot sanitize (forensics) -> exit 3.
+  Sửa adapter (không sửa snapshot) rồi `retry-dead --code SCHEMA_DRIFT`.
+
+--------------------------------------------------------------------------------
+13. NET — proxy transport & fingerprint
+--------------------------------------------------------------------------------
+  - `net/proxyUrl.js`: proxy {host,port,u,p,kind} <-> URL; `authContext()` gói
+    {proxy_url, ua, cookies, tz, locale, absorb()}.
+  - `net/pool.js`: HttpPool = TCP -> (TLS nếu https) -> (h2 frames nếu ALPN h2) hoặc
+    HTTP/1.1 với keep-alive; `PoolRegistry` cache theo proxyUrl+ua+protocol.
+    Nén gzip/br/deflate; timeout + signal; response cap maxBodyBytes.
+  - `net/fingerprint.js`: thứ tự cipher Chrome, curves, ALPN h2, SETTINGS Chrome,
+    sec-ch-ua/sec-fetch, header order cố định. Chỉ áp cho transport GQL (không phải
+    browser thật). `adapters.actionTransport=browser` cho fingerprint chính xác.
+  - `net/exitGeo.js`: GET `https://ipinfo.io/json?fields=ip,region,country,timezone`
+    **qua exit đó**, cache 6h, lỗi cache 10 phút; trả {ok,state,tz}.
+  - `core/geo.js`: METROS (city/state/tz/lat/lon/aliases), `stateName()` map
+    USPS->tên bang (khớp token `state-virginia` của proxy), `deriveProfile()`
+    (confident=false nếu fallback), `consistency()`, `travelCheck()`.
+    Đã map alias: Beaverton->Portland, Katy/Houston, Virginia Beach->Norfolk...
+
+--------------------------------------------------------------------------------
+14. PROXY POOL & SOCKS NODE
+--------------------------------------------------------------------------------
+File: `agent/src/state/proxies.js`, `agent/src/state/proxiesApi.js`
+
+14.1. Định dạng dòng (`parseProxyLine`)
+  host:port
+  host:port:user:pass
+  kind://host:port (socks5/http)
+  user:pass@host:port
+  key chuẩn hoá = `host:port|kind|sha1(user)[:8]`; `u` giữ session token
+  (`...-country-us-state-oregon-session-xxx-lifetime-60`).
+
+14.2. Geo từ username
+  `parseProxyGeo`: token `country-us`, `state-<name>`, `city-<slug>`, `asn-N`,
+  `session-X`. Dùng để (a) chọn exit cùng bang, (b) auto-pin.
+
+14.3. Health & chọn exit
+  health file `proxies.health.json` (key -> {ok,fail,quota,dead,until,lastCode}).
+  `score = ok*2 - fail*3 - quota*5`; `alive()` loại dead/cooldown.
+  - `pick({ttl,city})`: top 60% theo score, xoay vòng, thêm suffix
+    `city-sessid-<hex>-sesstime-<ttl>` nếu username không phải dạng explicit.
+  - `pickSameGeo({state,country,excludeKey})`: chỉ exit có token state khớp.
+  - `pickByCountry`: chỉ `country-us` không kèm state (caller phải verify geo).
+  - `report(px, ok, code)`: ghi health (ok/fail/quota/until).
+
+14.4. SocksNode API (proxiesApi.js)
+  - `account({apiKey,baseUrl})` -> số dư GB.
+  - `ensure(...)`: giữ pool >= min; `fetch`: luôn lấy mới; hỗ trợ
+    country/state/city/asn/session/minutes/pool/gateway/os/label.
+  - `readKey()`: `agent/data/socksnode.json` hoặc env SOCKSNODE_API_KEY; `keyHint()`
+    chỉ in 8 ký tự cuối.
+  - Kiểm tra định kỳ bằng `proxies --action status` / `doctor --probe`.
+
+--------------------------------------------------------------------------------
+15. OBSERVER — đọc công khai, kiểm tra review còn sống
+--------------------------------------------------------------------------------
+File: `agent/src/engines/observer.js`
+
+15.1. Pool biệt lập (init)
+  - Bắt buộc `observer.proxyPoolPath` tồn tại.
+  - Refuse nếu cùng **hostname gateway** với pool đăng bài (trừ khi
+    allowSharedGateway) -> tránh "đọc bằng IP tác giả".
+  - Refuse nếu exit trùng chính xác với sticky_proxy_id của account nào.
+  - Mỗi exit = 1 ctx cookie-free; adapter pool giữ keep-alive.
+
+15.2. enrichMany(aliases)
+  - Chia chunk theo `batchSize` (6). Mỗi chunk: 1 request resolve + 1 request feed
+    (GetBusinessReviewFeed) cho danh sách biz.
+  - Tier 1: Yelp Fusion (`YELP_FUSION_API_KEY`) nếu có: trả biz/name/city/
+    review_count/hours chính xác.
+  - Tier 2: GQL công khai: resolve -> encid; feed -> name/reviewCount/city (city
+    thường null -> `city_not_parsed`, chỉ là soft warning).
+  - 429 -> giảm chunk = 1; lỗi -> row incomplete, không throw.
+  - Ghi targets + targets.review_count (không hạ số đã có).
+  - `runDueChecks()`: lấy cohort đến hạn, worker pool <= min(exitCount,4), mỗi
+    worker verify 1 encid:
+      - recommended -> bucket 'recommended'
+      - filtered -> 'notRecommended'
+      - removed -> 'removed'
+      - không thấy nhưng filtered+feed đều ok -> 'not_found'
+      - lỗi/unknown -> **defer** (không set checked_at) để lần sau retry
+  - `observerReport()`: % survival theo cohort, alerts khi tụt ngưỡng.
+
+15.3. Lịch cohort
+  `_scheduleObserver(item, encid)` sau khi DONE: +1,+3,+7,+30 ngày, config_tag
+  `browser|<configTag>`; UNIQUE(item,cohort) nên submit lại không nhân đôi.
+
+--------------------------------------------------------------------------------
+16. DAEMON & OPS
+--------------------------------------------------------------------------------
+16.1. AgentDaemon (ops/daemon.js)
+  - `start()`: ensureDirs, mở Bridge, Forensics, ProxyPool, RunLock (single writer),
+    `DaemonEngine.run()` (async loop), 2 timer housekeeping, `startControl()`.
+  - Housekeeping 60s: telemetry (RSS/heap/db/wal/disk/counters -> kv
+    daemon:telemetry), disk guard (free < minFreeGb -> pause + PAUSED_NEEDS_HUMAN
+    ENOSPC_GUARD), compress logs, refresh lock TTL.
+  - Control HTTP loopback `/health` (GET, token x-control-token) trả paused +
+    queueCounts. Không có endpoint điều khiển (pause/stop qua CLI/kv/signal).
+  - SIGINT/SIGTERM -> stop: đóng engine/adapter, release lock, đóng DB, notify.
+  - Crash -> notify (webhook/telegram) rồi exit 1; service manager (NSSM/systemd)
+    khởi động lại.
+
+16.2. DaemonEngine (engines/daemonEngine.js)
+  - `step()`: nếu paused/stopped/signal -> null; `claim({})` -> runJob -> counters.
+  - `run()`: recoverRunning + prune -> loop {paused? sleep : step(); idle jitter}.
+  - `recycleAfter` (40): đóng engine+adapter định kỳ để giải phóng bộ nhớ/socket.
+
+16.3. Hygiene (ops/hygiene.js, ops/chrome.js)
+  - `killProcessTree`: taskkill /T /F (Windows), fallback killTree.
+  - `isThrowawayProfile`, `prepareProfileLaunch` (xoá SingletonLock/Socket/Cookie
+    stale), `pruneProfileCache` (chỉ cache), `cleanupProfileAfterClose`.
+  - `killOrphanChromes({ownRoots})`: chỉ giết Chrome có --user-data-dir trong
+    dataDir/tmp; không đụng Chrome cá nhân.
+  - `launchStagger`: giãn cách launch Chrome (launchMin..Max + window) để không mở
+    nhiều Chrome cùng lúc.
+  - `closeBrowserAndProfile`: CDP close 3s -> kill tree -> prune cache/throwaway.
+
+16.4. Lock (core/lock.js)
+  - File JSON {cmd,pid,owner,expiresAt}; acquire fail nếu lock còn sống
+    (PID tồn tại + chưa hết TTL) trừ `--force-lock`/`--allow-concurrent`.
+  - `isStale()`: PID chết hoặc quá hạn; `cleanStalePidFile` cho daemon.
+
+16.5. Forensics (core/forensics.js)
+  - Lưu `debug_snapshots/drift-<ts>.{json,html}` + `latest_drift.*`.
+  - Sanitize: strip script/style/svg/base64, giới hạn bytes/nodes, che cookie/token.
+  - `head(lines,maxBytes)` trả đoạn đầu đã strip để agent đọc khi drift.
+
+16.6. Retention/clean (commands.cmdClean)
+  - recoverRunning, xoá lock stale, prune events (30d), runs (90d), snapshots
+    (keep/7d), cache farm (24h), với `--auto`: kill orphan Chrome, prune profiles
+    (6h), archive DONE (30d)/DEAD (60d) ra CSV, optimize, backup hằng ngày
+    (backups/agent-YYYYMMDD.db, giữ backupKeep), checkpoint; VACUUM chỉ khi paused
+    và quá vacuumDays (`--vacuum` để ép).
+
+16.7. Logging
+  - `agent/data/logs/agent-YYYY-MM-DD.log` (rotate maxBytes 5MB, keep 4).
+  - `events-YYYY-MM-DD.jsonl` append-only: event theo item (stage/type/code/data).
+  - Telemetry: kv `daemon:telemetry` + tail trong `status`.
+
+--------------------------------------------------------------------------------
+17. SINH REVIEW BẰNG LLM (`gen`, `--text auto`)
+--------------------------------------------------------------------------------
+File: `agent/src/core/genReview.js`
+
+17.1. Cấu hình (config.gen, strict schema)
+  enabled, baseUrl (null -> https://opencode.ai/inference/go/openai/v1/chat/completions),
+  model (deepseek-v4.1-flash), apiKeyEnv (LLM_API_KEY, fallback OPENCODE_API_KEY,
+  VENICE_API_KEY), temperature 1.05, maxTokens 2400, timeoutMs 60000,
+  minWords 80, maxWords 400, longRatio 0.3,
+  longRange [200,400], shortRange [80,170], maxAttempts 3.
+
+17.2. Band 3:7
+  `pickBand()`: rng < longRatio -> long [200,400]; ngược lại short [80,170].
+  Mặc định 30% bài dài, 70% bài ngắn. Mỗi lần gọi = 1 draw; `gen --count N` =
+  N draw độc lập (xem `cmdGen --dry-run` để biết mix dự kiến).
+
+17.3. Prompt (SYS)
+  - Ngôi 1, quá khứ, casual American English, contractions, câu ngắn xen kẽ.
+  - >= 3 chi tiết cụ thể (ngày/giờ, chờ, hành động nhân viên, dụng cụ, giá, đỗ xe,
+    hiệu quả sau).
+  - Đúng 1 khuyết điểm nhỏ; không sáo rỗng; không emoji/!; không markdown.
+  - Không mở đầu bằng các cụm bị chặn; không lặp tên doanh nghiệp.
+  - Trả JSON {"reviews":[...]}.
+
+17.4. validate(text)
+  - 80..400 từ (minWords/maxWords), >=120 ký tự, >=4 câu.
+  - không mở đầu cấm (BANNED_OPEN), phải có DETAIL (regex ngày/giờ/số phút/$).
+  - <2 cliché, không trùng 6 từ đầu, Jaccard(trigram*0.6, 5-gram) < 0.40 so với
+    `avoid`.
+
+17.5. generateOne()
+  - resolve key env -> thiếu = CONFIG_ERROR (không phải network error).
+  - vòng maxAttempts: build prompt (angle/detail random, avoid list) -> gọi gateway
+    (retry 3 lần cho 408/429/5xx/timeout) -> parseReviews (chịu JSON hỏng/fence) ->
+    clean -> validate.
+  - Ưu tiên bài nằm **trong band**; nếu hết lượt mà chỉ có bài hợp lệ ngoài band ->
+    trả `band:'off'` (vẫn trong 80-400). Không có bài nào hợp lệ -> NO_TEXT.
+
+17.6. Nối vào CLI
+  - `seed --text auto`: sinh 1 bài/target trước khi plan; số alias bị chặn bởi
+    `limit` (không gọi LLM cho target không thể chạy).
+  - `post/batch --text auto`: như trên; text sinh xong mới seed; lỗi LLM -> 0 Chrome,
+    0 request Yelp.
+  - `--dry-run`: dùng placeholder, đánh dấu `gen: {deferred:true}`, không gọi LLM.
+  - `--hint "..."` thêm ngữ cảnh cho prompt.
+
+--------------------------------------------------------------------------------
+18. GOOGLE SHEET — profile export
+--------------------------------------------------------------------------------
+File: `agent/src/ops/sheetSync.js`
+
+18.1. Cấu hình
+  `agent/data/sheet.json` {spreadsheetId, credentialsFile} hoặc env SPREADSHEET_ID /
+  GOOGLE_APPLICATION_CREDENTIALS. Tab `sheet.tab` (vd "Tài khoản"). Config không
+  chứa secret.
+
+18.2. Auth
+  JWT RS256 (service account) -> OAuth token (scope spreadsheets), TTL 1h.
+
+18.3. Ghi cột
+  C=name (profile_json.name), D=class, E=reviews, F=photos, G=friends, H=state,
+  I/J để nguyên (Đã đăng / Đã review map do người vận hành), K=Phiên không chạm,
+  L=Home address (header tự thêm).
+  - Row khớp theo email ở cột A (case-insensitive).
+  - Email chưa có + `--append` -> append row mới.
+  - **Nới grid**: `ensureColumns()` đọc gridProperties; nếu columnCount < cần thiết
+    -> `spreadsheets:batchUpdate appendDimension COLUMNS` rồi mới ghi (trước đây
+    sheet 11 cột làm PUT L1 fail 400 "exceeds grid limits").
+  - **Không ghi đè bằng 0**: số <= 0 / null bị bỏ qua, nên counter không đọc được
+    không xoá số thật trên sheet.
+
+18.4. Kích hoạt
+  - Mặc định sau mỗi enrich (trong `runJob` finally, sau khi Chrome đóng).
+  - Fallback: account đã có profile nhưng chưa có kv `sheet:synced:<email>` -> thử
+    lại ở job sau.
+  - Thủ công: `profiles --sync-sheet [--email X] [--append]`.
+  - Thành công -> kv `sheet:synced:<email>`; nếu `sheet.clearSessionAfterSync` ->
+    `bridge.clearSession(email)` (giữ profile_dir và profile_json).
+
+--------------------------------------------------------------------------------
+19. LUỒNG END-TO-END (ví dụ thật)
+--------------------------------------------------------------------------------
+19.1. Chuẩn bị account/target
+  node agent/bin/cli.js seed --accounts _local/acc-a.txt --accounts-only --no-legacy \
+       --alias <alias> --rating 5 --text auto --json
+    -> LLM viết 1 bài (band long/short) -> parse targets -> enrich alias (nếu thiếu)
+    -> plan: chọn account valid, geo pin, cooldown ok -> items(PENDING)
+
+  node agent/bin/cli.js run --id <itemId> --json
+    -> context: lock -> Runner -> recoverRunning -> claim -> runJob:
+       1. preflight (geo/cooldown/text) ok
+       2. proxy pinned (state-oregon), openProfile
+       3. profile loginRequired -> loginFarm (hcaptcha + POST login)
+       4. login ok -> cookies -> /profile (stats+address) -> saveProfile
+       5. journey: search -> /biz/<alias> -> dwell -> CTA
+       6. reserveTarget + markMutated
+       7. _submitViaDom: star -> editor -> Post -> bắt response/navigation
+       8. verdict created + encid -> items DONE, accounts.review_count+1,
+          observer_checks +1/3/7/30d
+       9. finally: close Chrome -> sheetSync (name/reviews/address) -> clearSession
+
+19.2. Kiểm tra review còn sống
+  node agent/bin/cli.js observe --verify --limit 50 --json
+    -> Observer pool riêng, verifyEncids -> bucket recommended/notRecommended/
+       removed/not_found; lỗi mạng = defer (không đóng cohort)
+  node agent/bin/cli.js observe --report --json  -> survival % theo cohort
+
+19.3. Vận hành 24/7
+  node agent/bin/daemon.js
+    -> lock -> loop claim (concurrency 1) -> housekeeping 60s -> /health 127.0.0.1
+  CLI khác (status/health) vẫn dùng được khi daemon chạy (read-only DB).
+
+--------------------------------------------------------------------------------
+20. BẢN ĐỒ LỖI -> HÀNH ĐỘNG
+--------------------------------------------------------------------------------
+  NEEDS_EMAIL (exit 4)
+    Account phải xác nhận email thật. Xoay exit cùng bang tối đa 10 lần; hết ->
+    accounts.state='needs_email', item DEAD. Chỉ `retry-dead` mở khoá (người vận
+    hành xử lý email trước).
+  LINK_ROTATE_RETRY (exit 2)
+    Đã xoay exit, item PENDING với next_run_at +10-12 phút. Không làm gì, cứ để lần
+    chạy sau.
+  CHALLENGE_BLOCKED / PAGE_LOAD_INCOMPLETE (exit 3)
+    403 hoặc shell challenge. Không phải drift selector. Chờ/đổi exit; nếu lặp lại
+    nhiều lần trên nhiều exit -> dừng pool đó.
+  SCHEMA_DRIFT (exit 3)
+    DOM/GQL đổi. `inspect --snapshot` -> đọc `missing` + `head` -> sửa
+    adapters/yelp.* -> `npm test` -> `retry-dead --code SCHEMA_DRIFT`.
+  PROXY_DEAD / PINNED_PROXY_DEAD / PINNED_PROXY_DEAD (exit 4)
+    `proxies --action status`, `doctor --probe`; nạp thêm (`proxies --action fetch`
+    --state <bang> --session sticky) rồi `identity --action pin --repin` nếu cần.
+  RATE_LIMITED / TIMEOUT (exit 2)
+    Backoff tự động; giảm `--limit`/`--rate`; đổi exit.
+  NO_TEXT
+    Text < 20 ký tự hoặc LLM không trả bài hợp lệ trong maxAttempts.
+  TARGET_NOT_ENRICHED
+    `observe --enrich --alias <alias>` (hoặc bỏ `--no-auto-enrich`).
+  ACCOUNT_GEO_UNPINNED
+    `identity --action pin --email X --city "Portland"` hoặc import CSV + `--auto-pin`.
+
+--------------------------------------------------------------------------------
+21. TEST & KIỂM CHỨNG
+--------------------------------------------------------------------------------
+  npm test  (= node --test agent/test/*.test.js)
+  - Mọi test offline: `--data <tmp>` hoặc `:memory:`, adapter mock/fake fetch.
+  - helpers.js: runCli(), tmpDir(), pinAccount(), pinTarget(), seedItem(),
+    fakeBrowser(), profileAdapter(), sheetsFetch().
+  - Phủ: bridge (claim/transition/migration/backup), policy+seed (cooldown, graph,
+    geo), execute+runner (mock faults: drift/rate/proxy/session/needs_email/link),
+    adapter-yelp (DOM/GQL parse), observer (chunk/429/verify/report), cli-ops
+    (status/clean/backup/retry-dead/lock), profiles (saveProfile + sheet grid),
+    gen-review (band 3:7, validate, retry, missing key).
+  - Sau mọi thay đổi bắt buộc:
+      npm test
+      node agent/bin/cli.js run --offline --limit 2 --dry-run --json --data <tmp>
+
+--------------------------------------------------------------------------------
+22. MỞ RỘNG
+--------------------------------------------------------------------------------
+22.1. Thêm command
+  1. args.js: thêm COMMANDS[<name>] {summary, flags, positional}.
+  2. commands.js: viết cmd<Name>(ctx) trả {ok,code,exit,summary,data,next}.
+  3. REGISTRY: {run, lock?, readOnly?, lockUnlessDryRun?/lockWhen?}.
+  4. usageText() tự cập nhật (đọc từ COMMANDS).
+  5. Thêm test offline + cập nhật AGENTS.md.
+
+22.2. Đổi nguồn nội dung
+  - Prompt/validate: core/genReview.js (SYS, validate, generateOne).
+  - Band/độ dài: config.gen (schema ở core/config.js).
+
+22.3. Thêm dữ liệu target
+  - `observe --enrich` (engines/observer.js: _fusionBusiness/_gqlBusiness) và
+    `Seeder.autoEnrich`. Field mới -> targets + `upsertTarget`.
+
+22.4. Thay đổi cách submit
+  - adapters/yelp.js `_createInBrowser` (journey) / `_submitViaDom` (form) /
+    `_selectStar` / `_openReviewForm` / `_classify`.
+  - Giữ nguyên hợp đồng: trả {verdict, encid, status, code, via, shape, journey}.
+
+22.5. Thêm provider proxy
+  - state/proxies.js parse line + parseProxyGeo; state/proxiesApi.js nếu có API.
+
+--------------------------------------------------------------------------------
+23. GIỚI HẠN ĐÃ BIẾT
+--------------------------------------------------------------------------------
+  - Concurrency = 1 (theo thiết kế); muốn song song phải chạy nhiều `--data` dir với
+    pool/account riêng.
+  - GQL doc hash có thể đổi bất kỳ lúc nào -> DriftError, cần cập nhật hằng số
+    DOC_VERIFY/DOC_CREATE.
+  - /profile đã đổi thành Account Settings; name/address lấy từ form. Nếu Yelp đổi
+    tiếp, PROFILE_FULL_IN_PAGE trả field rỗng (không ghi đè sheet).
+  - city từ GQL feed thường null -> target có `city=null` (soft warning). Metro được
+    suy từ alias chỉ khi đã map trong core/geo.js.
+  - Observer phụ thuộc public feed; feed lỗi -> cohort defer, survival có thể trễ.
+  - Sheet sync là best-effort (15s, lỗi chỉ warn). Muốn chắc chắn: `profiles
+    --sync-sheet`.
+  - `--text auto` tốn tiền/thời gian: 1 lần gọi ~10-50s; lỗi LLM chặn cả batch.
+
+================================================================================
+ HẾT
+================================================================================
