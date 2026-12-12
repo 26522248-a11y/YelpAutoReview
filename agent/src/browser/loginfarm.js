@@ -306,7 +306,7 @@ const PROFILE_IN_PAGE = `(async()=>{ try {
 // cookie is deliberately NOT used here.
 const PROFILE_FULL_IN_PAGE = `(async()=>{ try {
   const get = async (p) => { const r = await fetch(p,{credentials:'include'}); return { s:r.status, t:await r.text() }; };
-  const num = (t,re) => { const m=t.match(re); return m?+m[1]:0; };
+  const num = (t,re) => { const m=t.match(re); return m?+m[1]:null; };
   const unesc = (s) => String(s||'')
     .replace(/&amp;/g,'&').replace(/&#0?39;/g,"'").replace(/&quot;/g,'"').replace(/&lt;/g,'<').replace(/&gt;/g,'>');
   // <input name="first_name" ... value="Zain">
@@ -323,7 +323,7 @@ const PROFILE_FULL_IN_PAGE = `(async()=>{ try {
   const out = {
     s: p.s,
     reviews: num(t,/"reviewCount":(\\d+)/),
-    photos: num(t,/"photoCount":(\\d+)/) || num(t,/"businessPhotoCount":(\\d+)/),
+    photos: num(t,/"photoCount":(\\d+)/) ?? num(t,/"businessPhotoCount":(\\d+)/),
     friends: num(t,/"friendCount":(\\d+)/),
     name: (t.match(/"displayName":"([^"]+)"/)||[])[1] || '',
     avatar: !!(av && av[1] && !/default|placeholder|anonymous/i.test(av[1])),
@@ -371,9 +371,9 @@ const PROFILE_FULL_IN_PAGE = `(async()=>{ try {
     try {
       const u = await get('/user_details');
       const ut = u.t || '';
-      out.reviews = out.reviews || num(ut, /"reviewCount":(\\d+)/);
-      out.photos = out.photos || num(ut, /"photoCount":(\\d+)/);
-      out.friends = out.friends || num(ut, /"friendCount":(\\d+)/);
+      if (out.reviews == null) out.reviews = num(ut, /"reviewCount":(\\d+)/);
+      if (out.photos == null) out.photos = num(ut, /"photoCount":(\\d+)/);
+      if (out.friends == null) out.friends = num(ut, /"friendCount":(\\d+)/);
       if (!out.name) out.name = (ut.match(/"displayName":"([^"]+)"/)||[])[1] || '';
     } catch (e) { /* counters are optional */ }
   }
@@ -578,11 +578,12 @@ async function checkProfileSession(B, o = {}) {
         try {
           const j = JSON.parse(raw || 'null');
           if (j && j.s === 200) {
+            const asNum = v => (v === null || v === undefined || v === '' ? null : Number(v));
             stats = {
               name: String(j.name || ''),
-              reviews: Number(j.reviews) || 0,
-              photos: Number(j.photos) || 0,
-              friends: Number(j.friends) || 0,
+              reviews: Number.isFinite(asNum(j.reviews)) ? asNum(j.reviews) : null,
+              photos: Number.isFinite(asNum(j.photos)) ? asNum(j.photos) : null,
+              friends: Number.isFinite(asNum(j.friends)) ? asNum(j.friends) : null,
               avatar: !!j.avatar,
               elite: !!j.elite,
             };

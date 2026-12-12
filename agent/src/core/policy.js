@@ -76,17 +76,81 @@ function metroState(city) {
   return m ? m.state : null;
 }
 
+// Hours shape: { open, close, days } (legacy) or
+// { periods: [{ day, open, close }] } for split shifts and overnight spans
+// (close < open means the shift crosses midnight, measured modulo 24h).
+function normPeriod(p) {
+  const day = Number(p && p.day);
+  const open = Number(p && p.open);
+  const close = Number(p && p.close);
+  if (!Number.isFinite(day) || day < 0 || day > 6) return null;
+  if (!Number.isFinite(open) || !Number.isFinite(close) || open === close) return null;
+  if (open < 0 || open > 24 || close < 0 || close > 24) return null;
+  return { day, open, close, overnight: close < open };
+}
+
 function parseHours(json) {
   if (!json) return null;
   try {
     const h = typeof json === 'string' ? JSON.parse(json) : json;
     if (!h || typeof h !== 'object') return null;
+    if (Array.isArray(h.periods) && h.periods.length) {
+      const periods = h.periods.map(normPeriod).filter(Boolean);
+      if (!periods.length) return null;
+      const days = [...new Set(periods.map(p => p.day))].sort((a, b) => a - b);
+      const open = Math.min(...periods.map(p => p.open));
+      const close = Math.max(...periods.map(p => (p.overnight ? 24 : p.close)));
+      return { open, close: Math.max(open + 1, close), days, periods };
+    }
     const open = Number(h.open);
     const close = Number(h.close);
-    if (!Number.isFinite(open) || !Number.isFinite(close) || close <= open) return null;
+    if (!Number.isFinite(open) || !Number.isFinite(close) || close === open) return null;
+    // Overnight legacy shape: close < open is legal (18:00-02:00).
     const days = Array.isArray(h.days) && h.days.length ? h.days.map(Number).filter(n => n >= 0 && n <= 6) : [0, 1, 2, 3, 4, 5, 6];
-    return { open, close, days };
+    return { open, close: close < open ? 24 : close, days, overnight: close < open, rawClose: close };
   } catch (e) { return null; }
+}
+
+// ---- circadian policy -----------------------------------------------------
+// Local wall clock in the account's IANA timezone. Never throws on a bad tz:
+// a wrong timezone must not take the worker down.
+function localParts(ms, tz) {
+  const t = Number(ms || Date.now());
+  const zone = String(tz || '').trim() || 'UTC';
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: zone, hour12: false, hour: '2-digit', minute: '2-digit',
+    }).formatToParts(new Date(t));
+    const get = k => Number((parts.find(p => p.type === k) || {}).value);
+    return { hour: get('hour') % 24, minute: get('minute') };
+  } catch (e) {
+    const d = new Date(t);
+    return { hour: d.getUTCHours(), minute: d.getUTCMinutes() };
+  }
+}
+
+function activeWindow(cfg) {
+  const a = (cfg && cfg.policy && cfg.policy.activeHours) || {};
+  const enabled = a.enabled !== false && process.env.AGENT_IGNORE_ACTIVE_HOURS !== '1';
+  const start = Number.isFinite(Number(a.start)) ? Number(a.start) : 8.5;
+  const end = Number.isFinite(Number(a.end)) ? Number(a.end) : 22;
+  return { enabled, start, end };
+}
+
+// Milliseconds until the next active window in the account's timezone.
+// 0 means "allowed now". Handles wrap-around nights (start > end) too.
+/**
+ * @param {{ cfg?: any, tz?: string, nowMs?: number }} [opts]
+ */
+function activeHoursWait({ cfg, tz, nowMs } = {}) {
+  const w = activeWindow(cfg);
+  if (!w.enabled) return 0;
+  const { hour, minute } = localParts(nowMs, tz);
+  const cur = hour + minute / 60;
+  if (cur >= w.start && cur < w.end) return 0;
+  let ahead = w.start - cur;
+  if (ahead <= 0) ahead += 24;
+  return Math.round(ahead * 3600e3);
 }
 
 // Text is checked once, with one threshold, at seed and again before submit.
@@ -155,6 +219,11 @@ function preflight({ cfg, account, target, alias, text, nowMs, bridge }) {
   const t = Number(nowMs || Date.now());
   const blockers = [];
   const warnings = [];
+  // Circadian guard: posting at 3am local is a fingerprint of a VN operator.
+  const nightWait = activeHoursWait({ cfg, tz: account && account.tz, nowMs: t });
+  if (nightWait > 0) {
+    blockers.push({ code: 'ACTIVE_HOURS', waitMs: nightWait, message: 'outside the account timezone active window' });
+  }
   const acc = account || {};
   if (!acc.email) blockers.push({ code: 'NO_ACCOUNT', waitMs: 0, message: 'account is missing' });
   else if (BLOCKED_STATE.test(String(acc.state || ''))) {
@@ -339,6 +408,7 @@ function checkGraph(db, account, target, legacyData = null) {
 }
 
 module.exports = {
+  activeWindow, activeHoursWait, localParts,
   MIN_TEXT,
   BLOCKED_STATE,
   hashUnit, jitterHours, accountGapHours, targetGapHours,

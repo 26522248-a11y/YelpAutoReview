@@ -982,6 +982,18 @@ function cmdClean(ctx) {
         log: ctx.log,
       });
       plan.chromeKilled = killed.length;
+      // Dead/banned accounts keep their cookies for a month, then the profile
+      // directory is removed. valid/new/needs_email/quarantined are never touched.
+      try {
+        const retainDays = Math.max(1, Number(ctx.cfg.clean && ctx.cfg.clean.deadProfileRetainDays || 30));
+        const cutoff = now() - retainDays * 86400e3;
+        const dead = ctx.bridge.db.prepare("SELECT email, profile_dir, updated_at FROM accounts WHERE state IN ('dead','banned','closed','removed')").all();
+        for (const a of dead) {
+          if (Number(a.updated_at || 0) > cutoff) continue;
+          const dir = a.profile_dir || path.join(ctx.cfg.profiles.dir, require('../core/util').sha1(a.email));
+          try { fs.rmSync(dir, { recursive: true, force: true }); plan.deadProfiles = (plan.deadProfiles || 0) + 1; } catch (e) { /* best effort */ }
+        }
+      } catch (e) { /* cleanup must not fail the whole command */ }
       const profiles = pruneProfiles({
         ownRoot: ctx.cfg.tmpDir,
         maxAgeHours: ctx.cfg.retention.chromeProfileHours,
@@ -1047,6 +1059,7 @@ function cmdClean(ctx) {
       snapshots: plan.snapshots,
       cache: plan.cache,
       profiles: plan.profiles,
+      deadProfiles: plan.deadProfiles || 0,
       chromeKilled: plan.chromeKilled,
       archived: plan.archivedDone + plan.archivedQuarantine,
       backup: plan.backup && plan.backup.ok ? 'ok' : (plan.backup ? 'fail' : 'none'),

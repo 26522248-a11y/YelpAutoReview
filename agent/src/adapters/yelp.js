@@ -14,7 +14,6 @@ const { sampleTimeVisited } = require('../content/timing');
 
 const HOST = 'www.yelp.com';
 const DOC_VERIFY = 'b63898b6758757ed72037460fdc3aa902b09c4b2099947245537c2dd0c7cf34e';
-const DOC_CREATE = 'e99ac0db780e2a147705ff77cd3e4ab975e4aaf7440148d3884a230577a51c63';
 
 const gql = require('./yelp/gql');
 const dom = require('./yelp/dom');
@@ -164,10 +163,18 @@ class YelpAdapter {  constructor(opts = {}) {
     return p;
   }
 
+  // Discovery hash for the public review-bucket query. Yelp rotates it; an
+  // operator can hot-patch config.adapters.docIds.verify or AGENT_DOC_VERIFY
+  // without shipping a new build.
+  _docVerify() {
+    const fromCfg = this.cfg && this.cfg.adapters && this.cfg.adapters.docIds && this.cfg.adapters.docIds.verify;
+    return String(fromCfg || process.env.AGENT_DOC_VERIFY || DOC_VERIFY);
+  }
+
   async resolve(alias, proxyUrl) {
     const ctx = proxyUrl ? { proxy_url: proxyUrl, user_agent: '', cookies: [], absorb() {} } : null;
     const timeoutMs = this.cfg.timeouts.resolveMs;
-    const r = await this._gql(ctx, 'NotRecommendedReviewsPageData', DOC_VERIFY, {
+    const r = await this._gql(ctx, 'NotRecommendedReviewsPageData', this._docVerify(), {
       businessEncidOrAlias: alias, nrrFirst: 1, nrrAfter: null, removedFirst: 1, removedAfter: null,
     }, 'query', timeoutMs);
     const node = r.json && r.json[0] && r.json[0].data && r.json[0].data.businessByEncidOrAlias;
@@ -181,7 +188,7 @@ class YelpAdapter {  constructor(opts = {}) {
   }
 
   async verify(alias, encids, ctx) {
-    const r = await this._gql(ctx, 'NotRecommendedReviewsPageData', DOC_VERIFY, {
+    const r = await this._gql(ctx, 'NotRecommendedReviewsPageData', this._docVerify(), {
       businessEncidOrAlias: alias, nrrFirst: 100, nrrAfter: null, removedFirst: 100, removedAfter: null,
     }, 'query', this.cfg.timeouts.precheckMs);
     const node = r.json && r.json[0] && r.json[0].data && r.json[0].data.businessByEncidOrAlias;

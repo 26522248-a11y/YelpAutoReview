@@ -544,18 +544,38 @@ class Bridge {
     const cur = this.getAccount(email) || {};
     const patch = { email: String(email) };
     let changed = false;
+    let dropped = false;
+    let prevReviews = null;
+    try { prevReviews = cur.profile_json ? JSON.parse(cur.profile_json).reviews : null; } catch (e) { prevReviews = null; }
     if (profile && typeof profile === 'object') {
-      const next = JSON.stringify(profile);
+      // A missing DOM counter is unknown (null), never 0. Only a parsed integer
+      // -- including a real 0, or a drop after a removal -- updates the account.
+      const n = profile.reviews;
+      const parsed = (n === null || n === undefined || n === '') ? null : Number(n);
+      const nextProfile = { ...profile };
+      if (parsed !== null && Number.isFinite(parsed)) {
+        nextProfile.reviews = parsed;
+        if (parsed !== Number(cur.review_count || 0)) { patch.reviewCount = parsed; changed = true; }
+        if (Number.isFinite(Number(prevReviews)) && parsed < Number(prevReviews)) dropped = true;
+      } else {
+        nextProfile.reviews = Number.isFinite(Number(prevReviews)) ? Number(prevReviews) : null;
+      }
+      const next = JSON.stringify(nextProfile);
       if (next !== String(cur.profile_json || '')) changed = true;
-      patch.profileJson = profile;
-      const n = Number(profile.reviews);
-      if (Number.isFinite(n) && n > Number(cur.review_count || 0)) { patch.reviewCount = n; changed = true; }
+      patch.profileJson = nextProfile;
     }
     const addr = homeAddress ? String(homeAddress).trim().slice(0, 240) : '';
     if (addr && addr !== String(cur.home_address || '')) { patch.homeAddress = addr; changed = true; }
-    if (!changed) return { changed: false, account: cur };
-    patch.profileSyncedAt = now();
-    return { changed: true, account: this.upsertAccount(patch) };
+    if (!changed && !dropped) return { changed: false, account: cur };
+    if (changed) patch.profileSyncedAt = now();
+    const account = this.upsertAccount(patch);
+    if (dropped) {
+      this.event(null, 'profile', 'PROFILE_REVIEW_DROP', null, { email: String(email), prev: Number(prevReviews), now: Number(account.review_count) });
+      // A public count that went down while we did not delete anything is the
+      // strongest silent-filter signal. Quarantine, do not guess further.
+      this.upsertAccount({ email: String(email), state: 'quarantined', quarantinedAt: now() });
+    }
+    return { changed: changed || dropped, dropped, account };
   }
 
   // After a successful sheet export the operator may drop the local cookie jar.

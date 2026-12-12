@@ -68,6 +68,7 @@ const DEFAULTS = {
   log: { level: 'info', maxBytes: 5 * 1024 * 1024, keepFiles: 4, maxTotalBytes: 200 * 1024 * 1024, retainDays: 14 },
   snapshot: { maxBytes: 200000, maxNodes: 600, keep: 40 },
   retention: { vacuumDays: 7, chromeCacheHours: 24, chromeProfileHours: 6, snapshotsDays: 7, archiveDoneDays: 30, archiveQuarantineDays: 60, backupKeep: 7 },
+  clean: { deadProfileRetainDays: 30 },
   legacy: {
     dir: null,            // null -> env YAR_DATA > autoreview/data > sibling YelpAutoReview/data
   },
@@ -81,6 +82,10 @@ const DEFAULTS = {
     fusionApiKeyEnv: 'YELP_FUSION_API_KEY',
     allowSharedGateway: false,
     batchSize: 6,
+  },
+  // Circadian policy: only work inside a human window in the account's tz.
+  policy: {
+    activeHours: { enabled: true, start: 8.5, end: 22 },
   },
   seed: {
     // Account pacing: 18-36h between posts AND a rolling cap of 3/week.
@@ -219,6 +224,7 @@ const SCHEMA = {
     chromeProfileHours: D.num, snapshotsDays: D.num, archiveDoneDays: D.num,
     archiveQuarantineDays: D.num, backupKeep: D.num,
   },
+  clean: { deadProfileRetainDays: D.num },
   legacy: { dir: D.strNull },
   profiles: { dir: D.strNull },
   observer: { proxyPoolPath: D.strNull, cohortsDays: D.nums, configTag: D.strNull, fusionApiKeyEnv: D.str, allowSharedGateway: D.bool, batchSize: D.num },
@@ -228,6 +234,7 @@ const SCHEMA = {
     targetSmallH: D.nums, targetMediumH: D.nums, targetLargeH: D.nums, targetDefaultH: D.nums,
     allowCrossMetro: D.bool, requireTargetCity: D.bool,
   },
+  policy: { activeHours: { enabled: D.bool, start: D.num, end: D.num } },
   gen: {
     enabled: D.bool, baseUrl: D.strNull, model: D.str, apiKeyEnv: D.str,
     temperature: D.num, maxTokens: D.num, timeoutMs: D.num,
@@ -240,6 +247,7 @@ const SCHEMA = {
   adapters: {
     yelpHost: D.str, protocol: D.str, fingerprint: D.str, actionTransport: D.str,
     maxBodyBytes: D.num, reviewOrigin: D.str,
+    docIds: { verify: D.strNull },
   },
   socksnode: { baseUrl: D.str, cooldownSec: D.num },
   daemon: { host: D.str, port: D.num, minFreeGb: D.num },

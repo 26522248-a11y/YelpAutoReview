@@ -17,6 +17,7 @@ const { proxyToUrl } = require('../net/proxyUrl');
 const { createYelpAdapter } = require('../adapters/yelp');
 const { now } = require('../core/util');
 const { findMetro, stateName } = require('../core/geo');
+const BAD_BUCKETS = new Set(['notRecommended', 'removed']);
 
 // Public review feed (discovered from the business page network trace). This is
 // the only positive source for "recommended": absence from the filtered/removed
@@ -342,8 +343,13 @@ class Observer {
       variables: {
         businessEncidOrAlias: alias, nrrFirst: 1, nrrAfter: null, removedFirst: 1, removedAfter: null,
       },
-      extensions: { operationType: 'query', documentId: DOC_VERIFY },
+      extensions: { operationType: 'query', documentId: this._docVerify() },
     };
+  }
+
+  _docVerify() {
+    const fromCfg = this.cfg && this.cfg.adapters && this.cfg.adapters.docIds && this.cfg.adapters.docIds.verify;
+    return String(fromCfg || process.env.AGENT_DOC_VERIFY || DOC_VERIFY);
   }
 
   _feedOp(biz) {
@@ -701,8 +707,38 @@ class Observer {
     const canConcludeAbsent = filteredOk && feed.ok;
     return list.map(encid => {
       if (out.has(encid)) return { encid, state: out.get(encid) };
-      return { encid, state: canConcludeAbsent ? 'not_found' : 'unknown' };
+      if (!canConcludeAbsent) return { encid, state: 'unknown' };
+      // Large page: absence after the maximum number of feed pages is not proof.
+      if (feed.ok && Number(feed.pages || 0) >= FEED_MAX_PAGES) return { encid, state: 'paged_out' };
+      return { encid, state: 'not_found' };
     });
+  }
+
+  // Closed loop: cohort result -> review_history -> account health. One review
+  // is one signal even when its +1d and +3d cohorts both come back bad: the
+  // window uses distinct targets, not cohort rows.
+  _applyFeedback(row, bucket) {
+    const h = this.bridge.db.prepare('SELECT * FROM review_history WHERE encid=?').get(String(row.review_encid));
+    if (!h) return;
+    const prevBucket = h.latest_bucket;
+    this.bridge.db.prepare('UPDATE review_history SET latest_bucket=? WHERE account=? AND target=?')
+      .run(bucket, h.account, h.target);
+    const recent = this.bridge.db.prepare(
+      "SELECT latest_bucket FROM review_history WHERE account=? AND verdict='created' AND latest_bucket IN ('recommended','notRecommended','removed') ORDER BY posted_at DESC LIMIT 5",
+    ).all(h.account);
+    const hidden = recent.length ? recent.filter(r => String(r.latest_bucket) !== 'recommended').length / recent.length : 0;
+    const acc = this.bridge.getAccount(h.account) || {};
+    const strikes = Number(acc.strikes || 0) + (bucket === 'removed' && prevBucket !== 'removed' ? 1 : 0);
+    this.bridge.upsertAccount({ email: h.account, hiddenRate: hidden, strikes });
+    // Two independent reviews in a bad bucket -> quarantine the account.
+    const last2 = this.bridge.db.prepare(
+      "SELECT target, latest_bucket FROM review_history WHERE account=? AND verdict='created' AND latest_bucket IN ('recommended','notRecommended','removed') ORDER BY posted_at DESC LIMIT 2",
+    ).all(h.account);
+    const distinct = new Set(last2.map(r => String(r.target)));
+    if (last2.length === 2 && distinct.size === 2 && last2.every(r => BAD_BUCKETS.has(String(r.latest_bucket)))) {
+      this.bridge.upsertAccount({ email: h.account, state: 'quarantined', quarantinedAt: now() });
+      this.log.warn('account_quarantined', { account: h.account, buckets: last2.map(r => r.latest_bucket) });
+    }
   }
 
   // Cohort verification. Bounded concurrency across observer exits; each worker
@@ -729,7 +765,8 @@ class Observer {
             bucket = hit.state === 'recommended' ? 'recommended'
               : hit.state === 'filtered' ? 'notRecommended'
                 : hit.state === 'removed' ? 'removed'
-                  : 'not_found';
+                  : hit.state === 'paged_out' ? 'paged_out'
+                    : 'not_found';
           }
         } else {
           retryable = true;
@@ -750,6 +787,7 @@ class Observer {
         return;
       }
       this.bridge.completeObserverCheck(row.id, { bucket, rawStatus: raw });
+      try { this._applyFeedback(row, bucket); } catch (e) { /* feedback must never fail a cohort */ }
       out.checked++;
       out.buckets[bucket] = (out.buckets[bucket] || 0) + 1;
     });

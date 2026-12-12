@@ -10,7 +10,9 @@
 
 const { Sampler } = require('../core/sample');
 
-const DEFAULT_HOURS = { open: 11, close: 21, days: [0, 1, 2, 3, 4, 5, 6] };
+// Unknown hours -> conservative weekday business hours. The old 11-21 with a
+// weekend/evening bias was itself a fingerprint.
+const DEFAULT_HOURS = { open: 10, close: 17, days: [1, 2, 3, 4, 5] };
 
 function dayOfWeek(tsMs) {
   return new Date(tsMs).getUTCDay();
@@ -47,17 +49,35 @@ function sampleTimeVisited(opts = {}) {
     daysAgo = Math.max(minDays, Math.min(maxDays, daysAgo + s.int(-2, 3)));
   }
   const dayMs = nowMs - daysAgo * 86400000;
-  // Draw the hour from the open window, then bias toward the evening by taking
-  // the max of two draws (triangular-ish, peak around 18:00-20:00).
-  const open = Math.max(0, Math.min(23, Number(hours.open == null ? 11 : hours.open)));
-  const close = Math.max(open + 1, Math.min(24, Number(hours.close == null ? 21 : hours.close)));
+  const dowForHours = dayOfWeek(dayMs);
+  // Split shifts / overnight: pick a concrete period for this weekday first.
+  let period = null;
+  if (Array.isArray(hours.periods) && hours.periods.length) {
+    const forDay = hours.periods.filter(p => Number(p.day) === dowForHours);
+    if (forDay.length) period = s.pick(forDay);
+  }
+  const open = Math.max(0, Math.min(23, Number(period ? period.open : (hours.open == null ? 11 : hours.open))));
+  const closeRaw = Number(period ? period.close : (hours.close == null ? 21 : hours.close));
+  // Overnight shift (18:00-02:00): draw from open..24 then wrap past midnight.
+  const overnight = period ? Number(period.close) < Number(period.open) : closeRaw < open;
+  const close = Math.max(open + 1, Math.min(24, overnight ? 24 : closeRaw));
   const a = s.int(open, close - 1);
   const b = s.int(open, close - 1);
   let hour = Math.max(a, b);
   if (s.chance(0.25)) hour = Math.max(open, hour - 1);
+  let dayShift = 0;
+  if (overnight) {
+    // A visit at 00:30 belongs to the previous evening's shift.
+    const lateStart = Math.max(0, Number(period ? period.close : closeRaw));
+    if (hour < lateStart) {
+      const lateHour = s.int(0, Math.max(0, lateStart - 1));
+      if (s.chance(0.5)) dayShift = -1;
+      hour = dayShift ? lateHour : Math.min(23, lateHour + 24) % 24;
+    }
+  }
   const minute = s.int(0, 59);
   const dow = dayOfWeek(dayMs);
-  const ts = new Date(dayMs);
+  const ts = new Date(dayMs + dayShift * 86400000);
   ts.setUTCHours(hour, minute, s.int(0, 59), 0);
   // Guard against the day/hour combination landing in the future or inside the
   // last 24h: a review cannot be written before the visit, and same-day reviews

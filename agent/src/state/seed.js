@@ -17,6 +17,7 @@
 const fs = require('fs');
 const { AppError, CODES } = require('../core/errors');
 const { now, sha1, truncate } = require('../core/util');
+const { Sampler } = require('../core/sample');
 const { readLegacy } = require('./legacy');
 const { idOf, idemOf } = require('./bridge');
 const policy = require('../core/policy');
@@ -349,7 +350,7 @@ class Seeder {
       // Geo is a preference, not a wall: metro first, then same state, then
       // cross-metro. Cross-metro is allowed once per account when enabled; the
       // account keeps its own pinned IP/timezone, never the business city.
-      const rankedCandidates = pool
+      const rankedBase = pool
         .filter(a => (
           !assignedAccounts.has(a.email)
           && !usedAccounts.has(`${q.alias}\u0000${a.email}`)
@@ -361,6 +362,24 @@ class Seeder {
         })
         .filter(({ a, rank }) => rank < 2 || (allowCross && !assignedAccounts.has(a.email) && (crossDone.get(a.email) || 0) < 1))
         .sort((x, y) => x.rank - y.rank);
+      // Stratified weighted sampling: healthy/seasoned accounts lead, but a good
+      // new account still gets a share. Seeded by (alias, account) so --dry-run
+      // is reproducible.
+      const rankedCandidates = (() => {
+        if (rankedBase.length <= 1) return rankedBase;
+        const sampler = new Sampler(`pick:${q.alias}`);
+        const weightOf = ({ a, rank }) => {
+          const cr = Number(a.review_count || 0);
+          const age = Number(a.age_days || 0);
+          const healthy = Math.min(3, Math.floor(cr / 5)) + (age >= 180 ? 2 : age >= 90 ? 1 : 0);
+          const geo = rank === 0 ? 3 : rank === 1 ? 2 : 1;
+          return Math.max(0.2, geo + healthy * 0.6);
+        };
+        return rankedBase
+          .map(c => ({ c, k: -Math.log(Math.max(1e-9, sampler.float())) / weightOf(c) }))
+          .sort((x, y) => x.k - y.k)
+          .map(x => x.c);
+      })();
       if (!rankedCandidates.length) {
         if (!allowCross && pool.length) skipped.cityMismatch += 1;
         skipped.noAccount += left;

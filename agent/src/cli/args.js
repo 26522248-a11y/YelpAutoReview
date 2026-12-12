@@ -16,6 +16,7 @@ const GLOBAL = {
   'force-lock': { type: 'bool' },
   'allow-concurrent': { type: 'bool' },
   'allow-shared-gateway': { type: 'bool' },
+  'ignore-active-hours': { type: 'bool' },
   help: { type: 'bool' },
   version: { type: 'bool' },
 };

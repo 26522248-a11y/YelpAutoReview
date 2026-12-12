@@ -183,6 +183,7 @@ async function runCli(argv) {
     }
 
     try {
+      if (parsed.flags.ignoreActiveHours) process.env.AGENT_IGNORE_ACTIVE_HOURS = '1';
       cfg = loadConfig({
         configPath: parsed.flags.config,
         dataDir: parsed.flags.data,

@@ -245,10 +245,10 @@ async function syncAccounts({ cfg, bridge, emails = null, append = false, log = 
 
     const put = (col, value) => {
       if (value === '' || value === null || value === undefined) return;
-      // A counter we could not read (0 / missing) must never erase a real value
-      // the operator already has in the sheet. Name/address are text and are
-      // always safe to write.
-      if (typeof value === 'number' && !(value > 0)) return;
+      // A parsed 0 is real data (a brand-new account, or a removed review) and
+      // must be written once the profile has been synced at least once. Only an
+      // unknown value (null) is skipped. Name/address are always safe.
+      if (typeof value === 'number' && !(value > 0) && !acc.profile_synced_at) return;
       data.push({ range: `${q}!${col}${rowIndex}`, values: [[value]] });
     };
     const before = data.length;

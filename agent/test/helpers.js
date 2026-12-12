@@ -10,6 +10,10 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 
+// The suite must be green at 03:00 local too: circadian pacing is exercised
+// explicitly by policy tests that build their own cfg, never by fixtures.
+process.env.AGENT_IGNORE_ACTIVE_HOURS = '1';
+
 const ROOT = path.resolve(__dirname, '..', '..');
 const CLI = path.join(ROOT, 'agent', 'bin', 'cli.js');
 

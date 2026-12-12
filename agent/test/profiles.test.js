@@ -132,7 +132,7 @@ test('migrateV4 adds profile columns, backs up, and keeps v8 data', () => {
   assert.ok(fs.readdirSync(dir).some(f => /\.v\d+-backup-.*\.db$/.test(f)), 'pre-migration VACUUM INTO backup');
 });
 
-test('saveProfile merges stats/address and never lowers review_count (P)', () => {
+test('saveProfile merges stats/address, writes real drops, never guesses from null (P)', () => {
   const dir = tmpDir('save-profile');
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
   try {
@@ -150,8 +150,13 @@ test('saveProfile merges stats/address and never lowers review_count (P)', () =>
     const again = bridge.saveProfile('s@example.com', { profile: { name: 'Sally O.', reviews: 7, photos: 2, friends: 9, elite: true } });
     assert.equal(again.changed, false, 'unchanged snapshot is not resynced');
 
+    // Unknown counter (null) must not erase the known value.
+    bridge.saveProfile('s@example.com', { profile: { name: 'Sally O.', reviews: null } });
+    assert.equal(bridge.getAccount('s@example.com').review_count, 7, 'null never lowers');
+    // A parsed lower number is real data: write it and quarantine (silent filter).
     bridge.saveProfile('s@example.com', { profile: { name: 'Sally O.', reviews: 2 } });
-    assert.equal(bridge.getAccount('s@example.com').review_count, 7, 'never lowers');
+    assert.equal(bridge.getAccount('s@example.com').review_count, 2, 'a real drop is written');
+    assert.equal(bridge.getAccount('s@example.com').state, 'quarantined');
 
     bridge.clearSession('s@example.com');
     assert.equal(bridge.getAccount('s@example.com').session, null);
