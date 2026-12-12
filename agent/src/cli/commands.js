@@ -1155,6 +1155,19 @@ async function cmdDoctor(ctx) {
   add('bridge', integrity.ok, integrity.ok ? 'quick_check ok' : JSON.stringify(integrity.result || integrity.error), 'Restore bridge.db from backup', true);
   const px = ctx.proxies.summary();
   add('proxies', px.total > 0, `${px.alive}/${px.total} alive`, 'Add proxies to proxies.txt', false);
+  // Official Fusion key status. Non-fatal: without it the observer falls back to
+  // public GQL (city/hours are less complete). The key itself is never printed.
+  const fusion = (() => {
+    const envName = (ctx.cfg.observer && ctx.cfg.observer.fusionApiKeyEnv) || 'YELP_FUSION_API_KEY';
+    if (process.env[envName] && String(process.env[envName]).trim()) return 'configured (env)';
+    try {
+      const file = path.join(ctx.cfg.dataDir, 'fusion.json');
+      const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (j && j.apiKey && String(j.apiKey).trim()) return 'configured (file)';
+    } catch (e) { /* missing file is normal */ }
+    return 'not_configured (GQL fallback)';
+  })();
+  add('fusion', true, fusion, 'Optional: agent/data/fusion.json {"apiKey":"..."} or YELP_FUSION_API_KEY', false);
   const acc = ctx.bridge.accountCounts();
   add('accounts', acc.total > 0, `${acc.total} total / ${acc.valid} usable / ${acc.withSession} with session`, 'Run: seed --accounts inbox.txt', false);
   add('targets', ctx.bridge.targetCount() > 0, `${ctx.bridge.targetCount()} targets`, 'Run: seed --targets maps.txt', false);

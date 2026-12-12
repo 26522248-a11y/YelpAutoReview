@@ -78,6 +78,8 @@ agent:
     dir: null                       # derived: <dataDir>/profiles
   observer:
     proxyPoolPath: _local/pools/observers.txt    # MUST be a separate pool from the posting accounts
+    # Yelp Fusion key (optional): env YELP_FUSION_API_KEY wins, else agent/data/fusion.json
+    # {"apiKey":"..."} (gitignored). Without it the observer uses public GQL only.
     cohortsDays: [1, 3, 7, 30]
     allowSharedGateway: false        # refuse pools sharing a gateway hostname; true keeps warnings=['shared_gateway']
     batchSize: 6                     # alias per /gql/batch resolve+feed round (5-8)

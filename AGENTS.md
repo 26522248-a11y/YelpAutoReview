@@ -91,7 +91,7 @@ gọi LLM (đánh dấu `gen: deferred` để giữ bất biến 0 mạng).
 | Lệnh | Việc | Ghi chú |
 |---|---|---|
 | `status --json` | hiện trạng + next | read-only |
-| `doctor --json` | preflight môi trường | `--probe` test proxy |
+| `doctor --json` | preflight môi trường | `--probe` test proxy; check `fusion` không in key |
 | `backup [--out <path>] --json` | snapshot WAL bằng `VACUUM INTO` | mặc định `<db>.v1-backup-<ts>.db` |
 | `seed ...` | nạp accounts/targets → item `PENDING` | idempotent, auto-enrich |
 | `seed --alias A --text B` | job lẻ | không cần targets file |
@@ -103,7 +103,7 @@ gọi LLM (đánh dấu `gen: deferred` để giữ bất biến 0 mạng).
 | `retry-dead --state DEAD --limit 3` | mở khoá item `DEAD` | reset `link_attempts` cho account needs_email |
 | `clean --auto --json` | recovery + prune file retention + backup + checkpoint | JSONL dọn theo `log.retainDays`; không VACUUM khi active |
 | `proxies --action status/ensure/fetch` | SocksNode + pool | không lộ key |
-| `observe --enrich/--verify/--report` | enrich batch / cohort | pool observer riêng |
+| `observe --enrich/--verify/--report` | enrich batch / cohort; `--enrich` báo `source`/`citySource` | pool observer riêng; Fusion key: env hoặc `agent/data/fusion.json` |
 | `pause --reason "..."` / `resume` | dừng/tiếp | kv `PAUSED` |
 | `identity --action pin/import` | ghim geo/proxy trên bảng accounts | `--auto-pin`, `--repin` |
 | `import-done --from-stage <dir>` | import lịch sử v4 | ghi `DONE` |

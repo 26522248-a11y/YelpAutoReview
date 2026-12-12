@@ -811,10 +811,18 @@ File: `agent/src/engines/observer.js`
 15.2. enrichMany(aliases)
   - Chia chunk theo `batchSize` (6). Mỗi chunk: 1 request resolve + 1 request feed
     (GetBusinessReviewFeed) cho danh sách biz.
-  - Tier 1: Yelp Fusion (`YELP_FUSION_API_KEY`) nếu có: trả biz/name/city/
-    review_count/hours chính xác.
-  - Tier 2: GQL công khai: resolve -> encid; feed -> name/reviewCount/city (city
-    thường null -> `city_not_parsed`, chỉ là soft warning).
+  - Tier 1: Yelp Fusion nếu có key: env `YELP_FUSION_API_KEY` (ưu tiên) hoặc file
+    `agent/data/fusion.json` {"apiKey":"..."} (gitignored, giống socksnode/sheet).
+    Timeout tường minh `timeouts.resolveMs` qua AbortSignal; 429/5xx chỉ warn và
+    rơi xuống tier 2 (không treo worker, không throw).
+  - Tier 2: GQL công khai: resolve -> encid; feed -> name/reviewCount/city.
+    City lấy theo thứ tự node.city -> location.city -> location.name ->
+    location.address.city -> neighborhoods (chỉ khi map được metro qua geo).
+    Nếu vẫn null: suy metro từ hậu tố alias (vd `...-bakery-norfolk-2` -> Norfolk)
+    nhưng CHỈ khi khớp chính xác tên metro/alias trong core/geo.js; không đoán.
+  - `observe --enrich` trả `source` = fusion | gql-batch | gql | gql+alias-metro |
+    cache | none, kèm `citySource`; `doctor` in trạng thái fusion
+    (`configured (env|file)` / `not_configured (GQL fallback)`, không in key).
   - 429 -> giảm chunk = 1; lỗi -> row incomplete, không throw.
   - Ghi targets + targets.review_count (không hạ số đã có).
   - `runDueChecks()`: lấy cohort đến hạn, worker pool <= min(exitCount,4), mỗi

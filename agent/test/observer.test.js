@@ -29,6 +29,94 @@ const {
 } = require('./helpers');
 
 
+// ---------- Mục 7: Fusion config/timeout + safe city resolution ----------
+
+
+test('fusion key precedence: env wins over agent/data/fusion.json, key never printed', () => {
+  const { Observer } = require('../src/engines/observer');
+  const dir = tmpDir('fusion-key');
+  fs.writeFileSync(path.join(dir, 'fusion.json'), JSON.stringify({ apiKey: 'FILE-KEY' }));
+  const cfg = { dataDir: dir, observer: { fusionApiKeyEnv: 'YELP_FUSION_API_KEY' }, timeouts: { resolveMs: 1000 } };
+  const o = new Observer({ cfg, bridge: null, adapter: { close() {} } });
+  const saved = process.env.YELP_FUSION_API_KEY;
+  try {
+    delete process.env.YELP_FUSION_API_KEY;
+    assert.deepEqual(o._fusionKey(), { key: 'FILE-KEY', source: 'file' });
+    process.env.YELP_FUSION_API_KEY = 'ENV-KEY';
+    assert.deepEqual(o._fusionKey(), { key: 'ENV-KEY', source: 'env' });
+    delete process.env.YELP_FUSION_API_KEY;
+    fs.unlinkSync(path.join(dir, 'fusion.json'));
+    assert.deepEqual(o._fusionKey(), { key: null, source: 'none' });
+  } finally {
+    if (saved === undefined) delete process.env.YELP_FUSION_API_KEY; else process.env.YELP_FUSION_API_KEY = saved;
+  }
+});
+
+test('fusion timeout is explicit and 429/5xx degrade instead of hanging or throwing', async () => {
+  const { Observer } = require('../src/engines/observer');
+  const dir = tmpDir('fusion-timeout');
+  fs.writeFileSync(path.join(dir, 'fusion.json'), JSON.stringify({ apiKey: 'K' }));
+  const warns = [];
+  const cfg = { dataDir: dir, observer: { fusionApiKeyEnv: 'YELP_FUSION_API_KEY' }, timeouts: { resolveMs: 1500 } };
+  const o = new Observer({ cfg, bridge: null, adapter: { close() {} }, log: { warn: (e, d) => warns.push({ e, d }), info() {}, debug() {}, error() {} } });
+  const savedFetch = globalThis.fetch;
+  let seenSignal = null;
+  try {
+    globalThis.fetch = async (url, init) => {
+      seenSignal = init && init.signal;
+      return { ok: false, status: 429 };
+    };
+    assert.equal(await o._fusionBusiness('biz-x'), null);
+    assert.ok(seenSignal && typeof seenSignal.aborted === 'boolean', 'AbortSignal.timeout must be passed');
+    assert.ok(warns.some(w => w.e === 'observer_fusion_status' && w.d.status === 429));
+    globalThis.fetch = async () => ({ ok: false, status: 503 });
+    assert.equal(await o._fusionBusiness('biz-y'), null);
+    globalThis.fetch = async () => { throw new Error('ECONNRESET'); };
+    assert.equal(await o._fusionBusiness('biz-z'), null);
+    assert.ok(warns.some(w => w.e === 'observer_fusion_failed'));
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test('city resolution reads location.city / address.city and neighborhoods safely', () => {
+  const { Observer } = require('../src/engines/observer');
+  const o = new Observer({ cfg: { dataDir: tmpDir('city-node'), timeouts: { resolveMs: 1000 } }, bridge: null, adapter: { close() {} } });
+  assert.equal(o._cityFromNode({ city: 'Beaverton' }), 'Beaverton');
+  assert.equal(o._cityFromNode({ location: { city: 'Katy' } }), 'Katy');
+  assert.equal(o._cityFromNode({ location: { name: 'Norfolk' } }), 'Norfolk');
+  assert.equal(o._cityFromNode({ location: { address: { city: 'Portland' } } }), 'Portland');
+  assert.equal(o._cityFromNode({ neighborhoods: [{ name: 'Beaverton' }] }), 'Portland', 'neighborhoods map to the metro');
+  assert.equal(o._cityFromNode({ neighborhoods: ['Nowhereville'] }), null);
+  assert.equal(o._cityFromNode({}), null);
+  assert.equal(o._cityFromNode(null), null);
+});
+
+test('alias-metro resolution only accepts an exact metro suffix, never guesses', () => {
+  const { Observer } = require('../src/engines/observer');
+  const o = new Observer({ cfg: { dataDir: tmpDir('city-alias'), timeouts: { resolveMs: 1000 } }, bridge: null, adapter: { close() {} } });
+  assert.equal(o._cityFromAlias('ling-lings-dim-sum-and-bakery-norfolk'), 'Norfolk');
+  assert.equal(o._cityFromAlias('ling-lings-dim-sum-and-bakery-norfolk-2'), 'Norfolk');
+  assert.equal(o._cityFromAlias('paradise-nails-and-spa-beaverton'), 'Portland');
+  assert.equal(o._cityFromAlias('marlen-s-nail-bar-katy'), 'Houston');
+  assert.equal(o._cityFromAlias('some-nail-place'), null);
+  assert.equal(o._cityFromAlias('biz-1'), null);
+  assert.equal(o._cityFromAlias('nail-bar-new-york'), 'New York');
+  assert.equal(o._cityFromAlias('nailverse'), null, 'substring must not count');
+});
+
+test('doctor reports fusion status without ever printing the key', () => {
+  const dir = tmpDir('doctor-fusion');
+  fs.writeFileSync(path.join(dir, 'fusion.json'), JSON.stringify({ apiKey: 'SUPER-SECRET-FUSION' }));
+  const res = runCli(['doctor', '--json', '--data', dir]);
+  const check = res.json.data.checks.find(c => c.name === 'fusion');
+  assert.ok(check, 'fusion check present');
+  assert.equal(check.ok, true);
+  assert.equal(check.fatal, false);
+  assert.match(check.value, /configured \(file\)/);
+  assert.ok(!JSON.stringify(res.json).includes('SUPER-SECRET-FUSION'), 'key must never leak');
+});
+
 test('observer refuses a shared gateway host and allows it only with the explicit flag', () => {
   const { Observer } = require('../src/engines/observer');
   const dir = tmpDir('observer-gateway');

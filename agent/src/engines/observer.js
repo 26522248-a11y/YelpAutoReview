@@ -16,6 +16,7 @@ const { ProxyPool } = require('../state/proxies');
 const { proxyToUrl } = require('../net/proxyUrl');
 const { createYelpAdapter } = require('../adapters/yelp');
 const { now } = require('../core/util');
+const { findMetro, stateName } = require('../core/geo');
 
 // Public review feed (discovered from the business page network trace). This is
 // the only positive source for "recommended": absence from the filtered/removed
@@ -183,16 +184,79 @@ class Observer {
     return ctx;
   }
 
+  // Official Fusion key. Precedence: env > agent/data/fusion.json (gitignored,
+  // same pattern as socksnode.json/sheet.json). The key never lives in
+  // config.yaml and is never printed.
+  _fusionKey() {
+    const envName = (this.cfg.observer && this.cfg.observer.fusionApiKeyEnv) || 'YELP_FUSION_API_KEY';
+    const env = process.env[envName];
+    if (env && String(env).trim()) return { key: String(env).trim(), source: 'env' };
+    try {
+      const file = path.join(this.cfg.dataDir || path.join(process.cwd(), 'agent', 'data'), 'fusion.json');
+      const j = JSON.parse(fs.readFileSync(file, 'utf8'));
+      if (j && j.apiKey && String(j.apiKey).trim()) return { key: String(j.apiKey).trim(), source: 'file' };
+    } catch (e) { /* missing file is normal */ }
+    return { key: null, source: 'none' };
+  }
+
+  // City from a GQL node, in the order Yelp actually exposes it. Neighborhoods
+  // are only accepted when they map to a known metro with confident geo; never
+  // guess from a random string.
+  _cityFromNode(node) {
+    if (!node || typeof node !== 'object') return null;
+    const direct = [
+      node.city,
+      node.location && node.location.city,
+      node.location && node.location.name,
+      node.location && node.location.address && node.location.address.city,
+    ].find(v => typeof v === 'string' && v.trim());
+    if (direct) return String(direct).trim();
+    const hoods = Array.isArray(node.neighborhoods) ? node.neighborhoods : [];
+    for (const h of hoods) {
+      const name = typeof h === 'string' ? h : (h && (h.name || h.label));
+      if (!name) continue;
+      const metro = findMetro(name);
+      if (metro && findMetro(metro.city)) return metro.city;
+    }
+    return null;
+  }
+
+  // Metro suffix from the alias ('...-bakery-norfolk-2' -> Norfolk). Only an
+  // exact metro/alias match counts; everything else stays null.
+  _cityFromAlias(alias) {
+    const tokens = String(alias || '').toLowerCase().split('-').filter(t => t && !/^\d+$/.test(t));
+    if (tokens.length < 2) return null;
+    for (let n = Math.min(3, tokens.length - 1); n >= 1; n--) {
+      const phrase = tokens.slice(tokens.length - n).join(' ');
+      const metro = findMetro(phrase);
+      if (!metro) continue;
+      // findMetro also matches substrings; require the suffix to be a real
+      // metro/alias name, not an accidental fragment of a longer word.
+      const aliases = [metro.city, ...(metro.aliases || [])].map(x => String(x).toLowerCase());
+      if (!aliases.includes(phrase)) continue;
+      return metro.city;
+    }
+    return null;
+  }
+
   // Yelp Fusion (official API) is the first tier. It returns the business id,
   // name, city, review_count and the real opening-hours table in one call.
   async _fusionBusiness(alias) {
-    const envName = (this.cfg.observer && this.cfg.observer.fusionApiKeyEnv) || 'YELP_FUSION_API_KEY';
-    const key = process.env[envName];
+    const { key, source } = this._fusionKey();
     if (!key) return null;
+    const timeoutMs = Math.max(1000, Number((this.cfg.timeouts && this.cfg.timeouts.resolveMs) || 10000));
     try {
       const res = await fetch(`https://api.yelp.com/v3/businesses/${encodeURIComponent(alias)}`, {
         headers: { Authorization: `Bearer ${key}`, accept: 'application/json' },
+        // A hung Fusion call used to block a worker forever; the timeout is the
+        // same budget as the public GQL resolve.
+        signal: AbortSignal.timeout(timeoutMs),
       });
+      if (res.status === 429 || res.status >= 500) {
+        // Rate limit / upstream outage: not a parse failure, and not fatal.
+        this.log.warn('observer_fusion_status', { alias, status: res.status, keySource: source });
+        return null;
+      }
       if (!res.ok) return null;
       const j = await res.json();
       if (!j || !j.id) return null;
@@ -205,7 +269,7 @@ class Observer {
         source: 'fusion',
       };
     } catch (e) {
-      this.log.warn('observer_fusion_failed', { alias, error: String((e && e.message) || e).slice(0, 160) });
+      this.log.warn('observer_fusion_failed', { alias, keySource: source, error: String((e && e.message) || e).slice(0, 160) });
       return null;
     }
   }
@@ -223,16 +287,18 @@ class Observer {
     );
     const node = r.json && r.json[0] && r.json[0].data && r.json[0].data.business;
     if (!node) return null;
-    const city = node.city
-      || (node.location && (node.location.city || node.location.name))
-      || null;
+    const nodeCity = this._cityFromNode(node);
+    const city = nodeCity || this._cityFromAlias(alias);
     return {
       biz,
       name: node.name || (basic && basic.name) || null,
       city: city ? String(city) : null,
       reviewCount: Number(node.reviewCount || node.review_count || 0) || 0,
       hours: null,
-      source: 'gql',
+      // Report exactly where the city came from so the operator can tell a
+      // Fusion hit from a GQL field or an alias-metro inference.
+      source: nodeCity ? 'gql' : (city ? 'gql+alias-metro' : 'gql'),
+      citySource: nodeCity ? 'gql' : (city ? 'alias-metro' : 'none'),
     };
   }
 
@@ -304,13 +370,16 @@ class Observer {
     for (let i = 0; i < chunk.length; i++) {
       const node = this._nodeOf(resolveEntries[i]);
       if (node && (node.encid || node.biz)) {
+        const nodeCity = this._cityFromNode(node);
+        const aliasCity = nodeCity ? null : this._cityFromAlias(chunk[i]);
         found.set(chunk[i], {
           biz: String(node.encid || node.biz),
           name: node.name || null,
-          city: node.city ? String(node.city) : null,
+          city: nodeCity ? String(nodeCity) : (aliasCity ? String(aliasCity) : null),
           reviewCount: Number(node.reviewCount || node.review_count || 0) || 0,
           hours: null,
-          source: 'gql-batch',
+          source: nodeCity ? 'gql-batch' : (aliasCity ? 'gql+alias-metro' : 'gql-batch'),
+          citySource: nodeCity ? 'gql' : (aliasCity ? 'alias-metro' : 'none'),
         });
       }
     }
@@ -325,8 +394,12 @@ class Observer {
         const [alias, row] = feedable[i];
         const node = this._nodeOf(feedEntries[i]);
         if (!node) continue;
-        const city = node.city || (node.location && (node.location.city || node.location.name)) || row.city;
+        const nodeCity = this._cityFromNode(node) || row.city;
+        const aliasCity = nodeCity ? null : this._cityFromAlias(alias);
+        const city = nodeCity || aliasCity;
         row.city = city ? String(city) : null;
+        row.citySource = nodeCity ? (row.citySource === 'alias-metro' ? 'alias-metro' : 'gql') : (aliasCity ? 'alias-metro' : 'none');
+        if (aliasCity && row.source === 'gql-batch') row.source = 'gql+alias-metro';
         row.reviewCount = Number(node.reviewCount || node.review_count || row.reviewCount || 0) || 0;
         row.hours = null;
       }
@@ -367,7 +440,7 @@ class Observer {
 
     const got = new Map();
     if (missing.length) {
-      const fusionKey = process.env[(this.cfg.observer && this.cfg.observer.fusionApiKeyEnv) || 'YELP_FUSION_API_KEY'];
+      const fusionKey = this._fusionKey().key;
       if (fusionKey) {
         const limit = Math.min(this._exitCount(), 5);
         const out = await this._workerPool(missing, limit, async (alias, i, slot) => {
@@ -375,7 +448,11 @@ class Observer {
           let parsed = await this._fusionBusiness(alias).catch(() => null);
           if (!parsed || !parsed.biz || !parsed.city) {
             const gql = await this._gqlBusiness(alias, this._ctx(slot)).catch(() => null);
-            if (gql) parsed = { ...(parsed || {}), ...gql, source: 'gql' };
+            if (gql) {
+              // Keep whatever Fusion already proved (hours/biz) and let GQL fill
+              // the rest; the reported source says which layer produced the city.
+              parsed = { ...(parsed || {}), ...gql, source: gql.source === 'gql+alias-metro' ? 'gql+alias-metro' : 'gql' };
+            }
           }
           return [alias, parsed];
         });
@@ -450,6 +527,7 @@ class Observer {
       hours: row.hours_json ? JSON.parse(row.hours_json) : null,
       complete: !!(row.biz && row.city),
       source: cachedMap.has(row.alias) ? 'cache' : (got.get(row.alias) || {}).source || 'none',
+      citySource: cachedMap.has(row.alias) ? 'cache' : (got.get(row.alias) || {}).citySource || 'none',
       error: row.city ? null : 'city_not_parsed',
     }));
   }

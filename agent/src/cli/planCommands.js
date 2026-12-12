@@ -238,13 +238,22 @@ async function cmdObserve(ctx) {
   try {
     if (f.enrich) {
       if (f.alias) {
-        const row = await obs.enrichTarget(f.alias);
-        return ok({ alias: row.alias, complete: row.complete, city: row.city }, row,
-          ['node agent/bin/cli.js observe --verify --limit 50 --json']);
+        const row = /** @type {any} */ (await obs.enrichTarget(f.alias));
+        return ok({
+          alias: row.alias, complete: row.complete, city: row.city,
+          source: row.source || 'none', citySource: row.citySource || 'none',
+          hours: row.hours ? 'yes' : 'no',
+        }, row, ['node agent/bin/cli.js observe --verify --limit 50 --json']);
       }
       const rows = await obs.enrichPending(f.limit || 10);
       const complete = rows.filter(r => r.complete).length;
-      return ok({ enriched: rows.length, complete }, { rows }, ['node agent/bin/cli.js seed --dry-run --json']);
+      const bySource = {};
+      for (const r of rows) bySource[r.source || 'none'] = (bySource[r.source || 'none'] || 0) + 1;
+      return ok(
+        { enriched: rows.length, complete, withCity: rows.filter(r => r.city).length, withHours: rows.filter(r => r.hours).length, bySource },
+        { rows },
+        ['node agent/bin/cli.js seed --dry-run --json'],
+      );
     }
     if (f.verify) {
       const r = await obs.runDueChecks(f.limit || 50);
