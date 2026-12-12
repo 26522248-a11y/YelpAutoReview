@@ -33,7 +33,7 @@ test('bridge: idempotent seed, exclusive claim, completion, reset', () => {
   const dir = tmpDir('bridge');
   const bridge = new Bridge(path.join(dir, 'bridge.db'), {});
   try {
-    assert.equal(bridge.schemaVersion(), 10);
+    assert.equal(bridge.schemaVersion(), 11);
     const cols = bridge.db.prepare('PRAGMA table_info(items)').all().map(r => r.name);
     for (const gone of ['lease_owner', 'lease_until', 'lease_until_mono', 'lease_boot_id', 'session_json', 'recon_json']) {
       assert.ok(!cols.includes(gone), `${gone} must be gone`);
@@ -215,9 +215,10 @@ test('bridge: 8 legacy states migrate to 4 with a VACUUM INTO backup', () => {
     const states = bridge.db.prepare('SELECT state, COUNT(*) n FROM items GROUP BY state ORDER BY state').all();
     const map = Object.fromEntries(states.map(r => [r.state, Number(r.n)]));
     assert.deepEqual(map, { DEAD: 1, DONE: 1, PENDING: 4, RUNNING: 2 });
-    assert.equal(bridge.schemaVersion(), 10);
-    const backups = fs.readdirSync(dir).filter(f => /^bridge\.db\.v1-backup-.*\.db$/.test(f));
-    assert.equal(backups.length, 1, 'pre-migration snapshot must exist');
+    assert.equal(bridge.schemaVersion(), 11);
+    const backups = fs.readdirSync(dir).filter(f => /^bridge\.db\.v\d+-backup-.*\.db$/.test(f));
+    assert.equal(backups.length, 1, 'exactly one pre-migration snapshot');
+    assert.match(backups[0], /\.v6-backup-/, 'tagged with the version we came from');
     const old = new DatabaseSync(path.join(dir, backups[0]), { readOnly: true });
     try {
       assert.equal(old.prepare("SELECT state FROM items WHERE id='i0'").get().state, 'NEW', 'backup is pre-migration');
@@ -258,7 +259,7 @@ test('migrateV5 drops dead items columns, keeps rows, and writes a restore point
   raw.close();
   const b = new Bridge(file, {});
   try {
-    assert.equal(b.schemaVersion(), 10);
+    assert.equal(b.schemaVersion(), 11);
     const cols = b.db.prepare('PRAGMA table_info(items)').all().map(r => r.name);
     assert.ok(!cols.includes('session_json'), 'items.session_json dropped');
     assert.ok(!cols.includes('recon_json'), 'items.recon_json dropped');
@@ -267,7 +268,7 @@ test('migrateV5 drops dead items columns, keeps rows, and writes a restore point
     assert.equal(Number(b.db.prepare('SELECT COUNT(*) n FROM observer_checks').get().n), 4);
     const backups = fs.readdirSync(dir).filter(f => /^bridge\.db\.[a-z0-9]+-backup-.*\.db$/.test(f));
     assert.ok(backups.length >= 1, 'v5 must snapshot before dropping columns');
-    assert.ok(backups.some(f => /\.v4-backup-/.test(f)), `pre-migration tag should be v4: ${backups.join(',')}`);
+    assert.ok(backups.some(f => /\.v9-backup-/.test(f)), `pre-migration tag should be v9: ${backups.join(',')}`);
     const old = new DatabaseSync(path.join(dir, backups[0]), { readOnly: true });
     try {
       const oldCols = old.prepare('PRAGMA table_info(items)').all().map(r => r.name);
@@ -358,7 +359,7 @@ test('v3 migration merges account_identity into accounts and leaves only 4 core 
     assert.equal(acc.hidden_rate, 0.25);
     assert.equal(acc.strikes, 2);
     const tables = bridge.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all().map(r => r.name);
-    assert.deepEqual(tables, ['accounts', 'items', 'kv', 'observer_checks', 'targets']);
+    assert.deepEqual(tables, ['accounts', 'items', 'kv', 'observer_checks', 'review_history', 'targets']);
   } finally { bridge.close(); }
 });
 

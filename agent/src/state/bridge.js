@@ -34,12 +34,20 @@ function jsonOr(raw, fallback) {
   try { return raw ? JSON.parse(raw) : fallback; } catch (e) { return fallback; }
 }
 
+function cryptoHash(text) {
+  return require('crypto').createHash('sha1').update(String(text || '')).digest('hex');
+}
+
 const TRANSITIONS = {
   PENDING: ['RUNNING'],
   RUNNING: ['DONE', 'DEAD', 'PENDING'],
   DONE: ['PENDING'],
   DEAD: ['PENDING'],
 };
+
+// Schema version this build writes. Migrations are orchestrated by _migrate()
+// so a bridge upgrade takes exactly ONE backup, whatever the gap.
+const TARGET_VERSION = 11;
 
 const JSON_COLS = ['payload_json', 'result_json', 'drift_json'];
 const PATCH_COLS = new Set([
@@ -81,8 +89,16 @@ class Bridge {
       this._sideFiles = ['-wal', '-shm'].map(suffix => ({
         file: file + suffix, existed: fs.existsSync(file + suffix),
       }));
-      this.db = new DatabaseSync(file, { readOnly: true });
+      const isMemory = file === ':memory:' || /^file::memory:/i.test(String(file));
+      this.db = new DatabaseSync(file, isMemory ? {} : { readOnly: true });
       this.db.exec(`PRAGMA busy_timeout=${Math.max(1000, Number(opts.busyTimeoutMs || 5000))}`);
+      // An in-memory view (fresh directory, no DB yet) still needs the schema so
+      // `status --json` renders zeros instead of "no such table". Nothing is
+      // written to disk: the database itself is ephemeral.
+      if (isMemory) {
+        this.init();
+        this.db.exec('PRAGMA user_version=11');
+      }
       return;
     }
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -98,10 +114,7 @@ class Bridge {
     this.db.exec('PRAGMA journal_size_limit=67108864');
     this.db.exec('PRAGMA foreign_keys=ON');
     this.init();
-    this.migrateV2();
-    this.migrateV3();
-    this.migrateV4();
-    this.migrateV5();
+    this._migrate();
   }
 
   init() {
@@ -213,7 +226,6 @@ class Bridge {
   migrateV2() {
     const version = this.schemaVersion();
     const oldRows = Number((this.db.prepare("SELECT COUNT(*) n FROM items WHERE state NOT IN ('PENDING','RUNNING','DONE','DEAD')").get() || {}).n || 0);
-    if ((version > 0 && version < 7) || oldRows > 0) this.autoBackupBeforeMigration('v1');
     this._addColumn('items', 'attempts', 'INTEGER NOT NULL DEFAULT 0');
     this._addColumn('items', 'mutated', 'INTEGER NOT NULL DEFAULT 0');
     this._addColumn('accounts', 'city', 'TEXT');
@@ -254,7 +266,6 @@ class Bridge {
     const version = this.schemaVersion();
     if (version >= 8) return;
     const legacyTables = ['account_identity', 'session_ledger', 'events', 'runs', 'outbox', 'business_baseline', 'activity_plan', 'content_audit', 'effort_log', 'gates', 'guard_log'];
-    if (version > 0 && legacyTables.some(t => this._tableExists(t))) this.autoBackupBeforeMigration('v2');
     this._addColumn('accounts', 'strikes', 'INTEGER NOT NULL DEFAULT 0');
     if (this._tableExists('account_identity')) {
       try {
@@ -298,8 +309,6 @@ class Bridge {
   migrateV4() {
     if (this.schemaVersion() >= 9) return;
     // Preserve a restore point for the whole v6 -> v7 -> v8 -> v9 chain.
-    const version = this.schemaVersion();
-    if (version > 0 && version < 9) this.autoBackupBeforeMigration('v3');
     this._addColumn('accounts', 'profile_json', 'TEXT');
     this._addColumn('accounts', 'home_address', 'TEXT');
     this._addColumn('accounts', 'profile_synced_at', 'INTEGER');
@@ -311,13 +320,114 @@ class Bridge {
   // A restore point is mandatory because DROP COLUMN is destructive.
   migrateV5() {
     if (this.schemaVersion() >= 10) return;
-    const version = this.schemaVersion();
-    if (version > 0 && version < 10) this.autoBackupBeforeMigration('v4');
     for (const col of ['session_json', 'recon_json']) {
       if (!this._hasColumn('items', col)) continue;
       try { this.db.exec(`ALTER TABLE items DROP COLUMN ${col}`); } catch (e) { /* very old SQLite: leave it */ }
     }
     this.db.exec('PRAGMA user_version=10');
+  }
+
+  // One dispatcher: back up exactly once (tagged with the version we came from)
+  // then run every step. A v9 -> v11 upgrade used to leave two backup files.
+  _migrate() {
+    const current = this.schemaVersion();
+    if (current >= TARGET_VERSION) return;
+    if (current > 0) this.autoBackupBeforeMigration('v' + current);
+    this.migrateV2();
+    this.migrateV3();
+    this.migrateV4();
+    this.migrateV5();
+    this.migrateV6();
+  }
+
+  // v6: permanent review history + persona/quarantine/category columns.
+  // review_history is append-only truth: clean/archive never touches it, and a
+  // pair stays locked forever even after its item row is archived.
+  migrateV6() {
+    if (this.schemaVersion() >= 11) return;
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS review_history (
+        account TEXT NOT NULL,
+        target TEXT NOT NULL,
+        biz TEXT,
+        encid TEXT,
+        rating INTEGER,
+        text_hash TEXT,
+        verdict TEXT NOT NULL DEFAULT 'created',
+        posted_at INTEGER NOT NULL,
+        latest_bucket TEXT,
+        PRIMARY KEY (account, target)
+      );
+      CREATE INDEX IF NOT EXISTS idx_history_target ON review_history(target, posted_at);
+      CREATE INDEX IF NOT EXISTS idx_history_account ON review_history(account, posted_at);
+    `);
+    this._addColumn('accounts', 'persona_json', 'TEXT');
+    this._addColumn('accounts', 'quarantined_at', 'INTEGER');
+    this._addColumn('targets', 'category', 'TEXT');
+    // Backfill every DONE item. Both verdicts are recorded; an "already" row locks the
+    // pair but never counted as a new delivery.
+    this._tx(() => {
+      let rows = [];
+      try { rows = this.db.prepare("SELECT * FROM items WHERE state='DONE'").all(); } catch (e) { rows = []; }
+      let n = 0;
+      for (const r of rows) {
+        let payload = {}; let result = {};
+        try { payload = r.payload_json ? JSON.parse(r.payload_json) : {}; } catch (e) { payload = {}; }
+        try { result = r.result_json ? JSON.parse(r.result_json) : {}; } catch (e) { result = {}; }
+        const verdict = String(result.verdict || 'created') === 'already' ? 'already' : 'created';
+        const text = String(payload.text || '');
+        this.db.prepare(`INSERT OR REPLACE INTO review_history
+          (account,target,biz,encid,rating,text_hash,verdict,posted_at,latest_bucket)
+          VALUES (?,?,?,?,?,?,?,?,COALESCE((SELECT latest_bucket FROM review_history WHERE account=? AND target=?),NULL))`)
+          .run(
+            r.account, r.target, payload.biz || null, result.encid || null,
+            Number(payload.rating) || null,
+            text ? cryptoHash(text) : null, verdict, Number(r.updated_at) || now(),
+            r.account, r.target,
+          );
+        n++;
+      }
+      if (n) this.event(null, 'migration', 'MIGRATE_V6', null, { historyRows: n });
+    });
+    this.db.exec('PRAGMA user_version=11');
+  }
+
+  // Write (or refresh) the permanent history row for a completed pair.
+  /**
+   * @param {{ account?: string, target?: string, biz?: string|null, encid?: string|null, rating?: number|null, text?: string|null, verdict?: string, postedAt?: number }} [row]
+   */
+  recordReview({ account, target, biz, encid, rating, text, verdict, postedAt } = {}) {
+    if (!account || !target) return false;
+    const at = Number(postedAt) || now();
+    try {
+      this.db.prepare(`INSERT INTO review_history
+        (account,target,biz,encid,rating,text_hash,verdict,posted_at)
+        VALUES (?,?,?,?,?,?,?,?)
+        ON CONFLICT(account,target) DO UPDATE SET
+          biz=COALESCE(excluded.biz, review_history.biz),
+          encid=COALESCE(excluded.encid, review_history.encid),
+          rating=COALESCE(excluded.rating, review_history.rating),
+          text_hash=COALESCE(excluded.text_hash, review_history.text_hash),
+          verdict=CASE WHEN review_history.verdict='created' THEN 'created' ELSE excluded.verdict END,
+          posted_at=MAX(review_history.posted_at, excluded.posted_at)`)
+        .run(String(account), String(target), biz || null, encid || null,
+          Number(rating) || null, text ? cryptoHash(text) : null,
+          verdict === 'already' ? 'already' : 'created', at);
+      return true;
+    } catch (e) { return false; }
+  }
+
+  // All pairs the pipeline must never reuse (history + items + legacy).
+  historyPairs() {
+    const pairs = new Set();
+    const createdByTarget = new Map();
+    try {
+      for (const r of this.db.prepare('SELECT account,target,verdict FROM review_history').all()) {
+        pairs.add(`${r.account}\u0000${r.target}`);
+        if (r.verdict === 'created') createdByTarget.set(r.target, (createdByTarget.get(r.target) || 0) + 1);
+      }
+    } catch (e) { /* pre-v11 */ }
+    return { pairs, createdByTarget };
   }
 
   close() {
@@ -430,10 +540,6 @@ class Bridge {
    * @param {string} email
    * @param {{ profile?: any, homeAddress?: string }} [opts]
    */
-  /**
-   * @param {string} email
-   * @param {{ profile?: any, homeAddress?: string }} [opts]
-   */
   saveProfile(email, { profile, homeAddress } = {}) {
     const cur = this.getAccount(email) || {};
     const patch = { email: String(email) };
@@ -500,11 +606,12 @@ class Bridge {
 
   upsertTarget(target) {
     const t = now();
-    this.db.prepare(`INSERT INTO targets(alias,biz,name,city,tz,hours_json,review_count,enriched_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)
+    this.db.prepare(`INSERT INTO targets(alias,biz,name,city,tz,hours_json,review_count,category,enriched_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(alias) DO UPDATE SET biz=COALESCE(excluded.biz,targets.biz),name=COALESCE(excluded.name,targets.name),
         city=COALESCE(excluded.city,targets.city),tz=COALESCE(excluded.tz,targets.tz),
         hours_json=COALESCE(excluded.hours_json,targets.hours_json),
         review_count=COALESCE(excluded.review_count,targets.review_count),
+        category=COALESCE(excluded.category,targets.category),
         enriched_at=COALESCE(excluded.enriched_at,targets.enriched_at),updated_at=excluded.updated_at`)
       .run(
         String(target.alias),
@@ -514,6 +621,7 @@ class Bridge {
         nul(target.tz),
         nul(target.hoursJson),
         target.reviewCount == null ? null : num(target.reviewCount),
+        nul(target.category),
         nul(target.enrichedAt !== undefined ? target.enrichedAt : t),
         t,
       );
@@ -531,8 +639,8 @@ class Bridge {
     const list = Array.isArray(rows) ? rows : [];
     if (!list.length) return { ok: true, written: 0 };
     const t = now();
-    const stmt = this.db.prepare(`INSERT INTO targets(alias,biz,name,city,tz,hours_json,review_count,enriched_at,updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?)
+    const stmt = this.db.prepare(`INSERT INTO targets(alias,biz,name,city,tz,hours_json,review_count,category,enriched_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?)
       ON CONFLICT(alias) DO UPDATE SET
         biz=COALESCE(excluded.biz,targets.biz),
         name=COALESCE(excluded.name,targets.name),
@@ -540,6 +648,7 @@ class Bridge {
         tz=COALESCE(excluded.tz,targets.tz),
         hours_json=COALESCE(excluded.hours_json,targets.hours_json),
         review_count=COALESCE(excluded.review_count,targets.review_count),
+        category=COALESCE(excluded.category,targets.category),
         enriched_at=COALESCE(excluded.enriched_at,targets.enriched_at),
         updated_at=excluded.updated_at`);
     let written = 0;
@@ -554,6 +663,7 @@ class Bridge {
           nul(row.tz),
           nul(row.hoursJson !== undefined ? row.hoursJson : (row.hours ? JSON.stringify(row.hours) : null)),
           row.reviewCount == null ? null : num(row.reviewCount),
+          nul(row.category),
           nul(row.enrichedAt !== undefined ? row.enrichedAt : t),
           t,
         );
@@ -694,6 +804,11 @@ class Bridge {
         .run(JSON.stringify(opts.result || {}), opts.payload ? JSON.stringify(opts.payload) : null,
           opts.idemKey || cur.idem_key, now(), String(id));
       if (!r.changes) return { changed: false, reason: 'raced' };
+      this.recordReview({
+        account: cur.account, target: cur.target, biz: (cur.payload || {}).biz || null,
+        encid: opts.result && opts.result.encid, rating: (cur.payload || {}).rating,
+        text: (cur.payload || {}).text, verdict: (opts.result && opts.result.verdict) || 'created', postedAt: now(),
+      });
       this.event(id, 'import', 'IMPORT_UPGRADE', null, { from: cur.state, encid: opts.result && opts.result.encid });
       return { changed: true };
     });
@@ -705,7 +820,11 @@ class Bridge {
   // Startup recovery: a RUNNING row can only belong to a dead process because a
   // single worker owns this database at a time. One UPDATE, no lease clocks.
   recoverRunning() {
-    const r = this.db.prepare("UPDATE items SET state='PENDING', next_run_at=0, updated_at=? WHERE state='RUNNING'").run(now());
+    // A crashed claim that never clicked Post refunds its attempt; one that did
+    // keeps both attempts and mutated=1 so the guard re-checks before a resubmit.
+    const r = this.db.prepare(`UPDATE items SET state='PENDING', next_run_at=0, updated_at=?,
+      attempts=CASE WHEN COALESCE(mutated,0)=1 THEN attempts ELSE MAX(0, attempts-1) END
+      WHERE state='RUNNING'`).run(now());
     const n = Number(r.changes || 0);
     if (n) this.event(null, 'startup', 'RECOVER_RUNNING', null, { recovered: n });
     return n;
@@ -775,6 +894,7 @@ class Bridge {
 
   complete(id, result) {
     return this._tx(() => {
+      const cur = this.get(id);
       const r = this._transition(id, ['RUNNING'], 'DONE', {
         result_json: JSON.stringify(result || {}),
         next_run_at: 0, error_code: null, error_msg: null,
@@ -782,6 +902,14 @@ class Bridge {
       this.event(id, 'execute', 'DONE', null, {
         encid: result && result.encid, verdict: result && result.verdict, simulated: !!(result && result.simulated),
       });
+      if (cur && !(result && result.simulated)) {
+        const payload = cur.payload || {};
+        this.recordReview({
+          account: cur.account, target: cur.target, biz: payload.biz || null,
+          encid: result && result.encid, rating: payload.rating, text: payload.text,
+          verdict: result && result.verdict, postedAt: now(),
+        });
+      }
       return r;
     });
   }
@@ -864,26 +992,37 @@ class Bridge {
     });
   }
 
-  reset(id) {
+  /**
+   * @param {string} id
+   * @param {{ forceUnmutate?: boolean, unlockEmail?: boolean }} [opts]
+   */
+  reset(id, opts = {}) {
     return this._tx(() => {
       const cur = this.get(id);
       if (!cur) throw new AppError(CODES.UNKNOWN_ERROR, `missing item ${id}`);
-      const r = this._transition(id, [cur.state], 'PENDING', {
+      const patch = {
         next_run_at: now(),
-        attempts: 0, mutated: 0, error_code: null, error_msg: null,
+        attempts: 0, error_code: null, error_msg: null,
         result_json: null, drift_json: null,
+      };
+      // mutated is evidence that Post was clicked: keep it so the reconcile guard
+      // runs again unless the operator explicitly says "this never mutated".
+      if (opts.forceUnmutate) patch.mutated = 0;
+      const r = this._transition(id, [cur.state], 'PENDING', patch);
+      this.event(id, 'manual', 'RESET', null, {
+        from: cur.state, mutatedKept: !opts.forceUnmutate && Number(cur.mutated) === 1, unlockEmail: !!opts.unlockEmail,
       });
-      this.event(id, 'manual', 'RESET', null, { from: cur.state });
-      // An explicit retry-dead is the operator saying "this account is cleared".
-      // It resets the magic-link budget and lifts the needs_email block; seeding
-      // alone never does either.
-      try {
-        this.clearLinkAttempts(cur.account);
-        const acc = this.getAccount(cur.account);
-        if (acc && /needs_email/i.test(String(acc.state || ''))) {
-          this.upsertAccount({ email: cur.account, state: 'new', session: null });
-        }
-      } catch (e) { /* best effort */ }
+      // Unlocking an account is a separate, explicit action: a plain retry-dead
+      // must not silently lift needs_email or reset the magic-link budget.
+      if (opts.unlockEmail) {
+        try {
+          this.clearLinkAttempts(cur.account);
+          const acc = this.getAccount(cur.account);
+          if (acc && /needs_email/i.test(String(acc.state || ''))) {
+            this.upsertAccount({ email: cur.account, state: 'new', session: null });
+          }
+        } catch (e) { /* best effort */ }
+      }
       return r;
     });
   }

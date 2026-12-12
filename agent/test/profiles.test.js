@@ -121,7 +121,7 @@ test('migrateV4 adds profile columns, backs up, and keeps v8 data', () => {
 
   const b2 = new Bridge(file, {});
   try {
-    assert.equal(b2.schemaVersion(), 10);
+    assert.equal(b2.schemaVersion(), 11);
     const cols = b2.db.prepare('PRAGMA table_info(accounts)').all().map(c => c.name);
     for (const c of ['profile_json', 'home_address', 'profile_synced_at']) assert.ok(cols.includes(c), c);
     const acc = b2.getAccount('p@example.com');
@@ -129,7 +129,7 @@ test('migrateV4 adds profile columns, backs up, and keeps v8 data', () => {
     assert.equal(acc.city, 'Norfolk');
     assert.equal(b2.db.prepare('SELECT COUNT(*) n FROM items').get().n, 1);
   } finally { b2.close(); }
-  assert.ok(fs.readdirSync(dir).some(f => /\.v3-backup-.*\.db$/.test(f)), 'pre-migration VACUUM INTO backup');
+  assert.ok(fs.readdirSync(dir).some(f => /\.v\d+-backup-.*\.db$/.test(f)), 'pre-migration VACUUM INTO backup');
 });
 
 test('saveProfile merges stats/address and never lowers review_count (P)', () => {

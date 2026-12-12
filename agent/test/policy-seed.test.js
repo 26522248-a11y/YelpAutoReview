@@ -145,7 +145,7 @@ test('normal seed never unlocks needs_email/link_attempts/strikes/hidden_rate', 
 });
 
 
-test('retry-dead is the explicit unlock for a needs_email account', () => {
+test('plain retry-dead keeps needs_email/mutated; explicit flags unlock', () => {
   const dir = tmpDir('unlock');
   const b = new Bridge(path.join(dir, 'bridge.db'), {});
   let id = null;
@@ -157,14 +157,26 @@ test('retry-dead is the explicit unlock for a needs_email account', () => {
     b.claim({ id });
     b.dead(id, { code: 'NEEDS_EMAIL', message: 'magic link cap' });
   } finally { b.close(); }
-  const res = runCli(['retry-dead', '--id', id, '--data', dir, '--json']);
-  assert.equal(res.status, 0, res.stdout + res.stderr);
-  const check = new Bridge(path.join(dir, 'bridge.db'), {});
+  // A plain retry must not silently lift the account block.
+  const plain = runCli(['retry-dead', '--id', id, '--data', dir, '--json']);
+  assert.equal(plain.status, 0, plain.stdout + plain.stderr);
+  let check = new Bridge(path.join(dir, 'bridge.db'), {});
+  try {
+    const acc = check.getAccount('unlock@example.com');
+    assert.equal(acc.state, 'needs_email', 'needs_email survives a plain retry-dead');
+    assert.equal(acc.link_attempts, 2, 'magic-link budget survives a plain retry-dead');
+    assert.equal(check.get(id).state, 'PENDING');
+  } finally { check.close(); }
+
+  // The operator opts in explicitly.
+  const unlocked = runCli(['retry-dead', '--id', id, '--unlock-email', '--force-unmutate', '--data', dir, '--json']);
+  assert.equal(unlocked.status, 0, unlocked.stdout + unlocked.stderr);
+  check = new Bridge(path.join(dir, 'bridge.db'), {});
   try {
     const acc = check.getAccount('unlock@example.com');
     assert.equal(acc.state, 'new');
     assert.equal(acc.link_attempts, 0);
-    assert.equal(check.get(id).state, 'PENDING');
+    assert.equal(check.get(id).mutated, 0);
   } finally { check.close(); }
 });
 

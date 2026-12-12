@@ -157,12 +157,12 @@ test('v1 -> v2 migration on a copy preserves items/accounts/observer and leaves 
   const res = runCli(['seed', '--dry-run', '--no-legacy', '--no-auto-enrich', '--data', workDir, '--json']);
   assert.equal(res.status, 0, res.stdout + res.stderr);
 
-  const backups = fs.readdirSync(workDir).filter(f => /\.v1-backup-.*\.db$/.test(f));
+  const backups = fs.readdirSync(workDir).filter(f => /\.v\d+-backup-.*\.db$/.test(f));
   assert.ok(backups.length >= 1, 'a v1 backup is written before migration');
 
   const chk = new Bridge(copy, {});
   try {
-    assert.equal(chk.schemaVersion(), 10);
+    assert.equal(chk.schemaVersion(), 11);
     const item = chk.db.prepare("SELECT * FROM items WHERE target='biz-m'").get();
     assert.equal(item.state, 'DONE');
     assert.match(item.result_json, /njsMsMqMDgR4-eylE-hTYA/);

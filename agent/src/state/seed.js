@@ -258,15 +258,25 @@ class Seeder {
     const usedAccounts = new Map();
     const usedTexts = new Set();
     const bridgeDone = new Map();
-    for (const row of this.bridge.db.prepare('SELECT target, account, state, payload_json FROM items').all()) {
-      if (row.state === 'DONE') bridgeDone.set(row.target, (bridgeDone.get(row.target) || 0) + 1);
+    // Quota counts only reviews that actually created a post. An already-result
+    // result locks the pair (dedupe) but must never consume need - done.
+    for (const row of this.bridge.db.prepare("SELECT target, account, state, payload_json, result_json FROM items").all()) {
+      let res = null;
+      try { res = row.result_json ? JSON.parse(row.result_json) : null; } catch (e) { res = null; }
+      const verdict = (res && res.verdict) || 'created';
+      if (row.state === 'DONE' && verdict !== 'already') bridgeDone.set(row.target, (bridgeDone.get(row.target) || 0) + 1);
       usedAccounts.set(`${row.target}\u0000${row.account}`, true);
       let p = null;
       try { p = row.payload_json ? JSON.parse(row.payload_json) : null; } catch (e) { p = null; }
       if (p && p.text) usedTexts.add(`${row.target}\u0000${hashText(p.text)}`);
     }
+    // Permanent history: created rows add to the quota, both verdicts lock pairs.
+    const hist = (typeof this.bridge.historyPairs === 'function') ? this.bridge.historyPairs() : { pairs: new Set(), createdByTarget: new Map() };
+    for (const [target, n] of hist.createdByTarget) bridgeDone.set(target, Math.max(bridgeDone.get(target) || 0, Number(n) || 0));
+    for (const key of hist.pairs) usedAccounts.set(key, true);
     const reviewed = new Set();
     for (const r of legacy.reviews || []) if (!/deleted|removed/i.test(String(r.state))) reviewed.add(`${r.alias}\u0000${r.email}`);
+    for (const key of hist.pairs) reviewed.add(key);
 
     const skipped = {
       exists: 0, noText: 0, noAccount: 0, cooldown: 0,

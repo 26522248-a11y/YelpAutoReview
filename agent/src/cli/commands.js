@@ -848,8 +848,9 @@ function cmdRetryDead(ctx) {
   }
   let reset = 0;
   const failed = [];
+  const opts = { forceUnmutate: !!f.forceUnmutate, unlockEmail: !!f.unlockEmail };
   for (const r of rows) {
-    try { ctx.bridge.reset(r.id); reset++; }
+    try { ctx.bridge.reset(r.id, opts); reset++; }
     catch (e) { failed.push({ id: r.id, code: e.code || 'UNKNOWN_ERROR' }); }
   }
   const st = statusData(ctx);
@@ -857,7 +858,11 @@ function cmdRetryDead(ctx) {
     ok: failed.length === 0,
     code: failed.length ? CODES.UNKNOWN_ERROR : CODES.OK,
     exit: EXIT.OK,
-    summary: { state, reset, failed: failed.length, limit, limitHit: rows.length >= limit ? 'yes' : 'no' },
+    summary: {
+      state, reset, failed: failed.length, limit, limitHit: rows.length >= limit ? 'yes' : 'no',
+      mutatedKept: opts.forceUnmutate ? 'no' : 'yes',
+      emailUnlocked: opts.unlockEmail ? 'yes' : 'no',
+    },
     data: { ids: rows.map(r => r.id), failed },
     next: suggestNext({ status: st }),
   };
@@ -1295,26 +1300,30 @@ function cmdVersion(ctx) {
 }
 
 // Registry consumed by the command context.
+// WorkerLock scope: only commands that open Chrome / mutate Yelp / take an
+// exclusive DB action hold the worker lock. Short writes go through WAL with
+// busyTimeout so they can run while the 24/7 daemon is up.
 const REGISTRY = {
   status: { run: cmdStatus, lock: false, readOnly: true },
   health: { run: cmdHealth, lock: false, readOnly: true },
   inspect: { run: cmdInspect, lock: false, readOnly: true },
-  seed: { run: cmdSeed, lock: true, lockUnlessDryRun: true },
+  seed: { run: cmdSeed, lock: false },
   gen: { run: cmdGen, lock: false, readOnly: true },
   identity: { run: cmdIdentity, lock: false },
   observe: { run: cmdObserve, lock: false },
-  'import-done': { run: cmdImportDone, lock: true, lockUnlessDryRun: true },
+  'import-done': { run: cmdImportDone, lock: false },
   proxies: {
     run: cmdProxies,
     lock: true,
     lockWhen: p => (p.flags.action || 'status') !== 'status' && !p.flags.dryRun,
   },
   run: { run: cmdRun, lock: false },
-  profiles: { run: cmdProfiles, lock: true, lockWhen: p => !!p.flags.syncSheet },
+  profiles: { run: cmdProfiles, lock: false },
   post: { run: cmdPost, lock: false },
   batch: { run: cmdBatch, lock: false },
-  'retry-dead': { run: cmdRetryDead, lock: true, lockUnlessDryRun: true },
-  clean: { run: cmdClean, lock: true, lockUnlessDryRun: true },
+  'retry-dead': { run: cmdRetryDead, lock: false },
+  // clean only needs the lock when it may VACUUM (exclusive rewrite).
+  clean: { run: cmdClean, lock: true, lockWhen: p => !!p.flags.vacuum },
   backup: { run: cmdBackup, lock: false },
   pause: { run: cmdPause, lock: false },
   resume: { run: cmdResume, lock: false },

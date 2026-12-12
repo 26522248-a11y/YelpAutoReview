@@ -137,6 +137,8 @@ const COMMANDS = {
       code: { type: 'string' },
       limit: { type: 'int', min: 1, max: 10000 },
       all: { type: 'bool' },
+      'force-unmutate': { type: 'bool' },
+      'unlock-email': { type: 'bool' },
       'dry-run': { type: 'bool' },
     },
     positional: 1,

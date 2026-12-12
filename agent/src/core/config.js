@@ -36,7 +36,8 @@ const DEFAULTS = {
   bridge: {},
   recon: { proxyTtlSec: 1800, defaultTz: null, linkMaxAttempts: 10, linkRotateMs: 600000, verifyExitGeoOnRotate: true },
   action: {
-    ratePerSec: 0.8,
+    ratePerSec: 0.8,      // deprecated alias of jobGapMs (kept valid in SCHEMA)
+    jobGapMs: null,       // null -> derived from ratePerSec (1000/rate)
     maxAttempts: 4,
     retryBaseMs: 1500,
     retryMaxMs: 120000,
@@ -201,7 +202,7 @@ const SCHEMA = {
     linkMaxAttempts: D.num, linkRotateMs: D.num, verifyExitGeoOnRotate: D.bool,
   },
   action: {
-    ratePerSec: D.num, maxAttempts: D.num, retryBaseMs: D.num,
+    ratePerSec: D.num, jobGapMs: D.num, maxAttempts: D.num, retryBaseMs: D.num,
     retryMaxMs: D.num, guard: D.bool,
   },
   chrome: {

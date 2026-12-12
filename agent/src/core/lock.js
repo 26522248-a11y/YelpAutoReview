@@ -24,12 +24,15 @@ function isStale(lock) {
   return false;
 }
 
-class RunLock {
+class WorkerLock {
   constructor(file, opts = {}) {
     this.file = file;
     this.owner = opts.owner || `pid:${process.pid}`;
     this.cmd = opts.cmd || 'unknown';
-    this.ttlMs = Math.max(5000, Number(opts.ttlMs) || 180000);
+    // Heartbeat TTL: short enough that a recycled PID cannot keep a stale lock
+    // alive for hours, long enough to survive a slow Chrome launch.
+    this.ttlMs = Math.max(30000, Number(opts.ttlMs) || 5 * 60 * 1000);
+    this.instanceToken = require('crypto').randomBytes(12).toString('hex');
     this.force = !!opts.force;
     this.allowConcurrent = !!opts.allowConcurrent;
     this.held = false;
@@ -44,6 +47,7 @@ class RunLock {
       owner: this.owner,
       cmd: this.cmd,
       pid: process.pid,
+      instanceToken: this.instanceToken,
       startedAt: now(),
       expiresAt: now() + this.ttlMs,
     };
@@ -72,7 +76,8 @@ class RunLock {
     }
     if (!this.held) throw new AppError(CODES.LOCKED, 'could not acquire agent lock', { file: this.file });
     this._acquiredAt = now();
-    this._timer = setInterval(() => this.refresh(), Math.max(1000, Math.floor(this.ttlMs / 3)));
+    // Refresh every 60s (or TTL/5 for very short TTLs) while the worker lives.
+    this._timer = setInterval(() => this.refresh(), Math.max(1000, Math.min(60000, Math.floor(this.ttlMs / 5))));
     if (this._timer.unref) this._timer.unref();
     return this;
   }
@@ -84,6 +89,7 @@ class RunLock {
         owner: this.owner,
         cmd: this.cmd,
         pid: process.pid,
+        instanceToken: this.instanceToken,
         startedAt: this._acquiredAt,
         expiresAt: now() + this.ttlMs,
       }));
@@ -96,7 +102,7 @@ class RunLock {
     this.held = false;
     if (this.allowConcurrent) return;
     const cur = readLock(this.file);
-    if (cur && cur.owner === this.owner) {
+    if (cur && (cur.instanceToken ? cur.instanceToken === this.instanceToken : cur.owner === this.owner)) {
       try { fs.unlinkSync(this.file); } catch (e) { /* already gone */ }
     }
   }
@@ -112,4 +118,7 @@ async function waitForLock(file, timeoutMs = 5000) {
   return false;
 }
 
-module.exports = { RunLock, readLock, isStale, waitForLock };
+// Backwards-compatible alias: older imports still say RunLock.
+const RunLock = WorkerLock;
+
+module.exports = { WorkerLock, RunLock, readLock, isStale, waitForLock };

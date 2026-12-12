@@ -118,9 +118,15 @@ class Runner {
     if (opts.id) filter.id = String(opts.id);
     // The configured pacing is the default; --rate still overrides it and
     // --rate 0 disables the delay explicitly.
-    const rate = opts.rate !== undefined
-      ? opts.rate
-      : Number((this.cfg.action && this.cfg.action.ratePerSec) || 0);
+    // Delay between jobs: --rate (per-second) wins, then action.jobGapMs, then
+    // the deprecated ratePerSec. `--rate 0` disables the gap explicitly.
+    const gapMs = (() => {
+      if (opts.rate !== undefined) return Number(opts.rate) > 0 ? Math.round(1000 / Number(opts.rate)) : 0;
+      const a = this.cfg.action || {};
+      if (a.jobGapMs != null) return Math.max(0, Number(a.jobGapMs) || 0);
+      const r = Number(a.ratePerSec || 0);
+      return r > 0 ? Math.round(1000 / r) : 0;
+    })();
     this.stopping = false;
     this.timedOut = false;
     this.infraStreak = 0;
@@ -185,10 +191,7 @@ class Runner {
             this.log.warn('runner_infra_stop', { streak: this.infraStreak, last: res.code });
             break;
           }
-          if (rate) {
-            const delay = Math.max(0, Math.round(1000 / Math.max(0.01, Number(rate))));
-            if (delay) await sleep(jitter(delay, 0.1)).catch(() => {});
-          }
+          if (gapMs) await sleep(jitter(gapMs, 0.1)).catch(() => {});
         }
         if (processed >= limit && stopped === 'no_work') stopped = 'budget';
       } finally {

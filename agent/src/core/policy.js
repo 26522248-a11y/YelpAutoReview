@@ -216,6 +216,14 @@ function checkGraph(db, account, target, legacyData = null) {
   }
   const small = reviewCount < 50;
   const since = now() - 72 * 3600e3;
+  // review_history is permanent; items may be archived by clean. The graph must
+  // see both or an old pair would become "new" again.
+  let hasHistory = false;
+  try { hasHistory = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='review_history'").get(); } catch (e) { hasHistory = false; }
+  const histDone = hasHistory ? " UNION ALL SELECT account, target, posted_at AS updated_at FROM review_history" : '';
+  const histActive = hasHistory ? " UNION ALL SELECT account, target, posted_at AS updated_at, 'DONE' AS state FROM review_history" : '';
+  const DONE_PAIRS = `(SELECT account,target,updated_at FROM items WHERE state='DONE'${histDone})`;
+  const ACTIVE_PAIRS = `(SELECT account,target,updated_at,state FROM items WHERE state IN ('DONE','RUNNING','PENDING')${histActive})`;
   let counts = { overlap: 0, lockstep: 0, k: 0 };
   try {
     counts = db.prepare(`
@@ -225,23 +233,20 @@ function checkGraph(db, account, target, legacyData = null) {
       peers AS (
         SELECT i.account AS peer,
                COUNT(DISTINCT i.target) AS shared
-        FROM items i
+        FROM ${DONE_PAIRS} i
         JOIN small_targets st ON st.alias = i.target
         WHERE i.account <> ?
-          AND i.state = 'DONE'
-          AND i.target IN (SELECT target FROM items WHERE account = ? AND state = 'DONE')
+          AND i.target IN (SELECT target FROM ${DONE_PAIRS} WHERE account = ?)
           AND i.target <> ?
         GROUP BY i.account
       ),
       lockstep AS (
         SELECT 1
-        FROM items mine
-        JOIN items peer ON peer.target = mine.target AND peer.account <> mine.account AND peer.state = 'DONE'
-        JOIN items now2 ON now2.account = peer.account AND now2.target = ?
+        FROM ${DONE_PAIRS} mine
+        JOIN ${DONE_PAIRS} peer ON peer.target = mine.target AND peer.account <> mine.account
+        JOIN ${ACTIVE_PAIRS} now2 ON now2.account = peer.account AND now2.target = ?
         WHERE mine.account = ?
           AND mine.target <> ?
-          AND mine.state = 'DONE'
-          AND now2.state IN ('DONE','RUNNING')
           AND mine.updated_at >= ?
           AND peer.updated_at >= ?
           AND now2.updated_at >= ?
@@ -249,12 +254,12 @@ function checkGraph(db, account, target, legacyData = null) {
       )
       SELECT
         COALESCE((SELECT MAX(shared + CASE WHEN EXISTS (
-          SELECT 1 FROM items t
-          WHERE t.account = peers.peer AND t.target = ? AND t.state IN ('DONE','RUNNING')
+          SELECT 1 FROM ${ACTIVE_PAIRS} t
+          WHERE t.account = peers.peer AND t.target = ?
         ) THEN 1 ELSE 0 END) FROM peers), 0) AS overlap,
         (SELECT COUNT(*) FROM lockstep) AS lockstep,
-        (SELECT COUNT(DISTINCT account) FROM items
-          WHERE target = ? AND state IN ('DONE','RUNNING','PENDING')) AS k
+        (SELECT COUNT(DISTINCT account) FROM ${ACTIVE_PAIRS}
+          WHERE target = ?) AS k
     `).get(
       String(account), String(account), String(alias),
       String(alias), String(account), String(alias), since, since, since,
@@ -277,13 +282,11 @@ function checkGraph(db, account, target, legacyData = null) {
       const r = db.prepare(`
         SELECT COUNT(*) AS pairs FROM (
           SELECT a.account AS u, b.account AS v
-          FROM items a
-          JOIN items b ON b.target = a.target AND b.account > a.account AND b.target <> ?
+          FROM ${ACTIVE_PAIRS} a
+          JOIN ${ACTIVE_PAIRS} b ON b.target = a.target AND b.account > a.account AND b.target <> ?
           JOIN targets t ON t.alias = a.target AND COALESCE(t.review_count, 0) < 50
-          WHERE a.state IN ('DONE','RUNNING','PENDING')
-            AND b.state IN ('DONE','RUNNING','PENDING')
-            AND a.account IN (SELECT account FROM items WHERE target=? AND state IN ('DONE','RUNNING','PENDING'))
-            AND b.account IN (SELECT account FROM items WHERE target=? AND state IN ('DONE','RUNNING','PENDING'))
+          WHERE a.account IN (SELECT account FROM ${ACTIVE_PAIRS} WHERE target=?)
+            AND b.account IN (SELECT account FROM ${ACTIVE_PAIRS} WHERE target=?)
           GROUP BY a.account, b.account
         )`).get(String(alias), String(alias), String(alias));
       linkedPairs = Number(r && r.pairs || 0);

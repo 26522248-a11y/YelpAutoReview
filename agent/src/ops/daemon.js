@@ -45,6 +45,8 @@ class AgentDaemon {
     this.lastTelemetry = null;
     this.lastMaintenanceDay = null;
     this.diskPaused = false;
+    this.observerBusy = false;
+    this.observerDisabled = false;
   }
 
   _adapterFactory(kind) {
@@ -126,6 +128,8 @@ class AgentDaemon {
     }
     if (this.diskPaused && free != null && free > min + 0.5) {
       this.diskPaused = false;
+    this.observerBusy = false;
+    this.observerDisabled = false;
       if (this.bridge) this.bridge.setPaused(false);
       else if (this.engine) this.engine.resume();
       try { fs.unlinkSync(this.cfg.pausedHumanFile); } catch (e) { /* already gone */ }
@@ -182,6 +186,42 @@ class AgentDaemon {
     if (house.unref) house.unref();
     this.timers.push(house);
     this._housekeepingOnce();
+    // Cohort checks must not depend on a human running observe --verify.
+    const obsEvery = Math.max(60000, Number((this.cfg.observer && this.cfg.observer.checkIntervalSec) || 900) * 1000);
+    const obs = setInterval(() => { this._observerOnce().catch(() => {}); }, obsEvery);
+    if (obs.unref) obs.unref();
+    this.timers.push(obs);
+    const first = setTimeout(() => this._observerOnce().catch(() => {}), 30000);
+    if (first.unref) first.unref();
+  }
+
+  // One observer pass: mutex + pause/stopping guards. A missing/disabled pool
+  // disables the timer with one warning instead of crashing the daemon.
+  async _observerOnce() {
+    if (this.stopping || this.observerBusy || this.observerDisabled) return;
+    if (this.bridge && this.bridge.isPaused()) return;
+    if (this.engine && this.engine.paused) return;
+    this.observerBusy = true;
+    try {
+      const { Observer } = require('../engines/observer');
+      const obs = new Observer({ cfg: this.cfg, bridge: this.bridge, log: this.log });
+      try {
+        const r = await obs.runDueChecks(50);
+        if (this.log) this.log.info('observer_tick', r);
+      } finally {
+        try { obs.close(); } catch (e) { /* ignore */ }
+      }
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      if (/proxyPoolPath|pool not found|proxy pool/i.test(msg)) {
+        this.observerDisabled = true;
+        if (this.log) this.log.warn('observer_disabled', { reason: msg.slice(0, 160) });
+      } else if (this.log) {
+        this.log.warn('observer_tick_failed', { error: msg.slice(0, 160) });
+      }
+    } finally {
+      this.observerBusy = false;
+    }
   }
 
   _alert(event, payload) {
@@ -209,7 +249,9 @@ class AgentDaemon {
     this._ensureAbsolute();
     this.log = this.log || require('../core/log').createLogger(this.cfg, { cmd: 'daemon' });
     this.lock = new RunLock(this.cfg.lockFile, {
-      cmd: 'daemon', owner: `pid:${process.pid}`, ttlMs: 86400000, force: false,
+      // Heartbeat TTL (refreshed every <=60s), not a day-long lease: a recycled
+      // Windows PID cannot keep a stale lock alive for hours.
+      cmd: 'daemon', owner: `pid:${process.pid}`, ttlMs: 5 * 60 * 1000, force: false,
     }).acquire();
     this.bridge = new Bridge(this.cfg.bridge.file, {
       busyTimeoutMs: this.cfg.timeouts.dbBusyMs,

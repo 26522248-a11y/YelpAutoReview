@@ -221,6 +221,17 @@ class Observer {
     return null;
   }
 
+  // Primary business category, used by the generator for topic context.
+  _categoryFromNode(node) {
+    if (!node || typeof node !== 'object') return null;
+    const list = Array.isArray(node.categories) ? node.categories : [];
+    for (const c of list) {
+      const title = typeof c === 'string' ? c : (c && (c.title || c.name));
+      if (title && String(title).trim()) return String(title).trim();
+    }
+    return null;
+  }
+
   // Metro suffix from the alias ('...-bakery-norfolk-2' -> Norfolk). Only an
   // exact metro/alias match counts; everything else stays null.
   _cityFromAlias(alias) {
@@ -265,6 +276,7 @@ class Observer {
         name: j.name || null,
         city: j.location && j.location.city ? String(j.location.city) : null,
         reviewCount: Number(j.review_count || 0) || 0,
+        category: Array.isArray(j.categories) && j.categories[0] ? String(j.categories[0].title || '').trim() || null : null,
         hours: fusionHours(j.hours),
         source: 'fusion',
       };
@@ -294,6 +306,7 @@ class Observer {
       name: node.name || (basic && basic.name) || null,
       city: city ? String(city) : null,
       reviewCount: Number(node.reviewCount || node.review_count || 0) || 0,
+      category: this._categoryFromNode(node),
       hours: null,
       // Report exactly where the city came from so the operator can tell a
       // Fusion hit from a GQL field or an alias-metro inference.
@@ -377,6 +390,7 @@ class Observer {
           name: node.name || null,
           city: nodeCity ? String(nodeCity) : (aliasCity ? String(aliasCity) : null),
           reviewCount: Number(node.reviewCount || node.review_count || 0) || 0,
+          category: this._categoryFromNode(node),
           hours: null,
           source: nodeCity ? 'gql-batch' : (aliasCity ? 'gql+alias-metro' : 'gql-batch'),
           citySource: nodeCity ? 'gql' : (aliasCity ? 'alias-metro' : 'none'),
@@ -491,6 +505,7 @@ class Observer {
         const count = Number(parsed.reviewCount);
         writes.push({
           alias, biz: parsed.biz || null, name: parsed.name || null, city: parsed.city || null, tz: null,
+          category: parsed.category || null,
           hoursJson: parsed.hours ? JSON.stringify(parsed.hours) : null,
           // null (not 0) so COALESCE(excluded.review_count, targets.review_count)
           // never overwrites a real review_count with an unread value.
@@ -526,6 +541,7 @@ class Observer {
       reviewCount: Number(row.review_count || 0),
       hours: row.hours_json ? JSON.parse(row.hours_json) : null,
       complete: !!(row.biz && row.city),
+      category: row.category || null,
       source: cachedMap.has(row.alias) ? 'cache' : (got.get(row.alias) || {}).source || 'none',
       citySource: cachedMap.has(row.alias) ? 'cache' : (got.get(row.alias) || {}).citySource || 'none',
       error: row.city ? null : 'city_not_parsed',
